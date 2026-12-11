@@ -1,0 +1,32 @@
+[package]
+name = "local-flow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tauri v2 multi-window desktop & Android application host for Local Flow."
+
+[lib]
+name = "local_flow_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+local-flow-core.workspace = true
+local-flow-db.workspace = true
+local-flow-audio.workspace = true
+local-flow-asr.workspace = true
+local-flow-llm.workspace = true
+local-flow-platform.workspace = true
+
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-shell = "2"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber = "0.3"

@@ -1,0 +1,14 @@
+[package]
+name = "local-flow-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core domain types, preferences, shortcut state machine, and shared UI state for Local Flow."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+thiserror.workspace = true

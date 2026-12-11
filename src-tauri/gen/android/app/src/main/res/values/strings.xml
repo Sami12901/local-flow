@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">"Local Flow"</string>
+    <string name="main_activity_title">"Local Flow"</string>
+    <string name="accessibility_service_description">"Local Flow uses Accessibility to detect editable fields, hide on banking/password screens, and paste your voice dictations."</string>
+</resources>

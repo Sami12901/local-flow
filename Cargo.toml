@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/local-flow-core",
+    "crates/local-flow-db",
+    "crates/local-flow-audio",
+    "crates/local-flow-asr",
+    "crates/local-flow-llm",
+    "crates/local-flow-platform",
+    "ui",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["MD.SAMI ISLAM <215708031+Sami12901@users.noreply.github.com>"]
+repository = "https://github.com/Sami12901/local-flow"
+homepage = "https://github.com/Sami12901/local-flow"
+description = "Open-source, local-first voice-to-text dictation and meeting notetaker built in Rust for Windows, Linux, and Android."
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+url = "2.5"
+base64 = "0.22"
+regex = "1.11"
+tokio = { version = "1.43", features = ["sync", "time", "macros", "rt-multi-thread", "process", "fs", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }
+sha2 = "0.10"
+hex = "0.4"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+local-flow-core = { path = "crates/local-flow-core" }
+local-flow-db = { path = "crates/local-flow-db" }
+local-flow-audio = { path = "crates/local-flow-audio" }
+local-flow-asr = { path = "crates/local-flow-asr" }
+local-flow-llm = { path = "crates/local-flow-llm" }
+local-flow-platform = { path = "crates/local-flow-platform" }

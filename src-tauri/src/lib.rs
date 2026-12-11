@@ -1,0 +1,1222 @@
+use chrono::Utc;
+use local_flow_asr::{builtin_model_catalog, download_model_with_progress, transcribe_audio};
+use local_flow_audio::{
+    encode_wav_16k, estimate_speech_duration_secs, play_chime_async, ChimeKind, RecordingSession,
+};
+use local_flow_core::{
+    ActiveWindowContext, DictationPhase, DictionaryEntry, FolderItem, HistoryItem, MeetingItem,
+    MeetingPhase, ModelCatalogEntry, NoteItem, NoteVersion, NotificationItem, SharedAppState,
+    ShortcutStateMachine, TodoItem, TranscriptSegment, UserPrefs,
+};
+#[cfg(desktop)]
+use local_flow_core::{DockEdge, ShortcutEvent};
+use local_flow_db::Database;
+use local_flow_llm::{
+    execute_command_mode, process_dictation, run_llm_prompt, run_transform, summarize_meeting,
+    CommandOutcome,
+};
+use local_flow_platform::{create_platform_bridge, prefers_shift_insert, PlatformBridge};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State};
+use uuid::Uuid;
+
+#[cfg(desktop)]
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    WebviewUrl, WebviewWindowBuilder,
+};
+
+pub struct AppController {
+    pub db: Database,
+    pub platform: Box<dyn PlatformBridge>,
+    pub config_path: PathBuf,
+    pub models_dir: PathBuf,
+    pub shared: Arc<Mutex<SharedAppState>>,
+    pub recording: Arc<Mutex<Option<RecordingSession>>>,
+    pub meeting_recording: Arc<Mutex<Option<(String, RecordingSession)>>>,
+    pub shortcut_sm: Arc<Mutex<ShortcutStateMachine>>,
+}
+
+impl AppController {
+    fn broadcast_state(&self, app: &AppHandle) {
+        if let Ok(guard) = self.shared.lock() {
+            let _ = app.emit("local-flow://state", &*guard);
+        }
+    }
+
+    fn save_prefs_to_disk(&self, prefs: &UserPrefs) {
+        if let Some(parent) = self.config_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(prefs) {
+            let _ = std::fs::write(&self.config_path, json);
+        }
+    }
+
+    fn refresh_stats(&self) {
+        if let Ok(stats) = self.db.compute_usage_stats(Utc::now()) {
+            let unread = self
+                .db
+                .list_notifications()
+                .map(|ns| ns.into_iter().filter(|n| !n.is_read).count())
+                .unwrap_or(0);
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.stats = stats;
+                guard.unread_notifications = unread;
+            }
+        }
+    }
+}
+
+fn load_prefs_from_disk(path: &PathBuf) -> UserPrefs {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(parsed) = serde_json::from_str::<UserPrefs>(&raw) {
+            return parsed;
+        }
+    }
+    UserPrefs::default()
+}
+
+// -----------------------------------------------------------------------------
+// Dictation Pipeline
+// -----------------------------------------------------------------------------
+
+async fn start_dictation_internal(
+    app: &AppHandle,
+    ctrl: &AppController,
+    mode: &str,
+) -> Result<(), String> {
+    {
+        let guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
+        if !matches!(
+            guard.dictation_phase,
+            DictationPhase::Idle | DictationPhase::Error(_)
+        ) {
+            return Ok(());
+        }
+    }
+
+    let (device_id, sounds_on) = {
+        let guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
+        (
+            guard.prefs.override_audio_device_id.clone(),
+            guard.prefs.enable_sounds,
+        )
+    };
+
+    let ctx = ctrl.platform.detect_active_context();
+    let session = RecordingSession::start(device_id.as_deref()).map_err(|e| e.to_string())?;
+
+    if let Ok(mut rec) = ctrl.recording.lock() {
+        *rec = Some(session);
+    }
+
+    let next_phase = match mode {
+        "ptt" => DictationPhase::RecordingPushToTalk,
+        "command" => DictationPhase::RecordingCommand,
+        _ => DictationPhase::RecordingHandsFree,
+    };
+
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.dictation_phase = next_phase;
+        guard.active_context = ctx;
+        guard.audio_levels = vec![0.1; 16];
+    }
+    if sounds_on {
+        play_chime_async(ChimeKind::DictationStart);
+    }
+    ctrl.broadcast_state(app);
+    Ok(())
+}
+
+async fn stop_and_transcribe_internal(app: &AppHandle, ctrl: &AppController) -> Result<(), String> {
+    let session = {
+        let mut rec = ctrl.recording.lock().map_err(|e| e.to_string())?;
+        rec.take()
+    };
+    let Some(session) = session else {
+        return Ok(());
+    };
+
+    let started = std::time::Instant::now();
+    let (was_command, prefs, ctx) = {
+        let mut guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
+        let is_cmd = matches!(guard.dictation_phase, DictationPhase::RecordingCommand);
+        guard.dictation_phase = DictationPhase::Processing;
+        (is_cmd, guard.prefs.clone(), guard.active_context.clone())
+    };
+    if prefs.enable_sounds {
+        play_chime_async(ChimeKind::DictationStop);
+    }
+    ctrl.broadcast_state(app);
+
+    let samples = session.stop_and_take_samples();
+    let duration_secs = samples.len() as f64 / 16_000.0;
+    let speech_secs = estimate_speech_duration_secs(&samples);
+
+    let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
+    let asr_res = transcribe_audio(
+        &prefs.asr_provider,
+        &ctrl.models_dir,
+        &samples,
+        &prefs.selected_languages,
+        &dict_terms,
+    )
+    .await;
+
+    let output = match asr_res {
+        Ok(o) => o,
+        Err(err) => {
+            if prefs.enable_sounds {
+                play_chime_async(ChimeKind::Error);
+            }
+            if let Ok(mut guard) = ctrl.shared.lock() {
+                guard.dictation_phase = DictationPhase::Error(err.to_string());
+            }
+            ctrl.broadcast_state(app);
+            return Err(err.to_string());
+        }
+    };
+
+    if output.text.trim().is_empty() {
+        if let Ok(mut guard) = ctrl.shared.lock() {
+            guard.dictation_phase = DictationPhase::Idle;
+        }
+        ctrl.broadcast_state(app);
+        return Ok(());
+    }
+
+    let final_text: String;
+    let mut command_label: Option<String> = None;
+    let mut num_corrected = 0;
+    let mut num_dict_rep = 0;
+
+    if was_command {
+        let selected = ctrl.platform.read_selected_text();
+        command_label = Some(output.text.clone());
+        match execute_command_mode(&output.text, selected.as_deref(), &prefs.llm_provider).await {
+            Ok(CommandOutcome::OpenWebSearchUrl(url)) => {
+                #[allow(deprecated)]
+                {
+                    let _ = tauri_plugin_shell::ShellExt::shell(app).open(&url, None);
+                }
+                final_text = output.text.clone();
+            }
+            Ok(CommandOutcome::InsertText(txt)) => {
+                final_text = txt;
+            }
+            Err(e) => {
+                if let Ok(mut guard) = ctrl.shared.lock() {
+                    guard.dictation_phase = DictationPhase::Error(e.to_string());
+                }
+                ctrl.broadcast_state(app);
+                return Err(e.to_string());
+            }
+        }
+    } else {
+        let dict_entries = ctrl.db.list_dictionary(None).unwrap_or_default();
+        let outcome = process_dictation(
+            &output.text,
+            prefs.cleanup_level,
+            prefs.ai_formatting,
+            &dict_entries,
+            &prefs.category_styles,
+            &ctx,
+            prefs.ide_file_tagging,
+            &prefs.llm_provider,
+        )
+        .await;
+        let _ = ctrl
+            .db
+            .record_dictionary_usage(&outcome.matched_dictionary_ids);
+        num_corrected = outcome.num_words_corrected;
+        num_dict_rep = outcome.num_dictionary_replacements;
+        final_text = outcome.formatted_text;
+    }
+
+    if !ctx.is_sensitive_field && !final_text.is_empty() {
+        let shift_ins = prefers_shift_insert(&ctx.app_name);
+        let _ = ctrl
+            .platform
+            .paste_text_into_active_app(&final_text, shift_ins);
+        if prefs.enable_sounds {
+            play_chime_async(ChimeKind::Paste);
+        }
+    }
+
+    let id = Uuid::new_v4().to_string();
+    let word_count = final_text.split_whitespace().count() as i32;
+    let wav_blob = encode_wav_16k(&samples).ok();
+    let item = HistoryItem {
+        transcript_entity_id: id.clone(),
+        asr_text: output.text,
+        formatted_text: final_text.clone(),
+        edited_text: None,
+        tone_matched_text: None,
+        timestamp: Utc::now(),
+        duration_secs,
+        speech_duration_secs: speech_secs,
+        num_words: word_count,
+        app: if ctx.app_name.is_empty() {
+            None
+        } else {
+            Some(ctx.app_name)
+        },
+        url: ctx.url,
+        platform: ctrl.platform.platform_name().to_string(),
+        e2e_latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+        language: prefs.selected_languages.first().cloned(),
+        detected_language: output.detected_language,
+        transcript_command: command_label,
+        has_reverted_ai: false,
+        num_words_corrected: num_corrected,
+        num_dictionary_replacements: num_dict_rep,
+        is_archived: false,
+        has_audio_blob: wav_blob.is_some(),
+        feedback: None,
+    };
+
+    if !matches!(
+        prefs.local_data_policy,
+        local_flow_core::LocalDataPolicy::NeverStore
+    ) {
+        let _ = ctrl.db.insert_history(&item, wav_blob.as_deref());
+        let _ = ctrl.db.enforce_retention_policy(prefs.local_data_policy);
+    }
+
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.dictation_phase = DictationPhase::Idle;
+        guard.last_transcript_id = Some(id);
+        guard.last_transcript_text = Some(final_text);
+    }
+    ctrl.refresh_stats();
+    ctrl.broadcast_state(app);
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Tauri IPC Commands
+// -----------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_shared_state(ctrl: State<'_, Arc<AppController>>) -> Result<SharedAppState, String> {
+    ctrl.refresh_stats();
+    ctrl.shared
+        .lock()
+        .map(|g| g.clone())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_prefs(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    prefs: UserPrefs,
+) -> Result<(), String> {
+    ctrl.save_prefs_to_disk(&prefs);
+    if let Ok(mut sm) = ctrl.shortcut_sm.lock() {
+        sm.update_bindings(&prefs.shortcuts, prefs.triple_tap_notetaker);
+    }
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.prefs = prefs;
+    }
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_dictation(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    mode: String,
+) -> Result<(), String> {
+    start_dictation_internal(&app, &ctrl, &mode).await
+}
+
+#[tauri::command]
+async fn stop_and_transcribe(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    stop_and_transcribe_internal(&app, &ctrl).await
+}
+
+#[tauri::command]
+fn cancel_dictation(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    if let Ok(mut rec) = ctrl.recording.lock() {
+        let _ = rec.take();
+    }
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.dictation_phase = DictationPhase::Idle;
+    }
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn list_history(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<HistoryItem>, String> {
+    ctrl.db.list_history(200, 0).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_revert_ai(
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+    reverted: bool,
+) -> Result<Option<HistoryItem>, String> {
+    ctrl.db
+        .toggle_revert_ai(&id, reverted)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_history_item(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+) -> Result<(), String> {
+    ctrl.db
+        .delete_history_item(&id)
+        .map_err(|e| e.to_string())?;
+    ctrl.refresh_stats();
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn retry_history_audio(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+) -> Result<(), String> {
+    let Some(wav_bytes) = ctrl.db.get_history_audio(&id).map_err(|e| e.to_string())? else {
+        return Err("No saved audio found for this dictation".to_string());
+    };
+    let samples: Vec<f32> = wav_bytes
+        .chunks_exact(2)
+        .skip(22)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / i16::MAX as f32)
+        .collect();
+    let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
+    let out = transcribe_audio(
+        &prefs.asr_provider,
+        &ctrl.models_dir,
+        &samples,
+        &prefs.selected_languages,
+        &dict_terms,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    ctrl.db
+        .push_notification("suggestion", "Retry Complete", &out.text)
+        .map_err(|e| e.to_string())?;
+    ctrl.refresh_stats();
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn copy_text(ctrl: State<'_, Arc<AppController>>, text: String) -> Result<(), String> {
+    ctrl.platform
+        .copy_text_to_clipboard(&text)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_dictionary(
+    ctrl: State<'_, Arc<AppController>>,
+    is_snippet: Option<bool>,
+) -> Result<Vec<DictionaryEntry>, String> {
+    ctrl.db
+        .list_dictionary(is_snippet)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_dictionary_entry(
+    ctrl: State<'_, Arc<AppController>>,
+    phrase: String,
+    replacement: Option<String>,
+    is_snippet: bool,
+) -> Result<DictionaryEntry, String> {
+    ctrl.db
+        .upsert_dictionary_entry(&phrase, replacement.as_deref(), None, is_snippet, "manual")
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_dictionary_entry(ctrl: State<'_, Arc<AppController>>, id: String) -> Result<(), String> {
+    ctrl.db
+        .delete_dictionary_entry(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_dictionary_csv(
+    ctrl: State<'_, Arc<AppController>>,
+    csv_text: String,
+) -> Result<usize, String> {
+    ctrl.db
+        .import_dictionary_csv(&csv_text)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_notes(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<NoteItem>, String> {
+    ctrl.db.list_notes().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_note(
+    ctrl: State<'_, Arc<AppController>>,
+    note: NoteItem,
+    save_version_source: Option<String>,
+) -> Result<(), String> {
+    ctrl.db
+        .upsert_note(&note, save_version_source.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_note_versions(
+    ctrl: State<'_, Arc<AppController>>,
+    note_id: String,
+) -> Result<Vec<NoteVersion>, String> {
+    ctrl.db
+        .list_note_versions(&note_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_transform_card(
+    ctrl: State<'_, Arc<AppController>>,
+    card_id: String,
+    input_text: String,
+) -> Result<String, String> {
+    let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    let card = prefs
+        .transform_cards
+        .into_iter()
+        .find(|c| c.id == card_id)
+        .ok_or_else(|| "Transform card not found".to_string())?;
+    run_transform(
+        &prefs.llm_provider,
+        &card.prompt,
+        &card.writing_samples,
+        &input_text,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_custom_prompt_on_text(
+    ctrl: State<'_, Arc<AppController>>,
+    instruction: String,
+    input_text: String,
+) -> Result<String, String> {
+    let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    run_transform(&prefs.llm_provider, &instruction, &[], &input_text)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_meetings(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<MeetingItem>, String> {
+    ctrl.db.list_meetings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_folders(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<FolderItem>, String> {
+    ctrl.db.list_folders().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_folder(
+    ctrl: State<'_, Arc<AppController>>,
+    name: String,
+    description: String,
+) -> Result<FolderItem, String> {
+    ctrl.db
+        .upsert_folder(&Uuid::new_v4().to_string(), &name, &description)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_todos(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<TodoItem>, String> {
+    ctrl.db.list_todos(None).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn add_todo(
+    ctrl: State<'_, Arc<AppController>>,
+    meeting_id: Option<String>,
+    title: String,
+) -> Result<(), String> {
+    let now = Utc::now();
+    ctrl.db
+        .upsert_todo(&TodoItem {
+            id: Uuid::new_v4().to_string(),
+            meeting_id,
+            title,
+            status: "open".into(),
+            sort_order: 0,
+            created_at: now,
+            modified_at: now,
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn start_meeting_recording(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    let device_id = ctrl
+        .shared
+        .lock()
+        .map_err(|e| e.to_string())?
+        .prefs
+        .override_audio_device_id
+        .clone();
+    let session = RecordingSession::start(device_id.as_deref()).map_err(|e| e.to_string())?;
+    let meeting_id = Uuid::new_v4().to_string();
+    let now = Utc::now();
+    ctrl.db
+        .upsert_meeting(&MeetingItem {
+            id: meeting_id.clone(),
+            title: format!("Meeting {}", now.format("%b %d, %H:%M")),
+            created_at: now,
+            modified_at: now,
+            ended_at: None,
+            recorded_ms: 0,
+            notes: String::new(),
+            summary: String::new(),
+            transcript: Vec::new(),
+            participant_names: vec!["You".into()],
+            calendar_event_id: None,
+            folder_id: None,
+            is_deleted: false,
+        })
+        .map_err(|e| e.to_string())?;
+
+    if let Ok(mut mr) = ctrl.meeting_recording.lock() {
+        *mr = Some((meeting_id.clone(), session));
+    }
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.meeting_phase = MeetingPhase::Recording {
+            meeting_id,
+            started_at: now,
+            elapsed_secs: 0,
+        };
+    }
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn stop_meeting_recording(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    let taken = ctrl
+        .meeting_recording
+        .lock()
+        .map_err(|e| e.to_string())?
+        .take();
+    let Some((meeting_id, session)) = taken else {
+        return Ok(());
+    };
+    let samples = session.stop_and_take_samples();
+    let recorded_ms = ((samples.len() as f64 / 16_000.0) * 1000.0) as i64;
+    let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.meeting_phase = MeetingPhase::Summarizing {
+            meeting_id: meeting_id.clone(),
+        };
+    }
+    ctrl.broadcast_state(&app);
+
+    let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
+    let transcript_text = transcribe_audio(
+        &prefs.asr_provider,
+        &ctrl.models_dir,
+        &samples,
+        &prefs.selected_languages,
+        &dict_terms,
+    )
+    .await
+    .map(|o| o.text)
+    .unwrap_or_else(|e| format!("[Transcription skipped: {e}]"));
+
+    let segments = if transcript_text.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![TranscriptSegment {
+            entry_id: Uuid::new_v4().to_string(),
+            speaker_id: "speaker_you".into(),
+            speaker_name: "You".into(),
+            speaker_color: "#054D3D".into(),
+            start_ms: 0,
+            end_ms: recorded_ms.max(0) as u64,
+            text: transcript_text,
+        }]
+    };
+
+    if let Ok(mut meetings) = ctrl.db.list_meetings() {
+        if let Some(m) = meetings.iter_mut().find(|m| m.id == meeting_id) {
+            m.ended_at = Some(Utc::now());
+            m.modified_at = Utc::now();
+            m.recorded_ms = recorded_ms;
+            m.transcript = segments.clone();
+            m.summary = summarize_meeting(&prefs.llm_provider, &m.title, &segments, &m.notes)
+                .await
+                .unwrap_or_default();
+            let _ = ctrl.db.upsert_meeting(m);
+        }
+    }
+
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.meeting_phase = MeetingPhase::Idle;
+    }
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn save_meeting_notes(
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+    title: String,
+    notes: String,
+) -> Result<(), String> {
+    let mut meetings = ctrl.db.list_meetings().map_err(|e| e.to_string())?;
+    if let Some(m) = meetings.iter_mut().find(|m| m.id == id) {
+        m.title = title;
+        m.notes = notes;
+        m.modified_at = Utc::now();
+        ctrl.db.upsert_meeting(m).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn regenerate_meeting_summary(
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+) -> Result<String, String> {
+    let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    let mut meetings = ctrl.db.list_meetings().map_err(|e| e.to_string())?;
+    let m = meetings
+        .iter_mut()
+        .find(|m| m.id == id)
+        .ok_or_else(|| "Meeting not found".to_string())?;
+    let summary = summarize_meeting(&prefs.llm_provider, &m.title, &m.transcript, &m.notes)
+        .await
+        .map_err(|e| e.to_string())?;
+    m.summary = summary.clone();
+    m.modified_at = Utc::now();
+    ctrl.db.upsert_meeting(m).map_err(|e| e.to_string())?;
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn ask_notetaker(
+    ctrl: State<'_, Arc<AppController>>,
+    meeting_id: Option<String>,
+    question: String,
+) -> Result<String, String> {
+    let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    let meetings = ctrl.db.list_meetings().map_err(|e| e.to_string())?;
+    let context_blob = meetings
+        .iter()
+        .filter(|m| meeting_id.as_ref().is_none_or(|id| id == &m.id))
+        .take(5)
+        .map(|m| {
+            let t = m
+                .transcript
+                .iter()
+                .map(|s| format!("[{}] {}", s.speaker_name, s.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "### {}\nSummary:\n{}\nNotes:\n{}\nTranscript:\n{}",
+                m.title, m.summary, m.notes, t
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n");
+
+    let sys = "You are Local Flow Ask Anything. Answer the user's question concisely using ONLY the provided meeting records.";
+    let user_msg = format!("Question: {question}\n\nMeetings:\n{context_blob}");
+    let answer = run_llm_prompt(&prefs.llm_provider, sys, &user_msg)
+        .await
+        .unwrap_or_else(|_| format!("Matched meetings context:\n\n{context_blob}"));
+
+    let chat_id = meeting_id.clone().unwrap_or_else(|| "global".into());
+    let _ = ctrl.db.append_notetaker_chat(
+        &chat_id,
+        meeting_id.as_deref(),
+        "Ask Local Flow",
+        "user",
+        &question,
+    );
+    let _ = ctrl.db.append_notetaker_chat(
+        &chat_id,
+        meeting_id.as_deref(),
+        "Ask Local Flow",
+        "assistant",
+        &answer,
+    );
+    Ok(answer)
+}
+
+#[tauri::command]
+fn list_models(ctrl: State<'_, Arc<AppController>>) -> Vec<ModelCatalogEntry> {
+    builtin_model_catalog(&ctrl.models_dir)
+}
+
+#[tauri::command]
+async fn download_model(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    model_id: String,
+) -> Result<String, String> {
+    let path = download_model_with_progress(&ctrl.models_dir, &model_id, |done, total| {
+        let _ = app.emit(
+            "local-flow://model-progress",
+            serde_json::json!({ "model_id": model_id, "downloaded": done, "total": total }),
+        );
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(format!("Downloaded to {}", path.display()))
+}
+
+#[tauri::command]
+fn export_backup_zip(ctrl: State<'_, Arc<AppController>>, path: String) -> Result<(), String> {
+    let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    ctrl.db
+        .export_backup_zip(path, &prefs)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_backup_zip(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    path: String,
+) -> Result<(), String> {
+    let prefs = ctrl.db.import_backup_zip(path).map_err(|e| e.to_string())?;
+    ctrl.save_prefs_to_disk(&prefs);
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.prefs = prefs;
+    }
+    ctrl.refresh_stats();
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn list_notifications(
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<Vec<NotificationItem>, String> {
+    ctrl.db.list_notifications().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn mark_notifications_read(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    ctrl.db
+        .mark_all_notifications_read()
+        .map_err(|e| e.to_string())?;
+    ctrl.refresh_stats();
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn open_hub_window(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("hub") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_scratchpad_window(app: AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        if let Some(w) = app.get_webview_window("scratchpad") {
+            let _ = w.show();
+            let _ = w.set_focus();
+            return Ok(());
+        }
+        let _ = WebviewWindowBuilder::new(
+            &app,
+            "scratchpad",
+            WebviewUrl::App("index.html?view=scratchpad".into()),
+        )
+        .title("Local Flow Scratchpad")
+        .inner_size(940.0, 680.0)
+        .build();
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_context_menu(app: AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        if let Some(w) = app.get_webview_window("context_menu") {
+            let _ = w.show();
+            let _ = w.set_focus();
+            return Ok(());
+        }
+        let _ = WebviewWindowBuilder::new(
+            &app,
+            "context_menu",
+            WebviewUrl::App("index.html?view=context_menu".into()),
+        )
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .inner_size(240.0, 230.0)
+        .build();
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn close_context_menu(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("context_menu") {
+        let _ = w.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn snooze_flow_bar_1h(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    let until = Utc::now().timestamp_millis() + 3_600_000;
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.prefs.snoozed_until_epoch_ms = Some(until);
+        guard.prefs.show_flow_bar_always = false;
+        ctrl.save_prefs_to_disk(&guard.prefs);
+    }
+    if let Some(w) = app.get_webview_window("context_menu") {
+        let _ = w.hide();
+    }
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Entry Point (Desktop + Android)
+// -----------------------------------------------------------------------------
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| PathBuf::from("./local-flow-data"));
+            let db_path = data_dir.join("local_flow.sqlite");
+            let config_path = data_dir.join("config.json");
+            let models_dir = data_dir.join("models");
+
+            let db = Database::open(&db_path).expect("failed to initialize local_flow.sqlite");
+            let prefs = load_prefs_from_disk(&config_path);
+            let shortcut_sm = Arc::new(Mutex::new(ShortcutStateMachine::new(
+                &prefs.shortcuts,
+                prefs.triple_tap_notetaker,
+            )));
+            let stats = db.compute_usage_stats(Utc::now()).unwrap_or_default();
+
+            let shared = Arc::new(Mutex::new(SharedAppState {
+                dictation_phase: DictationPhase::Idle,
+                meeting_phase: MeetingPhase::Idle,
+                audio_levels: vec![0.1; 16],
+                active_context: ActiveWindowContext::default(),
+                last_transcript_id: None,
+                last_transcript_text: None,
+                unread_notifications: 0,
+                prefs: prefs.clone(),
+                stats,
+            }));
+
+            let ctrl = Arc::new(AppController {
+                db,
+                platform: create_platform_bridge(),
+                config_path,
+                models_dir,
+                shared,
+                recording: Arc::new(Mutex::new(None)),
+                meeting_recording: Arc::new(Mutex::new(None)),
+                shortcut_sm,
+            });
+            app.manage(Arc::clone(&ctrl));
+
+            // Create Desktop Overlay Flow Bar + System Tray
+            #[cfg(desktop)]
+            {
+                let overlay = WebviewWindowBuilder::new(
+                    app,
+                    "overlay",
+                    WebviewUrl::App("index.html?view=overlay".into()),
+                )
+                .title("Local Flow Bar")
+                .decorations(false)
+                .transparent(true)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .focused(false)
+                .inner_size(250.0, 58.0)
+                .build();
+
+                if let Ok(ov) = overlay {
+                    if let Some(rect) = ctrl.platform.cursor_monitor_work_area() {
+                        let (x, y) = match prefs.dock_edge {
+                            DockEdge::Bottom => {
+                                (rect.x + (rect.width - 250) / 2, rect.y + rect.height - 72)
+                            }
+                            DockEdge::Left => (rect.x + 16, rect.y + rect.height / 2 - 29),
+                            DockEdge::Right => {
+                                (rect.x + rect.width - 266, rect.y + rect.height / 2 - 29)
+                            }
+                        };
+                        let _ = ov.set_position(tauri::Position::Physical(
+                            tauri::PhysicalPosition::new(x, y),
+                        ));
+                    }
+                }
+
+                let open_hub_i =
+                    MenuItem::with_id(app, "open_hub", "Open Local Flow Hub", true, None::<&str>)?;
+                let open_scratch_i = MenuItem::with_id(
+                    app,
+                    "open_scratchpad",
+                    "Open Scratchpad",
+                    true,
+                    None::<&str>,
+                )?;
+                let quit_i = MenuItem::with_id(app, "quit", "Quit Local Flow", true, None::<&str>)?;
+                let tray_menu = Menu::with_items(app, &[&open_hub_i, &open_scratch_i, &quit_i])?;
+                let mut tray_builder = TrayIconBuilder::new()
+                    .menu(&tray_menu)
+                    .tooltip("Local Flow — Voice to Text");
+                if let Some(icon) = app.default_window_icon() {
+                    tray_builder = tray_builder.icon(icon.clone());
+                }
+                let _tray = tray_builder
+                    .on_menu_event(|app, ev| match ev.id.as_ref() {
+                        "open_hub" => {
+                            let _ = open_hub_window(app.clone());
+                        }
+                        "open_scratchpad" => {
+                            let _ = open_scratchpad_window(app.clone());
+                        }
+                        "quit" => {
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .build(app)?;
+
+                // Global keyboard/mouse hook loop -> ShortcutStateMachine
+                let (key_tx, key_rx) = std::sync::mpsc::channel();
+                let _ = ctrl.platform.start_global_key_listener(key_tx);
+                let ctrl_hk = Arc::clone(&ctrl);
+                let app_hk = app.handle().clone();
+                std::thread::spawn(move || {
+                    while let Ok(ev) = key_rx.recv() {
+                        let events = if let Ok(mut sm) = ctrl_hk.shortcut_sm.lock() {
+                            if ev.is_down {
+                                sm.on_key_down(&ev.key, ev.timestamp_ms)
+                            } else {
+                                sm.on_key_up(&ev.key, ev.timestamp_ms)
+                            }
+                        } else {
+                            Vec::new()
+                        };
+
+                        for sev in events {
+                            let c = Arc::clone(&ctrl_hk);
+                            let a = app_hk.clone();
+                            tauri::async_runtime::spawn(async move {
+                                match sev {
+                                    ShortcutEvent::StartPushToTalk => {
+                                        let _ = start_dictation_internal(&a, &c, "ptt").await;
+                                    }
+                                    ShortcutEvent::StopPushToTalk => {
+                                        let _ = stop_and_transcribe_internal(&a, &c).await;
+                                    }
+                                    ShortcutEvent::ToggleHandsFree => {
+                                        let is_idle = c
+                                            .shared
+                                            .lock()
+                                            .map(|g| {
+                                                matches!(g.dictation_phase, DictationPhase::Idle)
+                                            })
+                                            .unwrap_or(true);
+                                        if is_idle {
+                                            let _ = start_dictation_internal(&a, &c, "hands_free")
+                                                .await;
+                                        } else {
+                                            let _ = stop_and_transcribe_internal(&a, &c).await;
+                                        }
+                                    }
+                                    ShortcutEvent::StartCommandMode => {
+                                        let _ = start_dictation_internal(&a, &c, "command").await;
+                                    }
+                                    ShortcutEvent::StopCommandMode => {
+                                        let _ = stop_and_transcribe_internal(&a, &c).await;
+                                    }
+                                    ShortcutEvent::CancelActive => {
+                                        if let Ok(mut r) = c.recording.lock() {
+                                            let _ = r.take();
+                                        }
+                                        if let Ok(mut g) = c.shared.lock() {
+                                            g.dictation_phase = DictationPhase::Idle;
+                                        }
+                                        c.broadcast_state(&a);
+                                    }
+                                    ShortcutEvent::PasteLastText => {
+                                        if let Some(txt) = c
+                                            .shared
+                                            .lock()
+                                            .ok()
+                                            .and_then(|g| g.last_transcript_text.clone())
+                                        {
+                                            let _ =
+                                                c.platform.paste_text_into_active_app(&txt, false);
+                                        }
+                                    }
+                                    ShortcutEvent::CopyLastText => {
+                                        if let Some(txt) = c
+                                            .shared
+                                            .lock()
+                                            .ok()
+                                            .and_then(|g| g.last_transcript_text.clone())
+                                        {
+                                            let _ = c.platform.copy_text_to_clipboard(&txt);
+                                        }
+                                    }
+                                    ShortcutEvent::TriggerNotetaker => {
+                                        if let Some(w) = a.get_webview_window("hub") {
+                                            let _ = w.show();
+                                            let _ = w.set_focus();
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+
+            // 60ms reactive waveform & meeting timer loop
+            let ctrl_loop = Arc::clone(&ctrl);
+            let app_loop = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(65));
+                loop {
+                    interval.tick().await;
+                    let mut changed = false;
+                    let levels = ctrl_loop
+                        .recording
+                        .lock()
+                        .ok()
+                        .and_then(|r| r.as_ref().map(|s| s.current_levels()));
+                    if let Some(lv) = levels {
+                        if let Ok(mut g) = ctrl_loop.shared.lock() {
+                            g.audio_levels = lv;
+                            changed = true;
+                        }
+                    }
+                    if let Ok(mut g) = ctrl_loop.shared.lock() {
+                        if let MeetingPhase::Recording {
+                            started_at,
+                            ref mut elapsed_secs,
+                            ..
+                        } = g.meeting_phase
+                        {
+                            *elapsed_secs = (Utc::now() - started_at).num_seconds().max(0) as u64;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        ctrl_loop.broadcast_state(&app_loop);
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_shared_state,
+            update_prefs,
+            start_dictation,
+            stop_and_transcribe,
+            cancel_dictation,
+            list_history,
+            toggle_revert_ai,
+            delete_history_item,
+            retry_history_audio,
+            copy_text,
+            list_dictionary,
+            upsert_dictionary_entry,
+            delete_dictionary_entry,
+            import_dictionary_csv,
+            list_notes,
+            upsert_note,
+            list_note_versions,
+            run_transform_card,
+            run_custom_prompt_on_text,
+            list_meetings,
+            list_folders,
+            create_folder,
+            list_todos,
+            add_todo,
+            start_meeting_recording,
+            stop_meeting_recording,
+            save_meeting_notes,
+            regenerate_meeting_summary,
+            ask_notetaker,
+            list_models,
+            download_model,
+            export_backup_zip,
+            import_backup_zip,
+            list_notifications,
+            mark_notifications_read,
+            open_hub_window,
+            open_scratchpad_window,
+            open_context_menu,
+            close_context_menu,
+            snooze_flow_bar_1h,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Local Flow");
+}

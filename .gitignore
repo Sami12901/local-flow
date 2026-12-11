@@ -1,0 +1,40 @@
+# Rust & Cargo
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Trunk / WASM build output
+/ui/dist/
+/dist/
+.trunk/
+
+# Tauri & Android generated build artifacts
+/src-tauri/target/
+/src-tauri/gen/android/app/build/
+/src-tauri/gen/android/.gradle/
+/src-tauri/gen/android/local.properties
+/src-tauri/gen/android/app/src/main/jniLibs/
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Downloaded AI models & local runtime data
+*.gguf
+*.bin
+*.onnx
+*.ftz
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+/models/
+/data/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log
+.env

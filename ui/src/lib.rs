@@ -1,0 +1,339 @@
+pub mod components;
+pub mod tauri_bridge;
+
+use crate::components::brand::FlowLogoMark;
+use crate::components::hub_dictionary::HubDictionaryView;
+use crate::components::hub_home::HubHomeView;
+use crate::components::hub_insights::HubInsightsView;
+use crate::components::hub_notetaker::HubNotetakerView;
+use crate::components::hub_scratchpad::HubScratchpadView;
+use crate::components::hub_settings::HubSettingsView;
+use crate::components::hub_style_transforms::{HubStyleView, HubTransformsView};
+use crate::components::onboarding::OnboardingView;
+use crate::components::overlay::{ContextMenuView, OverlayView};
+use leptos::prelude::*;
+use local_flow_core::{NotificationItem, SharedAppState, ThemeMode, UserPrefs};
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct UpdatePrefsArg {
+    prefs: UserPrefs,
+}
+
+fn current_view_param() -> String {
+    let Some(win) = web_sys::window() else {
+        return "hub".to_string();
+    };
+    let search = win.location().search().unwrap_or_default();
+    if let Some(rest) = search.strip_prefix("?view=") {
+        return rest.split('&').next().unwrap_or("hub").to_string();
+    }
+    let hash = win.location().hash().unwrap_or_default();
+    if let Some(rest) = hash.strip_prefix("#/") {
+        return rest.to_string();
+    }
+    "hub".to_string()
+}
+
+fn apply_theme_to_dom(mode: ThemeMode, reduce_motion: bool) {
+    let Some(win) = web_sys::window() else { return };
+    let Some(doc) = win.document() else { return };
+    let Some(root) = doc.document_element() else {
+        return;
+    };
+
+    let resolved = match mode {
+        ThemeMode::Light => "light",
+        ThemeMode::Dark => "dark",
+        ThemeMode::System => {
+            let prefers_dark = win
+                .match_media("(prefers-color-scheme: dark)")
+                .ok()
+                .flatten()
+                .map(|m| m.matches())
+                .unwrap_or(false);
+            if prefers_dark {
+                "dark"
+            } else {
+                "light"
+            }
+        }
+    };
+    let _ = root.set_attribute("data-theme", resolved);
+
+    if let Some(body) = doc.body() {
+        let cls = body.class_list();
+        if reduce_motion {
+            let _ = cls.add_1("reduce-motion");
+        } else {
+            let _ = cls.remove_1("reduce-motion");
+        }
+    }
+}
+
+#[component]
+pub fn App() -> impl IntoView {
+    let view_kind = current_view_param();
+    let (state, set_state) = signal(SharedAppState::default());
+
+    if view_kind == "overlay" || view_kind == "context_menu" {
+        if let Some(body) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.body())
+        {
+            let _ = body.class_list().add_1("overlay-body");
+        }
+    }
+
+    // Initial state hydration & Tauri event subscription
+    Effect::new(move |_| {
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(initial) =
+                tauri_bridge::invoke_empty::<SharedAppState>("get_shared_state").await
+            {
+                apply_theme_to_dom(initial.prefs.theme, initial.prefs.reduce_motion);
+                set_state.set(initial);
+            }
+        });
+        tauri_bridge::listen_event("local-flow://state", move |val| {
+            if let Ok(next) = serde_json::from_value::<SharedAppState>(val) {
+                apply_theme_to_dom(next.prefs.theme, next.prefs.reduce_motion);
+                set_state.set(next);
+            }
+        });
+    });
+
+    Effect::new(move |_| {
+        let s = state.get();
+        apply_theme_to_dom(s.prefs.theme, s.prefs.reduce_motion);
+    });
+
+    match view_kind.as_str() {
+        "overlay" => view! { <OverlayView state=state /> }.into_any(),
+        "context_menu" => view! { <ContextMenuView /> }.into_any(),
+        "scratchpad" => {
+            view! { <HubScratchpadView state=state standalone_window=true /> }.into_any()
+        }
+        "feature_tour" => {
+            let on_finish = Callback::new(move |_| {
+                wasm_bindgen_futures::spawn_local(async {
+                    let _ = tauri_bridge::invoke_empty::<()>("open_hub_window").await;
+                });
+            });
+            view! { <OnboardingView state=state on_finish=on_finish /> }.into_any()
+        }
+        _ => view! { <HubShell state=state /> }.into_any(),
+    }
+}
+
+#[component]
+fn HubShell(state: ReadSignal<SharedAppState>) -> impl IntoView {
+    let (active_page, set_active_page) = signal("home");
+    let (sidebar_collapsed, set_sidebar_collapsed) = signal(false);
+    let (notif_open, set_notif_open) = signal(false);
+    let (notifs, set_notifs) = signal::<Vec<NotificationItem>>(Vec::new());
+    let (show_onboarding, set_show_onboarding) = signal(false);
+
+    let on_navigate = Callback::new(move |page: &'static str| {
+        set_active_page.set(page);
+    });
+
+    let toggle_theme = move |_| {
+        let mut p = state.get().prefs;
+        p.theme = match p.theme {
+            ThemeMode::System => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::System,
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ =
+                tauri_bridge::invoke::<_, ()>("update_prefs", &UpdatePrefsArg { prefs: p }).await;
+        });
+    };
+
+    let nav_items = [
+        ("home", "🏠", "Home"),
+        ("notetaker", "🎙", "Notetaker"),
+        ("dictionary", "📖", "Dictionary"),
+        ("snippets", "⚡", "Snippets"),
+        ("style", "✒️", "Style"),
+        ("transforms", "✨", "Transforms"),
+        ("scratchpad", "📝", "Scratchpad"),
+        ("insights", "📊", "Insights"),
+    ];
+
+    let bottom_items = [("settings", "⚙️", "Settings"), ("help", "❓", "Help")];
+
+    view! {
+        <Show
+            when=move || !show_onboarding.get()
+            fallback=move || {
+                let done = Callback::new(move |_| set_show_onboarding.set(false));
+                view! { <OnboardingView state=state on_finish=done /> }
+            }
+        >
+            <div class="hub-shell">
+                <aside class=move || if sidebar_collapsed.get() { "sidebar collapsed" } else { "sidebar" }>
+                    <div class="brand-row">
+                        <span style="color:var(--accent-teal);display:inline-flex;">
+                            <FlowLogoMark size=24 />
+                        </span>
+                        <Show when=move || !sidebar_collapsed.get()>
+                            <span class="brand-name">"Local Flow"</span>
+                        </Show>
+                    </div>
+
+                    <div class="nav-group">
+                        {nav_items.into_iter().map(|(id, icon, label)| view! {
+                            <button
+                                class=move || if active_page.get() == id { "nav-item active" } else { "nav-item" }
+                                on:click=move |_| set_active_page.set(id)
+                            >
+                                <span>{icon}</span>
+                                <Show when=move || !sidebar_collapsed.get()>
+                                    <span>{label}</span>
+                                </Show>
+                            </button>
+                        }).collect_view()}
+                    </div>
+
+                    <div class="nav-bottom">
+                        {bottom_items.into_iter().map(|(id, icon, label)| view! {
+                            <button
+                                class=move || if active_page.get() == id { "nav-item active" } else { "nav-item" }
+                                on:click=move |_| set_active_page.set(id)
+                            >
+                                <span>{icon}</span>
+                                <Show when=move || !sidebar_collapsed.get()>
+                                    <span>{label}</span>
+                                </Show>
+                            </button>
+                        }).collect_view()}
+                    </div>
+                </aside>
+
+                <div class="main-area">
+                    <header class="top-header">
+                        <div style="display:flex;align-items:center;gap:10px;">
+                            <button
+                                class="btn btn-sm btn-ghost"
+                                title="Toggle Sidebar (Ctrl+E)"
+                                on:click=move |_| set_sidebar_collapsed.update(|v| *v = !*v)
+                            >
+                                "☰"
+                            </button>
+                            <button
+                                class="mono-badge"
+                                style="cursor:pointer;"
+                                on:click=move |_| set_active_page.set("settings")
+                            >
+                                {move || match &state.get().prefs.asr_provider {
+                                    local_flow_core::AsrProviderConfig::LocalWhisper { model_id, .. } => format!("Local: {model_id}"),
+                                    local_flow_core::AsrProviderConfig::ByokOpenAiCompatible { provider_name, .. } => format!("BYOK: {provider_name}"),
+                                    _ => "ASR Ready".into(),
+                                }}
+                            </button>
+                        </div>
+
+                        <div class="header-actions">
+                            <button
+                                class="btn btn-sm"
+                                on:click=move |_| set_show_onboarding.set(true)
+                            >
+                                "Setup Tour"
+                            </button>
+                            <button
+                                class="btn btn-sm"
+                                on:click=move |_| {
+                                    set_notif_open.update(|v| *v = !*v);
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        if let Ok(list) = tauri_bridge::invoke_empty::<Vec<NotificationItem>>("list_notifications").await {
+                                            set_notifs.set(list);
+                                        }
+                                        let _ = tauri_bridge::invoke_empty::<()>("mark_notifications_read").await;
+                                    });
+                                }
+                            >
+                                {move || {
+                                    let unread = state.get().unread_notifications;
+                                    if unread > 0 { format!("🔔 {unread}") } else { "🔔".into() }
+                                }}
+                            </button>
+                            <button class="btn btn-sm" on:click=toggle_theme title="Cycle Theme (Light / Dark / System)">
+                                {move || match state.get().prefs.theme {
+                                    ThemeMode::Light => "☀️ Light",
+                                    ThemeMode::Dark => "🌙 Dark",
+                                    ThemeMode::System => "💻 System",
+                                }}
+                            </button>
+                        </div>
+                    </header>
+
+                    <Show when=move || notif_open.get()>
+                        <div style="position:fixed;top:64px;right:24px;width:320px;z-index:50;" class="card">
+                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                                <span style="font-weight:600;">"Notifications"</span>
+                                <button class="btn btn-sm btn-ghost" on:click=move |_| set_notif_open.set(false)>"✕"</button>
+                            </div>
+                            <Show
+                                when=move || !notifs.get().is_empty()
+                                fallback=|| view! { <div style="color:var(--ink-muted);font-size:0.86rem;">"You're all caught up."</div> }
+                            >
+                                <For
+                                    each=move || notifs.get()
+                                    key=|n| n.id.clone()
+                                    children=|n| view! {
+                                        <div style="padding:8px 0;border-bottom:1px solid var(--border-subtle);">
+                                            <div style="font-weight:600;font-size:0.86rem;">{n.title}</div>
+                                            <div style="font-size:0.8rem;color:var(--ink-muted);">{n.body}</div>
+                                        </div>
+                                    }
+                                />
+                            </Show>
+                        </div>
+                    </Show>
+
+                    <main class="page-scroll">
+                        {move || match active_page.get() {
+                            "home" => view! { <HubHomeView state=state on_navigate=on_navigate /> }.into_any(),
+                            "notetaker" => view! { <HubNotetakerView state=state /> }.into_any(),
+                            "dictionary" => view! { <HubDictionaryView initial_snippets=false /> }.into_any(),
+                            "snippets" => view! { <HubDictionaryView initial_snippets=true /> }.into_any(),
+                            "style" => view! { <HubStyleView state=state /> }.into_any(),
+                            "transforms" => view! { <HubTransformsView state=state /> }.into_any(),
+                            "scratchpad" => view! { <HubScratchpadView state=state standalone_window=false /> }.into_any(),
+                            "insights" => view! { <HubInsightsView state=state /> }.into_any(),
+                            "settings" => view! { <HubSettingsView state=state /> }.into_any(),
+                            _ => view! {
+                                <div class="page-container">
+                                    <h1 class="display-title">"Local Flow " <em>"Help & Open Source"</em></h1>
+                                    <div class="card">
+                                        <p style="margin-top:0;line-height:1.55;">
+                                            "Local Flow is an MIT/Apache-2.0 open-source voice-to-text productivity suite written in 100% Rust for Windows, Linux (X11 & Wayland), and Android."
+                                        </p>
+                                        <ul style="line-height:1.7;padding-left:20px;">
+                                            <li><strong>"Hold Ctrl+Win"</strong>" — Push-to-Talk in any window"</li>
+                                            <li><strong>"Double-tap Ctrl+Win (or Ctrl+Win+Space)"</strong>" — Hands-Free Lock"</li>
+                                            <li><strong>"Ctrl+Alt+Win"</strong>" — Command Mode (rewrite selected text or ask Perplexity)"</li>
+                                            <li><strong>"Alt+Win+M (or Triple-tap)"</strong>" — Meeting Notetaker"</li>
+                                            <li><strong>"Alt+1 / Alt+2"</strong>" — Polish & Prompt Engineer Transforms"</li>
+                                        </ul>
+                                    </div>
+                                </div>
+                            }.into_any(),
+                        }}
+                    </main>
+                </div>
+
+                // Android / Compact Bottom Tab Bar
+                <nav class="mobile-nav">
+                    <button class="btn btn-sm btn-ghost" on:click=move |_| set_active_page.set("home")>"Home"</button>
+                    <button class="btn btn-sm btn-ghost" on:click=move |_| set_active_page.set("dictionary")>"Dict"</button>
+                    <button class="btn btn-sm btn-ghost" on:click=move |_| set_active_page.set("snippets")>"Snippets"</button>
+                    <button class="btn btn-sm btn-ghost" on:click=move |_| set_active_page.set("notetaker")>"Notes"</button>
+                    <button class="btn btn-sm btn-ghost" on:click=move |_| set_active_page.set("settings")>"Settings"</button>
+                </nav>
+            </div>
+        </Show>
+    }
+}

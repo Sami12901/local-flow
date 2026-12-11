@@ -1,0 +1,25 @@
+[package]
+name = "local-flow-asr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Model catalog, HuggingFace downloader, local Whisper/ONNX inference, and optional BYOK ASR providers."
+
+[features]
+default = []
+local-whisper = ["dep:whisper-rs"]
+
+[dependencies]
+local-flow-core.workspace = true
+local-flow-audio = { path = "../local-flow-audio" }
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+whatlang = "0.16"
+whisper-rs = { version = "0.13", optional = true }

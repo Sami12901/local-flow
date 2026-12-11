@@ -1,0 +1,16 @@
+[package]
+name = "local-flow-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Cross-platform microphone capture, system loopback, 16-band waveform metering, WAV encoding, and clean-room chimes."
+
+[dependencies]
+local-flow-core.workspace = true
+cpal = "0.15"
+hound = "3.5"
+rodio = { version = "0.20", default-features = false, features = ["wav"] }
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

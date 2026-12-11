@@ -1,0 +1,290 @@
+use crate::components::brand::SparkleMark;
+use crate::tauri_bridge;
+use leptos::prelude::*;
+use local_flow_core::{DictationPhase, HistoryItem, SharedAppState};
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct IdArg {
+    id: String,
+}
+
+#[derive(Serialize)]
+struct RevertArg {
+    id: String,
+    reverted: bool,
+}
+
+#[derive(Serialize)]
+struct StartDictationArg {
+    mode: String,
+}
+
+#[component]
+pub fn HubHomeView(
+    state: ReadSignal<SharedAppState>,
+    on_navigate: Callback<&'static str>,
+) -> impl IntoView {
+    let (history, set_history) = signal::<Vec<HistoryItem>>(Vec::new());
+    let (search, set_search) = signal(String::new());
+    let (copied_id, set_copied_id) = signal::<Option<String>>(None);
+
+    let load_history = move || {
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(items) = tauri_bridge::invoke_empty::<Vec<HistoryItem>>("list_history").await
+            {
+                set_history.set(items);
+            }
+        });
+    };
+
+    Effect::new(move |_| {
+        let _ = state.get().last_transcript_id;
+        load_history();
+    });
+
+    let toggle_dictation = move |_| {
+        let phase = state.get().dictation_phase;
+        wasm_bindgen_futures::spawn_local(async move {
+            if matches!(phase, DictationPhase::Idle) {
+                let _ = tauri_bridge::invoke::<_, ()>(
+                    "start_dictation",
+                    &StartDictationArg {
+                        mode: "hands_free".into(),
+                    },
+                )
+                .await;
+            } else {
+                let _ = tauri_bridge::invoke_empty::<()>("stop_and_transcribe").await;
+            }
+        });
+    };
+
+    let filtered_history = move || {
+        let q = search.get().to_lowercase();
+        history
+            .get()
+            .into_iter()
+            .filter(|h| {
+                q.is_empty()
+                    || h.formatted_text.to_lowercase().contains(&q)
+                    || h.asr_text.to_lowercase().contains(&q)
+                    || h.app.as_deref().unwrap_or("").to_lowercase().contains(&q)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    view! {
+        <div class="page-container">
+            <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap;">
+                <div>
+                    <h1 class="display-title">
+                        "Welcome back, " <em>{move || state.get().prefs.display_name}</em>
+                    </h1>
+                    <p style="margin:6px 0 0;color:var(--ink-muted);font-size:0.95rem;">
+                        "Speak naturally in any app. 100% local, free, and open-source."
+                    </p>
+                </div>
+                <div style="display:flex;gap:10px;align-items:center;">
+                    <span class="mono-badge">"Hold Ctrl+Win"</span>
+                    <button class="btn btn-lilac" on:click=toggle_dictation>
+                        {move || if matches!(state.get().dictation_phase, DictationPhase::Idle) {
+                            "🎙 Start Dictating"
+                        } else {
+                            "✓ Stop & Paste"
+                        }}
+                    </button>
+                </div>
+            </div>
+
+            <div class="grid-3">
+                <div class="card">
+                    <div class="stat-label">"Words this week"</div>
+                    <div class="stat-value">{move || state.get().stats.words_this_week}</div>
+                    <div style="margin-top:4px;font-size:0.8rem;color:var(--ink-muted);">
+                        "Unlimited • Free forever"
+                    </div>
+                </div>
+                <div class="card-teal">
+                    <div class="stat-label">"Average speed"</div>
+                    <div class="stat-value">{move || format!("{} wpm", state.get().stats.average_wpm)}</div>
+                    <div style="margin-top:4px;font-size:0.8rem;opacity:0.8;">
+                        "~4x faster than typing"
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="stat-label">"Day streak"</div>
+                    <div class="stat-value">{move || format!("{} days", state.get().stats.day_streak)}</div>
+                    <div style="margin-top:4px;font-size:0.8rem;color:var(--ink-muted);">
+                        {move || format!("{} total words", state.get().stats.total_words)}
+                    </div>
+                </div>
+            </div>
+
+            <div class="card-stone" style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;">
+                <div>
+                    <div style="font-weight:600;font-size:1rem;">"Meeting Notetaker (Bot-free)"</div>
+                    <div style="color:var(--ink-muted);font-size:0.88rem;margin-top:2px;">
+                        "Capture mic + system audio locally with live transcript, speaker tags, and AI summary."
+                    </div>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                    <span class="mono-badge">"Alt+Win+M"</span>
+                    <button
+                        class="btn btn-teal"
+                        on:click=move |_| {
+                            wasm_bindgen_futures::spawn_local(async {
+                                let _ = tauri_bridge::invoke_empty::<()>("start_meeting_recording").await;
+                            });
+                            on_navigate.run("notetaker");
+                        }
+                    >
+                        "Start Meeting"
+                    </button>
+                </div>
+            </div>
+
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+                <h2 style="font-family:var(--font-display);font-size:1.5rem;font-weight:400;margin:0;">
+                    "Recent Activity"
+                </h2>
+                <input
+                    class="input"
+                    style="max-width:280px;"
+                    placeholder="Search transcripts or apps…"
+                    prop:value=search
+                    on:input=move |ev| set_search.set(event_target_value(&ev))
+                />
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:10px;">
+                <Show
+                    when=move || !filtered_history().is_empty()
+                    fallback=|| view! {
+                        <div class="card" style="text-align:center;padding:34px;">
+                            <div style="font-family:var(--font-display);font-size:1.35rem;">"No dictations yet"</div>
+                            <p style="color:var(--ink-muted);margin:6px 0 0;">
+                                "Hold Ctrl+Win anywhere (or click Start Dictating above) to create your first transcript."
+                            </p>
+                        </div>
+                    }
+                >
+                    <For
+                        each=filtered_history
+                        key=|item| item.transcript_entity_id.clone()
+                        children=move |item: HistoryItem| {
+                            let id_copy = item.transcript_entity_id.clone();
+                            let id_copy_badge = item.transcript_entity_id.clone();
+                            let id_revert = item.transcript_entity_id.clone();
+                            let id_retry = item.transcript_entity_id.clone();
+                            let id_del = item.transcript_entity_id.clone();
+                            let is_cmd = item.transcript_command.is_some();
+                            let reverted = item.has_reverted_ai;
+                            let display_text = if reverted {
+                                item.asr_text.clone()
+                            } else {
+                                item.formatted_text.clone()
+                            };
+                            let text_for_copy = display_text.clone();
+                            let time_label = item.timestamp.format("%b %d · %H:%M").to_string();
+                            let app_label = item.app.clone().unwrap_or_else(|| "Desktop".into());
+
+                            view! {
+                                <div class="history-row">
+                                    <div style="min-width:0;flex:1;">
+                                        <div style="display:flex;align-items:center;gap:8px;margin-bottom:5px;flex-wrap:wrap;">
+                                            <span style="font-size:0.78rem;font-weight:600;color:var(--ink-muted);">
+                                                {time_label}
+                                            </span>
+                                            <span class="mono-badge">{app_label}</span>
+                                            {if is_cmd {
+                                                view! {
+                                                    <span class="mono-badge" style="background:var(--accent-lilac);color:#1A1A1A;">
+                                                        <SparkleMark size=11 /> " Command"
+                                                    </span>
+                                                }.into_any()
+                                            } else {
+                                                view! { <span></span> }.into_any()
+                                            }}
+                                            {if reverted {
+                                                view! { <span class="mono-badge">"Raw ASR"</span> }.into_any()
+                                            } else {
+                                                view! { <span></span> }.into_any()
+                                            }}
+                                        </div>
+                                        <div style="font-size:0.96rem;line-height:1.45;white-space:pre-wrap;">
+                                            {display_text}
+                                        </div>
+                                    </div>
+                                    <div class="history-actions">
+                                        <button
+                                            class="btn btn-sm"
+                                            on:click=move |_| {
+                                                let txt = text_for_copy.clone();
+                                                let cid = id_copy.clone();
+                                                wasm_bindgen_futures::spawn_local(async move {
+                                                    #[derive(Serialize)]
+                                                    struct CopyArg { text: String }
+                                                    let _ = tauri_bridge::invoke::<_, ()>("copy_text", &CopyArg { text: txt }).await;
+                                                    set_copied_id.set(Some(cid));
+                                                });
+                                            }
+                                        >
+                                            {move || if copied_id.get().as_deref() == Some(&id_copy_badge) { "Copied ✓" } else { "Copy" }}
+                                        </button>
+                                        <button
+                                            class="btn btn-sm"
+                                            title="Toggle between raw ASR and AI formatted text"
+                                            on:click=move |_| {
+                                                let id = id_revert.clone();
+                                                wasm_bindgen_futures::spawn_local(async move {
+                                                    let _ = tauri_bridge::invoke::<_, Option<HistoryItem>>(
+                                                        "toggle_revert_ai",
+                                                        &RevertArg { id, reverted: !reverted },
+                                                    ).await;
+                                                    load_history();
+                                                });
+                                            }
+                                        >
+                                            {if reverted { "Redo AI" } else { "Undo AI" }}
+                                        </button>
+                                        {if item.has_audio_blob {
+                                            view! {
+                                                <button
+                                                    class="btn btn-sm"
+                                                    on:click=move |_| {
+                                                        let id = id_retry.clone();
+                                                        wasm_bindgen_futures::spawn_local(async move {
+                                                            let _ = tauri_bridge::invoke::<_, ()>("retry_history_audio", &IdArg { id }).await;
+                                                            load_history();
+                                                        });
+                                                    }
+                                                >
+                                                    "Retry"
+                                                </button>
+                                            }.into_any()
+                                        } else {
+                                            view! { <span></span> }.into_any()
+                                        }}
+                                        <button
+                                            class="btn btn-sm btn-danger"
+                                            on:click=move |_| {
+                                                let id = id_del.clone();
+                                                wasm_bindgen_futures::spawn_local(async move {
+                                                    let _ = tauri_bridge::invoke::<_, ()>("delete_history_item", &IdArg { id }).await;
+                                                    load_history();
+                                                });
+                                            }
+                                        >
+                                            "Delete"
+                                        </button>
+                                    </div>
+                                </div>
+                            }
+                        }
+                    />
+                </Show>
+            </div>
+        </div>
+    }
+}

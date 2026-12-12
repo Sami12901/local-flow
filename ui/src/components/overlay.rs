@@ -81,15 +81,9 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
         });
     };
 
-    // Drag the whole bar around the desktop via Tauri's drag region.
-    let start_drag = move |ev: web_sys::MouseEvent| {
-        if ev.button() != 0 {
-            return;
-        }
-        wasm_bindgen_futures::spawn_local(async {
-            let _ = tauri_bridge::invoke_empty::<()>("start_drag_overlay").await;
-        });
-    };
+    // The collapsed orb and the idle pill are click targets, so dragging is
+    // exposed through the tray menu instead of a drag region that would eat
+    // the click that starts dictation.
 
     view! {
         <div class="overlay-stage" on:contextmenu=open_context_menu>
@@ -100,8 +94,8 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         let secs = elapsed_secs % 60;
                         view! {
                             <div class="flow-bar is-live" title="Meeting recording is running">
-                                <span class="live-dot"></span>
-                                <span class="flow-bar-clock">{format!("{mins:02}:{secs:02}")}</span>
+                                <span class="live-dot" data-tauri-drag-region=""></span>
+                                <span class="flow-bar-clock" data-tauri-drag-region="">{format!("{mins:02}:{secs:02}")}</span>
                                 <span class="flow-bar-sep"></span>
                                 <button
                                     class="bar-btn bar-btn-quiet"
@@ -120,9 +114,7 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         view! {
                             <div
                                 class="flow-bar is-idle"
-                                data-tauri-drag-region=""
-                                title="Click to dictate — drag to move. Right-click for options."
-                                on:mousedown=start_drag
+                                title="Click to dictate. Right-click for options."
                                 on:click=start_hands_free
                             >
                                 <span class="flow-bar-mic"><MicMark size=15 /></span>

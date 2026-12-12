@@ -1,12 +1,22 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for Local Flow Hub, Overlay, Scratchpad, and Context Menu windows",
+  "description": "Capability for the Local Flow Hub, floating Flow Bar, Scratchpad and context menu windows",
   "windows": ["hub", "overlay", "scratchpad", "context_menu"],
   "permissions": [
     "core:default",
     "core:event:default",
     "core:window:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-size",
+    "core:window:allow-set-position",
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-set-skip-taskbar",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-is-visible",
+    "core:webview:default",
+    "core:app:default",
     "shell:allow-open"
   ]
 }

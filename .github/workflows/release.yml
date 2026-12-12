@@ -1,0 +1,164 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (e.g. v0.2.0)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  # ---------------------------------------------------------------- Android --
+  android:
+    name: Android APK (signed, arm64 + armv7)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Android SDK packages
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platforms;android-37.0" "build-tools;36.0.0"
+          # cargo-ndk needs an NDK: reuse the one on the runner image, else install one.
+          NDK_DIR="${ANDROID_NDK_HOME:-}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n1 || true)
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            sdkmanager --install "ndk;27.2.12479018"
+            NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown, aarch64-linux-android, armv7-linux-androideabi
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tooling
+        run: |
+          cargo install trunk --locked
+          cargo install tauri-cli --version "^2" --locked
+          cargo install cargo-ndk --locked
+
+      - name: Build signed release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          LOCAL_FLOW_KEYSTORE: ${{ github.workspace }}/release.keystore
+          LOCAL_FLOW_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || 'android' }}
+          LOCAL_FLOW_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'androiddebugkey' }}
+          LOCAL_FLOW_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || 'android' }}
+        run: |
+          set -euo pipefail
+          # Restore the signing keystore when the repo secret is configured,
+          # otherwise fall back to the debug key so the APK still installs.
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > release.keystore
+          else
+            keytool -genkeypair -v -keystore release.keystore \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Local Flow, OU=Release, O=Local Flow, L=Dhaka, C=BD"
+          fi
+          cargo tauri android init --ci
+          cargo tauri android build --apk --target aarch64 --target armv7
+          echo "--- produced ---"
+          find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -print
+
+      - name: Verify the APK is really signed
+        run: |
+          set -euo pipefail
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk' -print -quit)
+          test -n "$APK"
+          echo "APK=$APK"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          "$BT/apksigner" verify --print-certs "$APK"
+          "$BT/apksigner" verify "$APK" || { echo "APK IS NOT SIGNED"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: local-flow-android
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+
+  # ---------------------------------------------------------------- Desktop --
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+          - os: ubuntu-22.04
+            platform: linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf libx11-dev libxdo-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+      - name: Tooling
+        run: cargo install trunk --locked && cargo install tauri-cli --version "^2" --locked
+      - name: Build bundle
+        run: cargo tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: local-flow-${{ matrix.platform }}
+          path: |
+            target/release/bundle/**/*.exe
+            target/release/bundle/**/*.msi
+            target/release/bundle/**/*.deb
+            target/release/bundle/**/*.AppImage
+
+  # ------------------------------------------------------------ Publish it ---
+  publish:
+    needs: [android, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect release files
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find artifacts -name '*.apk' -exec cp {} dist/local-flow-android.apk \;
+          find artifacts \( -name '*.exe' -o -name '*.msi' \) -exec cp {} dist/ \;
+          find artifacts \( -name '*.deb' -o -name '*.AppImage' \) -exec cp {} dist/ \;
+          ls -lh dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: false
+          generate_release_notes: true
+          body: |
+            ## Local Flow
+
+            **Android** — `local-flow-android.apk` (signed, arm64-v8a + armeabi-v7a).
+            Enable "Install unknown apps" for your browser/file manager, then tap the APK.
+
+            **Windows** — `.exe`/`.msi` installer. **Linux** — `.deb`/`.AppImage`.
+
+            Offline models are downloaded from inside the app (Settings → AI Engines & Models).

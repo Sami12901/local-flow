@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf libx11-dev libxdo-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Lints
+        run: cargo clippy -p local-flow-core -p local-flow-db -p local-flow-asr -p local-flow-llm --all-targets
+      - name: Core crate tests
+        run: cargo test -p local-flow-core -p local-flow-db -p local-flow-asr -p local-flow-llm
+      - name: Build the WASM UI
+        run: |
+          cargo install trunk --locked
+          cd ui && trunk build --release
+
+  # The APK must be *installable*, not just produced.
+  android-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - name: Android SDK packages
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platforms;android-37.0" "build-tools;36.0.0"
+          # cargo-ndk needs an NDK: reuse the one on the runner image, else install one.
+          NDK_DIR="${ANDROID_NDK_HOME:-}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n1 || true)
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            sdkmanager --install "ndk;27.2.12479018"
+            NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown, aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          cargo install trunk --locked
+          cargo install tauri-cli --version "^2" --locked
+          cargo install cargo-ndk --locked
+      - name: Build APK
+        run: |
+          set -euo pipefail
+          keytool -genkeypair -v -keystore release.keystore -alias ci -keyalg RSA \
+            -keysize 2048 -validity 10000 -storepass android -keypass android \
+            -dname "CN=CI, O=Local Flow"
+          cargo tauri android init --ci
+          LOCAL_FLOW_KEYSTORE=$PWD/release.keystore \
+          LOCAL_FLOW_KEYSTORE_PASSWORD=android \
+          LOCAL_FLOW_KEY_ALIAS=ci \
+          LOCAL_FLOW_KEY_PASSWORD=android \
+          cargo tauri android build --apk --target aarch64
+      - name: Assert the APK is signed
+        run: |
+          set -euo pipefail
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -print -quit)
+          test -n "$APK"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          "$BT/apksigner" verify "$APK"
+          echo "OK: $APK is signed"

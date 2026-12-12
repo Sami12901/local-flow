@@ -1,0 +1,301 @@
+/* ============================================================
+   Floating Flow Bar (transparent overlay window)
+   Design rule: only the pill itself paints. Everything around it
+   stays fully transparent so it reads as part of the desktop,
+   not as another app's stray icon.
+   ============================================================ */
+
+html:has(body.overlay-body),
+html.overlay-html {
+  background: transparent !important;
+}
+
+body.overlay-body {
+  background: transparent !important;
+  overflow: hidden;
+  user-select: none;
+  margin: 0;
+}
+
+.overlay-stage {
+  width: 100vw;
+  height: 100vh;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  padding: 4px;
+}
+
+/* ---- the pill -------------------------------------------------- */
+
+.flow-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  height: 44px;
+  padding: 0 8px 0 12px;
+  border-radius: 22px;
+  background: linear-gradient(180deg, rgba(28, 30, 32, 0.93), rgba(14, 15, 16, 0.95));
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  color: #fdfbf2;
+  font-family: var(--font-ui);
+  font-size: 0.82rem;
+  font-weight: 600;
+  letter-spacing: 0.002em;
+  box-shadow:
+    0 12px 32px -8px rgba(0, 0, 0, 0.55),
+    0 2px 6px rgba(0, 0, 0, 0.3),
+    inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  animation: flow-bar-in 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+@keyframes flow-bar-in {
+  from { opacity: 0; transform: translateY(4px) scale(0.97); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.flow-bar.is-idle {
+  cursor: pointer;
+  padding-right: 14px;
+}
+
+.flow-bar.is-idle:hover {
+  border-color: rgba(232, 213, 255, 0.55);
+  box-shadow:
+    0 14px 36px -8px rgba(0, 0, 0, 0.6),
+    0 0 0 1px rgba(232, 213, 255, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+/* collapsed state: a bare, borderless mark — no visible app frame */
+.flow-orb {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0.9;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+.flow-orb:hover {
+  opacity: 1;
+  transform: scale(1.08);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.flow-mark {
+  display: block;
+  object-fit: contain;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
+  pointer-events: none;
+}
+
+.flow-logo {
+  display: block;
+}
+
+.flow-bar-mic {
+  display: inline-flex;
+  color: #e8d5ff;
+}
+
+.flow-bar-label {
+  white-space: nowrap;
+}
+
+.flow-bar-hint {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 400;
+  color: rgba(253, 251, 242, 0.45);
+  letter-spacing: 0.02em;
+  padding-left: 2px;
+}
+
+.flow-bar.is-live {
+  padding-left: 10px;
+}
+
+.flow-bar.is-recording {
+  padding: 0 8px;
+  gap: 7px;
+}
+
+.flow-bar.is-processing {
+  padding: 0 16px;
+}
+
+.flow-bar.is-error {
+  max-width: 340px;
+  border-color: rgba(239, 68, 68, 0.6);
+  padding-right: 6px;
+}
+
+.flow-bar-error-text {
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: #fca5a5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 260px;
+}
+
+.flow-bar-clock {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  letter-spacing: 0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-bar-tag {
+  display: inline-flex;
+  color: #e8d5ff;
+}
+
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.55);
+  animation: live-pulse 1.6s ease-out infinite;
+}
+
+@keyframes live-pulse {
+  0%   { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.5); }
+  70%  { box-shadow: 0 0 0 7px rgba(239, 68, 68, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+}
+
+.flow-bar-sep {
+  width: 1px;
+  height: 16px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.flow-bar-spin {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 1.6px solid rgba(253, 251, 242, 0.25);
+  border-top-color: #e8d5ff;
+  animation: flow-spin 0.7s linear infinite;
+}
+
+@keyframes flow-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* ---- pill buttons ---------------------------------------------- */
+
+.bar-btn {
+  min-width: 30px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 15px;
+  border: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1;
+  transition: background 0.14s ease, color 0.14s ease, transform 0.14s ease;
+}
+
+.bar-btn:active {
+  transform: scale(0.94);
+}
+
+.bar-btn-ghost {
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(253, 251, 242, 0.85);
+}
+.bar-btn-ghost:hover {
+  background: rgba(239, 68, 68, 0.88);
+  color: #fff;
+}
+
+.bar-btn-primary {
+  background: #e8d5ff;
+  color: #16180f;
+}
+.bar-btn-primary:hover {
+  background: #f6edff;
+}
+
+.bar-btn-quiet {
+  background: transparent;
+  color: rgba(253, 251, 242, 0.72);
+  padding: 0 6px;
+  min-width: 0;
+}
+.bar-btn-quiet:hover {
+  color: #fff;
+}
+
+/* ---- waveform --------------------------------------------------- */
+
+.waveform {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 24px;
+  width: 92px;
+  padding: 0 2px;
+}
+
+.wave-bar {
+  width: 3px;
+  min-height: 3px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #f4e6ff 0%, #cbb6e8 100%);
+  transition: height 0.07s linear;
+}
+
+/* ---- right-click sheet ----------------------------------------- */
+
+.context-sheet {
+  padding: 8px;
+  margin: 6px;
+  background: rgba(28, 30, 32, 0.97);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-shadow: 0 18px 40px -10px rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(20px);
+}
+
+.context-sheet .nav-item {
+  color: #fdfbf2;
+  justify-content: flex-start;
+}
+
+.context-sheet-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+/* ---- reduced motion -------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .flow-bar,
+  .live-dot,
+  .flow-bar-spin {
+    animation: none !important;
+  }
+}

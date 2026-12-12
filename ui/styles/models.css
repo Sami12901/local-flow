@@ -1,0 +1,208 @@
+/* ============================================================
+   Model manager (Settings → AI Engines & Models)
+   Byte-accurate progress, resume, cancel and delete.
+   ============================================================ */
+
+.model-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.model-manager-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.model-manager-title {
+  font-weight: 600;
+  font-size: 0.98rem;
+}
+
+.model-manager-sub {
+  font-size: 0.84rem;
+  color: var(--ink-muted);
+  margin-top: 2px;
+  max-width: 52ch;
+}
+
+.model-manager-tools {
+  display: flex;
+  gap: 6px;
+}
+
+.model-path {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--ink-muted);
+  background: var(--bg-card-soft);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 5px 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-notice {
+  font-size: 0.82rem;
+  color: var(--ink-primary);
+  background: var(--bg-card-soft);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent-teal);
+  border-radius: 8px;
+  padding: 8px 11px;
+  word-break: break-word;
+}
+
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 12px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.model-row + .model-row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.model-row:hover {
+  background: var(--bg-card-soft);
+}
+
+.model-row.is-active {
+  background: var(--bg-card-soft);
+  border-color: var(--border-subtle);
+}
+
+.model-row-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.model-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+.model-desc {
+  font-size: 0.82rem;
+  color: var(--ink-muted);
+  margin-top: 3px;
+  line-height: 1.4;
+}
+
+.model-chip {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.chip-reco {
+  border-color: transparent;
+  background: var(--accent-lilac);
+  color: #1a1a1a;
+}
+
+.chip-active {
+  border-color: transparent;
+  background: var(--accent-teal);
+  color: #fdfbf2;
+}
+
+.model-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* ---- progress --------------------------------------------------- */
+
+.model-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 9px;
+}
+
+.model-progress-track {
+  flex: 1;
+  height: 5px;
+  min-width: 90px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+  overflow: hidden;
+  position: relative;
+}
+
+.model-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-teal), var(--heat-3));
+  transition: width 0.25s ease-out;
+}
+
+.model-progress-fill.paused {
+  background: var(--ink-muted);
+  opacity: 0.55;
+}
+
+.model-progress-fill.indeterminate {
+  width: 32%;
+  position: absolute;
+  inset: 0 auto 0 0;
+  animation: model-indeterminate 1.15s ease-in-out infinite;
+}
+
+@keyframes model-indeterminate {
+  0%   { left: -32%; }
+  100% { left: 100%; }
+}
+
+.model-progress-label {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 620px) {
+  .model-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .model-row-actions {
+    justify-content: flex-end;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .model-progress-fill.indeterminate {
+    animation: none;
+  }
+}

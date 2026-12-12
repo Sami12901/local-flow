@@ -1,19 +1,15 @@
+use crate::components::hub_models::ModelManager;
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{
-    AsrProviderConfig, DockEdge, LlmProviderConfig, LocalDataPolicy, ModelCatalogEntry,
-    SharedAppState, ThemeMode, UserPrefs,
+    AsrProviderConfig, DockEdge, LlmProviderConfig, LocalDataPolicy, SharedAppState, ThemeMode,
+    UserPrefs,
 };
 use serde::Serialize;
 
 #[derive(Serialize)]
 struct UpdatePrefsArg {
     prefs: UserPrefs,
-}
-
-#[derive(Serialize)]
-struct DownloadModelArg {
-    model_id: String,
 }
 
 #[derive(Serialize)]
@@ -24,7 +20,6 @@ struct BackupPathArg {
 #[component]
 pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
     let (tab, set_tab) = signal("general");
-    let (models, set_models) = signal::<Vec<ModelCatalogEntry>>(Vec::new());
     let (download_status, set_download_status) = signal::<Option<String>>(None);
     let (backup_path, set_backup_path) = signal("local_flow_backup.zip".to_string());
 
@@ -38,20 +33,6 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
         signal("https://api.groq.com/openai/v1".to_string());
     let (byok_llm_model, set_byok_llm_model) = signal("llama-3.3-70b-versatile".to_string());
     let (byok_llm_key, set_byok_llm_key) = signal(String::new());
-
-    let refresh_models = move || {
-        wasm_bindgen_futures::spawn_local(async move {
-            if let Ok(list) =
-                tauri_bridge::invoke_empty::<Vec<ModelCatalogEntry>>("list_models").await
-            {
-                set_models.set(list);
-            }
-        });
-    };
-
-    Effect::new(move |_| {
-        refresh_models();
-    });
 
     let save_prefs = move |prefs: UserPrefs| {
         wasm_bindgen_futures::spawn_local(async move {
@@ -86,6 +67,10 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                     </button>
                 }).collect_view()}
             </div>
+
+            <Show when=move || download_status.get().is_some()>
+                <div class="model-notice">{move || download_status.get().unwrap_or_default()}</div>
+            </Show>
 
             {move || match tab.get() {
                 "general" => view! {
@@ -189,72 +174,7 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
 
                 "models" => view! {
                     <div style="display:flex;flex-direction:column;gap:14px;">
-                        <div class="card" style="display:flex;flex-direction:column;gap:10px;">
-                            <div style="font-weight:600;">"Offline Local Models (Free, Private, Zero API Keys)"</div>
-                            <Show when=move || download_status.get().is_some()>
-                                <div class="mono-badge">{move || download_status.get().unwrap_or_default()}</div>
-                            </Show>
-                            <For
-                                each=move || models.get()
-                                key=|m| m.id.clone()
-                                children=move |m| {
-                                    let mid = m.id.clone();
-                                    let mid_use = m.id.clone();
-                                    view! {
-                                        <div class="history-row">
-                                            <div>
-                                                <div style="font-weight:600;">
-                                                    {m.name.clone()}
-                                                    <span class="mono-badge" style="margin-left:8px;">{format!("{} MB", m.size_mb)}</span>
-                                                </div>
-                                                <div style="font-size:0.84rem;color:var(--ink-muted);margin-top:2px;">{m.description.clone()}</div>
-                                            </div>
-                                            <div style="display:flex;gap:8px;align-items:center;">
-                                                {if m.installed {
-                                                    view! {
-                                                        <button
-                                                            class="btn btn-sm btn-teal"
-                                                            on:click=move |_| {
-                                                                let mut p = state.get().prefs;
-                                                                p.asr_provider = AsrProviderConfig::LocalWhisper {
-                                                                    model_id: mid_use.clone(),
-                                                                    use_gpu: true,
-                                                                };
-                                                                save_prefs(p);
-                                                                set_download_status.set(Some("Activated local Whisper model!".into()));
-                                                            }
-                                                        >
-                                                            "Use Model ✓"
-                                                        </button>
-                                                    }.into_any()
-                                                } else {
-                                                    view! {
-                                                        <button
-                                                            class="btn btn-sm btn-lilac"
-                                                            on:click=move |_| {
-                                                                let id = mid.clone();
-                                                                set_download_status.set(Some(format!("Downloading {id}…")));
-                                                                wasm_bindgen_futures::spawn_local(async move {
-                                                                    match tauri_bridge::invoke::<_, String>("download_model", &DownloadModelArg { model_id: id }).await {
-                                                                        Ok(msg) => {
-                                                                            set_download_status.set(Some(msg));
-                                                                            refresh_models();
-                                                                        }
-                                                                        Err(e) => set_download_status.set(Some(e)),
-                                                                    }
-                                                                });
-                                                            }
-                                                        >
-                                                            "Download"
-                                                        </button>
-                                                    }.into_any()
-                                                }}
-                                            </div>
-                                        </div>
-                                    }
-                                }
-                            />
-                        </div>
+                        <ModelManager state=state />
 
                         <div class="card" style="display:flex;flex-direction:column;gap:10px;">
                             <div style="font-weight:600;">"Optional BYOK Cloud ASR (Groq Free Tier / OpenAI / Custom)"</div>
@@ -352,6 +272,26 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                 }).collect_view()}
                             </div>
                         </div>
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                            <button
+                                class="btn btn-sm btn-teal"
+                                on:click=move |_| {
+                                    wasm_bindgen_futures::spawn_local(async {
+                                        let _ = tauri_bridge::invoke_empty::<()>("show_flow_bar").await;
+                                    });
+                                    set_download_status.set(Some("Flow Bar shown.".into()));
+                                }
+                            >"Show Flow Bar now"</button>
+                            <button
+                                class="btn btn-sm"
+                                on:click=move |_| {
+                                    wasm_bindgen_futures::spawn_local(async {
+                                        let _ = tauri_bridge::invoke_empty::<()>("snooze_flow_bar_1h").await;
+                                    });
+                                    set_download_status.set(Some("Flow Bar hidden for 1 hour.".into()));
+                                }
+                            >"Hide for 1 hour"</button>
+                        </div>
                     </div>
                 }.into_any(),
 
@@ -424,8 +364,30 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                     </div>
                 }.into_any(),
 
-                _ => view! {
-                    <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+                "android" => view! {
+                    <div style="display:flex;flex-direction:column;gap:14px;">
+                        <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+                            <div style="font-weight:600;">"Android permissions"</div>
+                            <p style="margin:0;color:var(--ink-muted);font-size:0.86rem;line-height:1.5;">
+                                "Local Flow needs two one-time grants. Without them the floating bubble stays hidden and dictation cannot be pasted into other apps."
+                            </p>
+                            <button
+                                class="btn btn-teal"
+                                style="align-self:flex-start;"
+                                on:click=move |_| {
+                                    wasm_bindgen_futures::spawn_local(async {
+                                        let _ = tauri_bridge::invoke_empty::<()>("open_android_permission_settings").await;
+                                    });
+                                }
+                            >"Grant permissions"</button>
+                        </div>
+                        <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+                            <div style="font-weight:600;">"Offline models on this phone"</div>
+                            <p style="margin:0;color:var(--ink-muted);font-size:0.86rem;line-height:1.5;">
+                                "Download a Whisper model in AI Engines & Models. Keep it on Wi-Fi — the base model is about 60 MB."
+                            </p>
+                        </div>
+                        <div class="card" style="display:flex;flex-direction:column;gap:12px;">
                         <label style="display:flex;align-items:center;gap:8px;">
                             <input type="checkbox" prop:checked=move || state.get().prefs.android_bubble_enabled on:change=move |e| { let mut p = state.get().prefs; p.android_bubble_enabled = event_target_checked(&e); save_prefs(p); } />
                             "Enable Floating Flow Bubble (Display Over Other Apps + AccessibilityService)"
@@ -438,8 +400,11 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                             <input type="checkbox" prop:checked=move || state.get().prefs.android_ime_fallback_enabled on:change=move |e| { let mut p = state.get().prefs; p.android_ime_fallback_enabled = event_target_checked(&e); save_prefs(p); } />
                             "Enable Local Flow Voice Keyboard (IME) fallback"
                         </label>
+                        </div>
                     </div>
                 }.into_any(),
+
+                _ => view! { <div></div> }.into_any(),
             }}
         </div>
     }

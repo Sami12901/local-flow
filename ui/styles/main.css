@@ -103,6 +103,12 @@ body.overlay-body {
   background: transparent !important;
   overflow: hidden;
   user-select: none;
+  margin: 0;
+}
+
+/* Both html and body must be transparent or WebView2 paints an opaque frame. */
+html.overlay-html {
+  background: transparent !important;
 }
 
 .reduce-motion *, .reduce-motion *::before, .reduce-motion *::after {
@@ -512,85 +518,8 @@ body.overlay-body {
   color: #FDFBF2;
 }
 
-/* Floating Flow Bar Pill (Overlay Window) */
-.overlay-stage {
-  width: 100vw;
-  height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-}
-
-.flow-pill {
-  background: var(--pill-dark);
-  color: #FDFBF2;
-  border-radius: var(--radius-pill);
-  padding: 6px 12px;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  border: 1.5px solid rgba(232, 213, 255, 0.35);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.36), inset 0 0 0 1px rgba(255, 255, 255, 0.08);
-  backdrop-filter: blur(18px);
-  min-height: 36px;
-  transition: all 0.18s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.flow-pill.idle {
-  padding: 5px 14px;
-  cursor: pointer;
-}
-
-.flow-pill.idle:hover {
-  border-color: #E8D5FF;
-  transform: scale(1.03);
-}
-
-.flow-pill.recording {
-  padding: 6px 10px;
-  border-color: #E8D5FF;
-}
-
-.pill-circle-btn {
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-  border: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  font-size: 0.85rem;
-  font-weight: 700;
-}
-
-.pill-cancel {
-  background: rgba(255, 255, 255, 0.14);
-  color: #FDFBF2;
-}
-.pill-cancel:hover { background: rgba(239, 68, 68, 0.85); }
-
-.pill-confirm {
-  background: #E8D5FF;
-  color: #1A1A1A;
-}
-.pill-confirm:hover { background: #FFFFFF; }
-
-.waveform {
-  display: flex;
-  align-items: center;
-  gap: 2.5px;
-  height: 22px;
-  padding: 0 4px;
-}
-
-.wave-bar {
-  width: 3px;
-  border-radius: 999px;
-  background: linear-gradient(180deg, #E8D5FF 0%, #FDFBF2 100%);
-  transition: height 0.06s linear;
-}
+/* The floating Flow Bar lives in styles/flowbar.css — the transparent overlay
+   window must paint nothing but its own pill. */
 
 /* Scratchpad Tabs */
 .tab-strip {

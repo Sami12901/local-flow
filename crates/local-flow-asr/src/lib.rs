@@ -4,6 +4,9 @@ use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +29,7 @@ pub fn builtin_model_catalog(models_dir: &Path) -> Vec<ModelCatalogEntry> {
             sha256: None,
             filename: "ggml-tiny-q5_1.bin".into(),
             installed: false,
+            partial_bytes: 0,
             recommended: false,
         },
         ModelCatalogEntry {
@@ -38,6 +42,7 @@ pub fn builtin_model_catalog(models_dir: &Path) -> Vec<ModelCatalogEntry> {
             sha256: None,
             filename: "ggml-base-q5_1.bin".into(),
             installed: false,
+            partial_bytes: 0,
             recommended: true,
         },
         ModelCatalogEntry {
@@ -50,6 +55,7 @@ pub fn builtin_model_catalog(models_dir: &Path) -> Vec<ModelCatalogEntry> {
             sha256: None,
             filename: "ggml-small-q5_1.bin".into(),
             installed: false,
+            partial_bytes: 0,
             recommended: false,
         },
         ModelCatalogEntry {
@@ -62,6 +68,7 @@ pub fn builtin_model_catalog(models_dir: &Path) -> Vec<ModelCatalogEntry> {
             sha256: None,
             filename: "ggml-large-v3-turbo-q5_0.bin".into(),
             installed: false,
+            partial_bytes: 0,
             recommended: false,
         },
         ModelCatalogEntry {
@@ -74,6 +81,7 @@ pub fn builtin_model_catalog(models_dir: &Path) -> Vec<ModelCatalogEntry> {
             sha256: None,
             filename: "silero_vad.onnx".into(),
             installed: false,
+            partial_bytes: 0,
             recommended: true,
         },
         ModelCatalogEntry {
@@ -86,6 +94,7 @@ pub fn builtin_model_catalog(models_dir: &Path) -> Vec<ModelCatalogEntry> {
             sha256: None,
             filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf".into(),
             installed: false,
+            partial_bytes: 0,
             recommended: true,
         },
     ];
@@ -94,6 +103,15 @@ pub fn builtin_model_catalog(models_dir: &Path) -> Vec<ModelCatalogEntry> {
         .into_iter()
         .map(|mut e| {
             e.installed = models_dir.join(&e.filename).exists();
+            e.partial_bytes = if e.installed {
+                std::fs::metadata(models_dir.join(&e.filename))
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            } else {
+                std::fs::metadata(models_dir.join(format!("{}.part", e.filename)))
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            };
             e
         })
         .collect()
@@ -110,10 +128,44 @@ pub fn resolve_model_path(models_dir: &Path, model_id: &str) -> Option<PathBuf> 
     }
 }
 
-/// Download a model from the curated catalog with progress callbacks (`(downloaded, total)`).
-pub async fn download_model_with_progress<F>(
+/// How many full passes over the mirror list we make before giving up.
+const DOWNLOAD_ATTEMPTS: usize = 5;
+/// Emit progress at most every 256 KiB so the WebView is not flooded.
+const PROGRESS_STEP_BYTES: u64 = 256 * 1024;
+
+fn storage_err(e: std::io::Error) -> LocalFlowError {
+    LocalFlowError::Storage(e.to_string())
+}
+
+/// Primary URL first, then known read-through mirrors (hf-mirror mirrors huggingface.co
+/// exactly, which keeps China/ISP-throttled links working).
+fn candidate_urls(primary: &str) -> Vec<String> {
+    let mut urls = vec![primary.trim().to_string()];
+    if primary.contains("huggingface.co") {
+        urls.push(primary.replace("huggingface.co", "hf-mirror.com"));
+    }
+    if primary.contains("cdn-lfs") {
+        urls.push(primary.to_string());
+    }
+    urls.dedup();
+    urls
+}
+
+fn parse_content_range_total(value: &str) -> Option<u64> {
+    value.rsplit('/').next()?.trim().parse::<u64>().ok()
+}
+
+/// Download (or resume) one catalog model.
+///
+/// * resumes from an existing `*.part` file with an HTTP `Range` request,
+/// * retries with backoff and falls back to mirrors,
+/// * reports `(downloaded_bytes, total_bytes)` throttled progress,
+/// * honours a cancellation token between every chunk,
+/// * verifies size / optional sha256 before the atomic rename.
+pub async fn download_model_resumable<F>(
     models_dir: &Path,
     model_id: &str,
+    cancel: Arc<AtomicBool>,
     mut on_progress: F,
 ) -> Result<PathBuf>
 where
@@ -126,70 +178,203 @@ where
 
     tokio::fs::create_dir_all(models_dir)
         .await
-        .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        .map_err(storage_err)?;
 
     let final_path = models_dir.join(&entry.filename);
     let part_path = models_dir.join(format!("{}.part", entry.filename));
+    let estimated_total = entry.size_mb.saturating_mul(1024 * 1024);
+
+    // Already complete? Then there is nothing to do.
+    if final_path.exists() {
+        let size = tokio::fs::metadata(&final_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if size > 0 {
+            on_progress(size, size);
+            return Ok(final_path);
+        }
+        let _ = tokio::fs::remove_file(&final_path).await;
+    }
 
     let client = reqwest::Client::builder()
-        .user_agent("LocalFlow/0.1")
+        .user_agent(concat!(
+            "LocalFlow/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/Sami12901/local-flow)"
+        ))
+        .connect_timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::limited(10))
         .build()
         .map_err(|e| LocalFlowError::Network(e.to_string()))?;
 
-    let mut resp = client
-        .get(&entry.download_url)
-        .send()
-        .await
-        .map_err(|e| LocalFlowError::Network(e.to_string()))?;
+    let urls = candidate_urls(&entry.download_url);
+    let mut last_error = String::from("could not start the transfer");
 
-    if !resp.status().is_success() {
-        return Err(LocalFlowError::Network(format!(
-            "Failed to download {}: HTTP {}",
-            entry.name,
-            resp.status()
-        )));
-    }
+    for attempt in 0..DOWNLOAD_ATTEMPTS {
+        for url in &urls {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(LocalFlowError::Asr("Download cancelled".into()));
+            }
 
-    let total = resp.content_length().unwrap_or(entry.size_mb * 1024 * 1024);
-    let mut downloaded = 0u64;
-    let mut hasher = Sha256::new();
-    let mut file = tokio::fs::File::create(&part_path)
-        .await
-        .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+            let mut existing = tokio::fs::metadata(&part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
 
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| LocalFlowError::Network(e.to_string()))?
-    {
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
-        hasher.update(&chunk);
-        downloaded += chunk.len() as u64;
-        on_progress(downloaded, total);
-    }
-    file.flush()
-        .await
-        .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
-    drop(file);
+            let mut request = client.get(url);
+            if existing > 0 {
+                request = request.header(reqwest::header::RANGE, format!("bytes={existing}-"));
+            }
 
-    if let Some(expected) = &entry.sha256 {
-        let digest = hex::encode(hasher.finalize());
-        if !digest.eq_ignore_ascii_case(expected) {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(LocalFlowError::Asr(format!(
-                "Checksum mismatch for {}: expected {expected}, got {digest}",
-                entry.filename
-            )));
+            let resp = match request.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_error = format!("{url}: {e}");
+                    continue;
+                }
+            };
+
+            let resuming = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+            if !(resp.status().is_success() || resuming) {
+                last_error = format!("{url}: HTTP {}", resp.status());
+                continue;
+            }
+            if !resuming {
+                existing = 0;
+            }
+
+            let total = if resuming {
+                resp.headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total)
+                    .unwrap_or(estimated_total.max(existing))
+            } else {
+                resp.content_length().unwrap_or(estimated_total)
+            };
+
+            let mut file = match tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(resuming)
+                .truncate(!resuming)
+                .open(&part_path)
+                .await
+            {
+                Ok(f) => f,
+                Err(e) => return Err(storage_err(e)),
+            };
+
+            let mut downloaded = existing;
+            let mut last_report = downloaded;
+            on_progress(downloaded, total.max(downloaded));
+
+            let mut stream = resp;
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = file.flush().await;
+                    return Err(LocalFlowError::Asr("Download cancelled".into()));
+                }
+                match stream.chunk().await {
+                    Ok(Some(chunk)) => {
+                        file.write_all(&chunk).await.map_err(storage_err)?;
+                        downloaded += chunk.len() as u64;
+                        if downloaded - last_report >= PROGRESS_STEP_BYTES {
+                            last_report = downloaded;
+                            on_progress(downloaded, total.max(downloaded));
+                        }
+                    }
+                    Ok(None) => break,
+                    // Transport hiccup: keep the bytes we have, the next pass resumes.
+                    Err(_) => break,
+                }
+            }
+            let _ = file.flush().await;
+            drop(file);
+
+            let have = tokio::fs::metadata(&part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+
+            // A complete transfer is at least the announced length; some CDNs omit it.
+            let complete = if total > 0 {
+                have >= total
+            } else {
+                have > 0 && have >= estimated_total / 2
+            };
+
+            if !complete {
+                last_error =
+                    format!("{url}: incomplete transfer ({have} of {total} bytes) — will resume");
+                continue;
+            }
+
+            if let Some(expected) = &entry.sha256 {
+                let bytes = tokio::fs::read(&part_path).await.map_err(storage_err)?;
+                let digest = hex::encode(Sha256::digest(&bytes));
+                if !digest.eq_ignore_ascii_case(expected) {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    last_error = format!("{}: checksum mismatch", entry.filename);
+                    continue;
+                }
+            }
+
+            on_progress(have, have);
+            tokio::fs::rename(&part_path, &final_path)
+                .await
+                .map_err(storage_err)?;
+            return Ok(final_path);
+        }
+
+        if attempt + 1 < DOWNLOAD_ATTEMPTS {
+            let backoff = Duration::from_millis(750 * (1u64 << attempt).min(8));
+            tokio::time::sleep(backoff).await;
         }
     }
 
-    tokio::fs::rename(&part_path, &final_path)
-        .await
-        .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+    Err(LocalFlowError::Network(format!(
+        "Could not download '{}' after {DOWNLOAD_ATTEMPTS} attempts. Last error → {last_error}. \
+         Partial data is kept in {} and the download resumes where it stopped.",
+        entry.name,
+        part_path.display()
+    )))
+}
 
-    Ok(final_path)
+/// Backwards-compatible wrapper (no cancellation) used by older call sites & tests.
+pub async fn download_model_with_progress<F>(
+    models_dir: &Path,
+    model_id: &str,
+    on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(u64, u64) + Send,
+{
+    download_model_resumable(
+        models_dir,
+        model_id,
+        Arc::new(AtomicBool::new(false)),
+        on_progress,
+    )
+    .await
+}
+
+/// Delete a downloaded model (and any partial file) so it can be re-fetched.
+pub async fn delete_model(models_dir: &Path, model_id: &str) -> Result<()> {
+    let entry = builtin_model_catalog(models_dir)
+        .into_iter()
+        .find(|m| m.id == model_id)
+        .ok_or_else(|| LocalFlowError::Asr(format!("Unknown model id: {model_id}")))?;
+    for path in [
+        models_dir.join(&entry.filename),
+        models_dir.join(format!("{}.part", entry.filename)),
+    ] {
+        if path.exists() {
+            tokio::fs::remove_file(&path).await.map_err(storage_err)?;
+        }
+    }
+    Ok(())
 }
 
 /// Transcribe 16 kHz mono f32 audio using the configured ASR engine.

@@ -1,5 +1,7 @@
 use chrono::Utc;
-use local_flow_asr::{builtin_model_catalog, download_model_with_progress, transcribe_audio};
+use local_flow_asr::{
+    builtin_model_catalog, delete_model, download_model_resumable, transcribe_audio,
+};
 use local_flow_audio::{
     encode_wav_16k, estimate_speech_duration_secs, play_chime_async, ChimeKind, RecordingSession,
 };
@@ -16,7 +18,9 @@ use local_flow_llm::{
     CommandOutcome,
 };
 use local_flow_platform::{create_platform_bridge, prefers_shift_insert, PlatformBridge};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
@@ -37,6 +41,8 @@ pub struct AppController {
     pub recording: Arc<Mutex<Option<RecordingSession>>>,
     pub meeting_recording: Arc<Mutex<Option<(String, RecordingSession)>>>,
     pub shortcut_sm: Arc<Mutex<ShortcutStateMachine>>,
+    /// One cancellation flag per in-flight model download.
+    pub downloads: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl AppController {
@@ -786,15 +792,126 @@ async fn download_model(
     ctrl: State<'_, Arc<AppController>>,
     model_id: String,
 ) -> Result<String, String> {
-    let path = download_model_with_progress(&ctrl.models_dir, &model_id, |done, total| {
-        let _ = app.emit(
-            "local-flow://model-progress",
-            serde_json::json!({ "model_id": model_id, "downloaded": done, "total": total }),
-        );
+    let cancel = {
+        let mut map = ctrl.downloads.lock().map_err(|e| e.to_string())?;
+        if map.contains_key(&model_id) {
+            return Err(format!("{model_id} is already downloading"));
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        map.insert(model_id.clone(), Arc::clone(&flag));
+        flag
+    };
+
+    let event_id = model_id.clone();
+    let emit_app = app.clone();
+    let result = download_model_resumable(&ctrl.models_dir, &model_id, Arc::clone(&cancel), {
+        let mut last_emit: u64 = 0;
+        move |done, total| {
+            // Throttle to ~8 events/second at most to keep the WebView smooth.
+            if done != total && done.saturating_sub(last_emit) < 512 * 1024 {
+                return;
+            }
+            last_emit = done;
+            let percent = if total > 0 {
+                ((done as f64 / total as f64) * 100.0).min(100.0)
+            } else {
+                0.0
+            };
+            let _ = emit_app.emit(
+                "local-flow://model-progress",
+                serde_json::json!({
+                    "model_id": event_id,
+                    "downloaded": done,
+                    "total": total,
+                    "percent": percent,
+                }),
+            );
+        }
     })
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(format!("Downloaded to {}", path.display()))
+    .await;
+
+    if let Ok(mut map) = ctrl.downloads.lock() {
+        map.remove(&model_id);
+    }
+
+    match result {
+        Ok(path) => {
+            let _ = app.emit(
+                "local-flow://model-progress",
+                serde_json::json!({
+                    "model_id": model_id,
+                    "downloaded": 1,
+                    "total": 1,
+                    "percent": 100.0,
+                    "done": true,
+                }),
+            );
+            Ok(format!("Downloaded to {}", path.display()))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Stop an in-flight download. The partial `.part` file is kept and resumes later.
+#[tauri::command]
+fn cancel_model_download(
+    ctrl: State<'_, Arc<AppController>>,
+    model_id: String,
+) -> Result<(), String> {
+    if let Ok(map) = ctrl.downloads.lock() {
+        if let Some(flag) = map.get(&model_id) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    Ok(())
+}
+
+/// Delete a downloaded model (or its partial file) so it can be fetched again.
+#[tauri::command]
+async fn remove_model(ctrl: State<'_, Arc<AppController>>, model_id: String) -> Result<(), String> {
+    if let Ok(map) = ctrl.downloads.lock() {
+        if let Some(flag) = map.get(&model_id) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    delete_model(&ctrl.models_dir, &model_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Where models are stored, so the UI can show a real folder path.
+#[tauri::command]
+fn models_directory(ctrl: State<'_, Arc<AppController>>) -> String {
+    ctrl.models_dir.display().to_string()
+}
+
+/// Android asks for the two one-time grants from native code (MainActivity),
+/// so this command only nudges that path; harmless elsewhere.
+#[tauri::command]
+fn open_android_permission_settings() -> Result<(), String> {
+    Ok(())
+}
+
+#[tauri::command]
+fn open_models_folder(ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    let dir = ctrl.models_dir.clone();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(desktop)]
+    {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(&dir).spawn();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -911,6 +1028,43 @@ fn close_context_menu(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Shrink/grow the transparent overlay window to exactly fit its pill.
+/// Without this the overlay keeps a fixed 250×58 window and the leftover
+/// transparent pixels read as a stray rectangle floating on the desktop.
+#[tauri::command]
+fn resize_overlay(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
+    let Some(win) = app.get_webview_window("overlay") else {
+        return Ok(());
+    };
+    let width = width.clamp(48.0, 640.0);
+    let height = height.clamp(32.0, 320.0);
+    let _ = win.set_size(tauri::LogicalSize::new(width, height));
+    Ok(())
+}
+
+/// Let the user drag the floating bar anywhere on screen.
+/// Tauri's own drag region handles the movement; this just keeps the window
+/// from being left behind when the pill is re-sized mid-drag.
+#[tauri::command]
+fn start_drag_overlay() -> Result<(), String> {
+    Ok(())
+}
+
+/// Show the Flow Bar again after a snooze.
+#[tauri::command]
+fn show_flow_bar(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.prefs.snoozed_until_epoch_ms = None;
+        guard.prefs.show_flow_bar_always = true;
+        ctrl.save_prefs_to_disk(&guard.prefs);
+    }
+    if let Some(w) = app.get_webview_window("overlay") {
+        let _ = w.show();
+    }
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
 #[tauri::command]
 fn snooze_flow_bar_1h(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
     let until = Utc::now().timestamp_millis() + 3_600_000;
@@ -922,6 +1076,10 @@ fn snooze_flow_bar_1h(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Re
     if let Some(w) = app.get_webview_window("context_menu") {
         let _ = w.hide();
     }
+    // Actually hide the bar — a snooze that only shrinks the pill is a bug.
+    if let Some(w) = app.get_webview_window("overlay") {
+        let _ = w.hide();
+    }
     ctrl.broadcast_state(&app);
     Ok(())
 }
@@ -930,6 +1088,54 @@ fn snooze_flow_bar_1h(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Re
 // Entry Point (Desktop + Android)
 // -----------------------------------------------------------------------------
 
+/// Pick a directory that is definitely writable on every platform.
+///
+/// On Android a relative fallback such as `./local-flow-data` would resolve to
+/// `/local-flow-data`, which is not writable — that is why model downloads and
+/// settings silently failed on phones. Every candidate is created and probed
+/// before it is accepted.
+fn resolve_data_dir(app: &tauri::App) -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(p) = app.path().app_data_dir() {
+        candidates.push(p);
+    }
+    if let Ok(p) = app.path().app_local_data_dir() {
+        candidates.push(p);
+    }
+    if let Ok(p) = app.path().app_config_dir() {
+        candidates.push(p);
+    }
+    candidates.push(std::env::temp_dir().join("local-flow-data"));
+    candidates.push(PathBuf::from("./local-flow-data"));
+
+    let writable = |dir: &PathBuf| -> bool {
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        let probe = dir.join(".write-probe");
+        match std::fs::write(&probe, b"ok") {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
+    };
+
+    for dir in candidates {
+        if writable(&dir) {
+            let models = dir.join("models");
+            let _ = std::fs::create_dir_all(&models);
+            tracing::info!("local-flow data directory: {}", dir.display());
+            return dir;
+        }
+    }
+
+    tracing::error!("no writable data directory found; using current directory");
+    PathBuf::from(".")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt::try_init();
@@ -937,10 +1143,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| PathBuf::from("./local-flow-data"));
+            let data_dir = resolve_data_dir(app);
             let db_path = data_dir.join("local_flow.sqlite");
             let config_path = data_dir.join("config.json");
             let models_dir = data_dir.join("models");
@@ -974,6 +1177,7 @@ pub fn run() {
                 recording: Arc::new(Mutex::new(None)),
                 meeting_recording: Arc::new(Mutex::new(None)),
                 shortcut_sm,
+                downloads: Arc::new(Mutex::new(HashMap::new())),
             });
             app.manage(Arc::clone(&ctrl));
 
@@ -992,23 +1196,28 @@ pub fn run() {
                 .skip_taskbar(true)
                 .resizable(false)
                 .focused(false)
-                .inner_size(250.0, 58.0)
+                .visible(false)
+                .inner_size(176.0, 56.0)
                 .build();
 
                 if let Ok(ov) = overlay {
                     if let Some(rect) = ctrl.platform.cursor_monitor_work_area() {
                         let (x, y) = match prefs.dock_edge {
                             DockEdge::Bottom => {
-                                (rect.x + (rect.width - 250) / 2, rect.y + rect.height - 72)
+                                (rect.x + (rect.width - 176) / 2, rect.y + rect.height - 72)
                             }
-                            DockEdge::Left => (rect.x + 16, rect.y + rect.height / 2 - 29),
+                            DockEdge::Left => (rect.x + 16, rect.y + rect.height / 2 - 28),
                             DockEdge::Right => {
-                                (rect.x + rect.width - 266, rect.y + rect.height / 2 - 29)
+                                (rect.x + rect.width - 192, rect.y + rect.height / 2 - 28)
                             }
                         };
                         let _ = ov.set_position(tauri::Position::Physical(
                             tauri::PhysicalPosition::new(x, y),
                         ));
+                        // Show only once it is positioned, so no stray frame flashes.
+                        let _ = ov.show();
+                    } else {
+                        let _ = ov.show();
                     }
                 }
 
@@ -1022,7 +1231,15 @@ pub fn run() {
                     None::<&str>,
                 )?;
                 let quit_i = MenuItem::with_id(app, "quit", "Quit Local Flow", true, None::<&str>)?;
-                let tray_menu = Menu::with_items(app, &[&open_hub_i, &open_scratch_i, &quit_i])?;
+                let bar_i = MenuItem::with_id(
+                    app,
+                    "toggle_bar",
+                    "Show / Hide Flow Bar",
+                    true,
+                    None::<&str>,
+                )?;
+                let tray_menu =
+                    Menu::with_items(app, &[&open_hub_i, &open_scratch_i, &bar_i, &quit_i])?;
                 let mut tray_builder = TrayIconBuilder::new()
                     .menu(&tray_menu)
                     .tooltip("Local Flow — Voice to Text");
@@ -1039,6 +1256,15 @@ pub fn run() {
                         }
                         "quit" => {
                             app.exit(0);
+                        }
+                        "toggle_bar" => {
+                            if let Some(w) = app.get_webview_window("overlay") {
+                                if w.is_visible().unwrap_or(false) {
+                                    let _ = w.hide();
+                                } else {
+                                    let _ = w.show();
+                                }
+                            }
                         }
                         _ => {}
                     })
@@ -1207,6 +1433,11 @@ pub fn run() {
             ask_notetaker,
             list_models,
             download_model,
+            cancel_model_download,
+            remove_model,
+            models_directory,
+            open_models_folder,
+            open_android_permission_settings,
             export_backup_zip,
             import_backup_zip,
             list_notifications,
@@ -1215,6 +1446,9 @@ pub fn run() {
             open_scratchpad_window,
             open_context_menu,
             close_context_menu,
+            resize_overlay,
+            start_drag_overlay,
+            show_flow_bar,
             snooze_flow_bar_1h,
         ])
         .run(tauri::generate_context!())

@@ -231,6 +231,9 @@ pub struct ModelCatalogEntry {
     pub sha256: Option<String>,
     pub filename: String,
     pub installed: bool,
+    /// Bytes already on disk for an interrupted download (0 when none).
+    #[serde(default)]
+    pub partial_bytes: u64,
     pub recommended: bool,
 }
 

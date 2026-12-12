@@ -11,13 +11,20 @@ Cargo.lock
 # Tauri & Android generated build artifacts
 /src-tauri/target/
 /src-tauri/gen/android/app/build/
+/src-tauri/gen/android/build/
+/src-tauri/gen/android/buildSrc/build/
 /src-tauri/gen/android/.gradle/
+/src-tauri/gen/android/.kotlin/
 /src-tauri/gen/android/local.properties
 /src-tauri/gen/android/app/src/main/jniLibs/
 *.apk
 *.aab
+
+# Signing — never commit these
 *.keystore
 *.jks
+!src-tauri/gen/android/*.keystore
+keystore.properties
 
 # Downloaded AI models & local runtime data
 *.gguf

@@ -1,4 +1,4 @@
-use crate::components::brand::{FlowLogoMark, SparkleMark};
+use crate::components::brand::{FlowMark, MicMark, SparkleMark};
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{DictationPhase, MeetingPhase, SharedAppState};
@@ -9,12 +9,46 @@ struct ToggleDictationArgs {
     mode: String,
 }
 
+#[derive(Serialize)]
+struct OverlaySizeArgs {
+    width: f64,
+    height: f64,
+}
+
+/// Keep the transparent overlay window glued to its content so no dead
+/// transparent padding is ever left floating on the desktop.
+fn sync_overlay_size(width: f64, height: f64) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = tauri_bridge::invoke::<_, ()>("resize_overlay", &OverlaySizeArgs { width, height })
+            .await;
+    });
+}
+
 #[component]
 pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
     let phase = move || state.get().dictation_phase;
     let meeting = move || state.get().meeting_phase;
     let levels = move || state.get().audio_levels;
     let show_always = move || state.get().prefs.show_flow_bar_always;
+
+    // Re-fit the OS window whenever the visible pill changes shape.
+    Effect::new(move |_| {
+        let (w, h) = match phase() {
+            DictationPhase::Idle => {
+                if matches!(meeting(), MeetingPhase::Recording { .. }) {
+                    (232.0, 62.0)
+                } else if show_always() {
+                    (176.0, 56.0)
+                } else {
+                    (72.0, 40.0)
+                }
+            }
+            DictationPhase::Processing => (196.0, 62.0),
+            DictationPhase::Error(_) => (356.0, 72.0),
+            _ => (244.0, 62.0),
+        };
+        sync_overlay_size(w, h);
+    });
 
     let start_hands_free = move |_| {
         wasm_bindgen_futures::spawn_local(async {
@@ -47,6 +81,16 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
         });
     };
 
+    // Drag the whole bar around the desktop via Tauri's drag region.
+    let start_drag = move |ev: web_sys::MouseEvent| {
+        if ev.button() != 0 {
+            return;
+        }
+        wasm_bindgen_futures::spawn_local(async {
+            let _ = tauri_bridge::invoke_empty::<()>("start_drag_overlay").await;
+        });
+    };
+
     view! {
         <div class="overlay-stage" on:contextmenu=open_context_menu>
             {move || match phase() {
@@ -55,13 +99,12 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         let mins = elapsed_secs / 60;
                         let secs = elapsed_secs % 60;
                         view! {
-                            <div class="flow-pill recording" title="Live Meeting Recording">
-                                <span style="width:10px;height:10px;border-radius:50%;background:#EF4444;display:inline-block;"></span>
-                                <span class="mono-badge" style="background:transparent;color:#FDFBF2;border-color:rgba(255,255,255,0.2)">
-                                    {format!("{mins:02}:{secs:02}")}
-                                </span>
+                            <div class="flow-bar is-live" title="Meeting recording is running">
+                                <span class="live-dot"></span>
+                                <span class="flow-bar-clock">{format!("{mins:02}:{secs:02}")}</span>
+                                <span class="flow-bar-sep"></span>
                                 <button
-                                    class="pill-circle-btn pill-confirm"
+                                    class="bar-btn bar-btn-quiet"
                                     title="Open Meeting Notepad"
                                     on:click=move |_| {
                                         wasm_bindgen_futures::spawn_local(async {
@@ -69,28 +112,31 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                         });
                                     }
                                 >
-                                    "↗"
+                                    "Open"
                                 </button>
                             </div>
                         }.into_any()
                     } else if show_always() {
                         view! {
                             <div
-                                class="flow-pill idle"
-                                title="Click to dictate (or hold Ctrl+Win). Right-click for options."
+                                class="flow-bar is-idle"
+                                data-tauri-drag-region=""
+                                title="Click to dictate — drag to move. Right-click for options."
+                                on:mousedown=start_drag
                                 on:click=start_hands_free
                             >
-                                <FlowLogoMark size=16 />
-                                <span style="font-size:0.78rem;font-weight:600;letter-spacing:0.01em;">
-                                    "Local Flow"
-                                </span>
-                                <span style="color:#E8D5FF;display:inline-flex;">
-                                    <SparkleMark size=12 />
-                                </span>
+                                <span class="flow-bar-mic"><MicMark size=15 /></span>
+                                <span class="flow-bar-label">"Dictate"</span>
+                                <span class="flow-bar-hint">"⌃⌘"</span>
                             </div>
                         }.into_any()
                     } else {
-                        view! { <div></div> }.into_any()
+                        // Collapsed: the bare transparent mark, nothing else.
+                        view! {
+                            <button class="flow-orb" title="Dictate (Ctrl+Win)" on:click=start_hands_free>
+                                <FlowMark size=22 tone="light" />
+                            </button>
+                        }.into_any()
                     }
                 }
                 DictationPhase::RecordingPushToTalk
@@ -98,9 +144,9 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 | DictationPhase::RecordingCommand => {
                     let is_cmd = matches!(phase(), DictationPhase::RecordingCommand);
                     view! {
-                        <div class="flow-pill recording">
+                        <div class="flow-bar is-recording">
                             <button
-                                class="pill-circle-btn pill-cancel"
+                                class="bar-btn bar-btn-ghost"
                                 title="Cancel (Esc)"
                                 on:click=cancel_dictation
                             >
@@ -108,8 +154,8 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                             </button>
                             {if is_cmd {
                                 view! {
-                                    <span style="color:#E8D5FF;display:inline-flex;" title="Command Mode">
-                                        <SparkleMark size=14 />
+                                    <span class="flow-bar-tag" title="Command Mode">
+                                        <SparkleMark size=12 />
                                     </span>
                                 }.into_any()
                             } else {
@@ -118,18 +164,16 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                             <div class="waveform">
                                 {move || {
                                     let lv = levels();
-                                    (0..16).map(|idx| {
-                                        let v = lv.get(idx).copied().unwrap_or(0.15);
-                                        let px = (4.0 + v * 18.0).round() as i32;
-                                        view! {
-                                            <span class="wave-bar" style=format!("height:{px}px;")></span>
-                                        }
+                                    (0..14).map(|idx| {
+                                        let v = lv.get(idx).copied().unwrap_or(0.12).clamp(0.0, 1.0);
+                                        let px = (3.0 + v * 17.0).round() as i32;
+                                        view! { <span class="wave-bar" style=format!("height:{px}px;")></span> }
                                     }).collect_view()
                                 }}
                             </div>
                             <button
-                                class="pill-circle-btn pill-confirm"
-                                title="Confirm & Paste"
+                                class="bar-btn bar-btn-primary"
+                                title="Confirm & paste (Enter)"
                                 on:click=confirm_dictation
                             >
                                 "✓"
@@ -138,19 +182,15 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                     }.into_any()
                 }
                 DictationPhase::Processing => view! {
-                    <div class="flow-pill recording">
-                        <span style="color:#E8D5FF;display:inline-flex;">
-                            <SparkleMark size=15 />
-                        </span>
-                        <span style="font-size:0.8rem;font-weight:600;">"Transcribing…"</span>
+                    <div class="flow-bar is-processing">
+                        <span class="flow-bar-spin"></span>
+                        <span class="flow-bar-label">"Transcribing…"</span>
                     </div>
                 }.into_any(),
                 DictationPhase::Error(msg) => view! {
-                    <div class="flow-pill recording" style="border-color:#EF4444;">
-                        <span style="font-size:0.78rem;color:#FCA5A5;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                            {msg}
-                        </span>
-                        <button class="pill-circle-btn pill-cancel" on:click=cancel_dictation>"✕"</button>
+                    <div class="flow-bar is-error">
+                        <span class="flow-bar-error-text" title=msg.clone()>{msg.clone()}</span>
+                        <button class="bar-btn bar-btn-ghost" on:click=cancel_dictation>"✕"</button>
                     </div>
                 }.into_any(),
             }}
@@ -169,12 +209,13 @@ pub fn ContextMenuView() -> impl IntoView {
     };
 
     view! {
-        <div style="padding:10px;background:var(--bg-elevated);border:1px solid var(--border-strong);border-radius:14px;display:flex;flex-direction:column;gap:4px;height:100vh;">
+        <div class="context-sheet">
             <button class="nav-item" on:click=act("open_hub_window")>"Open Local Flow Hub"</button>
             <button class="nav-item" on:click=act("open_scratchpad_window")>"Open Scratchpad"</button>
             <button class="nav-item" on:click=act("snooze_flow_bar_1h")>"Hide Flow Bar for 1 hour"</button>
+            <button class="nav-item" on:click=act("show_flow_bar")>"Show Flow Bar now"</button>
             <button class="nav-item" on:click=act("start_meeting_recording")>"Start Meeting Notetaker"</button>
-            <div style="border-top:1px solid var(--border-subtle);margin:4px 0;"></div>
+            <div class="context-sheet-sep"></div>
             <button class="nav-item" on:click=act("close_context_menu")>"Dismiss Menu"</button>
         </div>
     }

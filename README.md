@@ -25,20 +25,58 @@
 - `src-tauri/` — **Tauri v2** multi-window desktop & Android host
 
 ## Build & Run
-```bash
-# Run core workspace tests
-cargo test -p local-flow-core -p local-flow-db -p local-flow-audio -p local-flow-asr -p local-flow-llm -p local-flow-platform
 
-# Build WASM UI
+### Requirements
+- Rust stable, `wasm32-unknown-unknown` target
+- `trunk` and `tauri-cli` v2 (`cargo install trunk tauri-cli --locked`)
+- Android: JDK 17, Android SDK (platform 37, build-tools 36), NDK 27, `cargo-ndk`
+
+```bash
+# Core workspace tests
+cargo test -p local-flow-core -p local-flow-db -p local-flow-asr -p local-flow-llm
+
+# Build the WASM UI
 cd ui && trunk build --release && cd ..
 
-# Run Desktop App
+# Run the desktop app
 cargo tauri dev
 
-# Build Android APK
-cargo tauri android init
+# Build a SIGNED Android APK
+cargo tauri android init --ci
+export LOCAL_FLOW_KEYSTORE=$PWD/release.keystore   # your keystore
+export LOCAL_FLOW_KEYSTORE_PASSWORD=...
+export LOCAL_FLOW_KEY_ALIAS=...
+export LOCAL_FLOW_KEY_PASSWORD=...
 cargo tauri android build --apk --target aarch64
+# → src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
 ```
+
+`cargo tauri android build --apk` alone emits an **unsigned** release APK that
+Android refuses to install. `app/build.gradle.kts` now always attaches a signing
+config, so the produced APK is installable. If no keystore is supplied the debug
+key is used, which is fine for testing but not for store distribution.
+
+### CI / Releases
+`.github/workflows/release.yml` builds, **verifies the APK signature**, and
+publishes Windows, Linux and Android artifacts to a GitHub Release on every `v*`
+tag. `.github/workflows/ci.yml` runs the tests and an Android build smoke test.
+
+## Offline models
+
+Models are fetched from inside the app (Settings → AI Engines & Models):
+
+| Model | Size | Notes |
+|---|---|---|
+| Whisper Tiny (q5_1) | ~32 MB | fastest, low-end phones |
+| Whisper Base (q5_1) | ~60 MB | recommended default |
+| Whisper Small (q5_1) | ~190 MB | best multilingual accuracy |
+| Whisper Large v3 Turbo (q5_0) | ~574 MB | near-cloud quality |
+| Silero VAD v5 | ~2 MB | silence trimming |
+| Qwen 2.5 1.5B Instruct (Q4_K_M) | ~986 MB | local LLM for transforms |
+
+Downloads resume after an interruption, can be cancelled, and fall back to a
+mirror when HuggingFace is unreachable. Partial files are kept as `*.part` and
+the **Resume** button continues from the last byte.
 
 ## License
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

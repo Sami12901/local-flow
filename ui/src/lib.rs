@@ -77,11 +77,13 @@ pub fn App() -> impl IntoView {
     let (state, set_state) = signal(SharedAppState::default());
 
     if view_kind == "overlay" || view_kind == "context_menu" {
-        if let Some(body) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.body())
-        {
-            let _ = body.class_list().add_1("overlay-body");
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if let Some(root) = doc.document_element() {
+                let _ = root.class_list().add_1("overlay-html");
+            }
+            if let Some(body) = doc.body() {
+                let _ = body.class_list().add_1("overlay-body");
+            }
         }
     }
 

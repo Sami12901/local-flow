@@ -14,6 +14,37 @@ val tauriProperties = Properties().apply {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Signing.
+//
+// `cargo tauri android build --apk` produces an *unsigned* release APK, which
+// Android refuses to install ("App not installed" / parse error). That is why
+// the published APK could be downloaded but never installed.
+//
+// A real release keystore is used when one is supplied (gradle.properties,
+// LOCAL_FLOW_KEYSTORE* env vars, or the standard ~/.android location).
+// Otherwise the well-known debug keystore is used so the artifact is always
+// installable for testers. Never commit a keystore.
+// ---------------------------------------------------------------------------
+val keystorePath = (project.findProperty("localFlowKeystore")
+    ?: System.getenv("LOCAL_FLOW_KEYSTORE")
+    ?: System.getenv("KEYSTORE_PATH")
+    ?: "${System.getProperty("user.home")}/.android/debug.keystore") as String
+val keystoreFile = file(keystorePath)
+
+val keystorePassword = (project.findProperty("localFlowKeystorePassword")
+    ?: System.getenv("LOCAL_FLOW_KEYSTORE_PASSWORD")
+    ?: System.getenv("KEYSTORE_PASSWORD")
+    ?: "android") as String
+val keystoreAlias = (project.findProperty("localFlowKeyAlias")
+    ?: System.getenv("LOCAL_FLOW_KEY_ALIAS")
+    ?: System.getenv("KEY_ALIAS")
+    ?: "androiddebugkey") as String
+val keystoreKeyPassword = (project.findProperty("localFlowKeyPassword")
+    ?: System.getenv("LOCAL_FLOW_KEY_PASSWORD")
+    ?: System.getenv("KEY_PASSWORD")
+    ?: keystorePassword) as String
+
 android {
     compileSdk = 37
     namespace = "com.localflow.app"
@@ -24,7 +55,26 @@ android {
         targetSdk = 37
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        ndk {
+            // The app ships Rust code for these ABIs only.
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
+
+    signingConfigs {
+        create("localFlow") {
+            if (keystoreFile.exists()) {
+                storeFile = keystoreFile
+                storePassword = keystorePassword
+                keyAlias = keystoreAlias
+                keyPassword = keystoreKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         getByName("debug") {
             manifestPlaceholders["usesCleartextTraffic"] = "true"
@@ -39,13 +89,16 @@ android {
             }
         }
         getByName("release") {
-            optimization {
-               enable = true
+            // Never ship an unsigned APK again.
+            if (keystoreFile.exists()) {
+                signingConfig = signingConfigs.getByName("localFlow")
             }
+            isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(
                 *fileTree(".") {
-                  include("**/*.pro")
-                  exclude("build/**")
+                    include("**/*.pro")
+                    exclude("build/**")
                 }.files.toTypedArray()
             )
         }
@@ -56,6 +109,19 @@ android {
     }
     buildFeatures {
         buildConfig = true
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+        resources {
+            excludes += setOf("META-INF/*.kotlin_module", "**/kotlin/**")
+        }
+    }
+    splits {
+        abi {
+            isEnable = false
+        }
     }
 }
 

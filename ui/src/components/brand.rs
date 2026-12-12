@@ -1,10 +1,35 @@
 use leptos::prelude::*;
 
-/// Professional Apple-style squircle app logo mark for Local Flow.
+/// Transparent PNG wordmark — no baked squircle, so the desktop shows through
+/// exactly like a native floating bar instead of a foreign app icon.
+#[component]
+pub fn FlowMark(
+    #[prop(default = 18)] size: u32,
+    #[prop(default = "light")] tone: &'static str,
+) -> impl IntoView {
+    let src = if tone == "dark" {
+        "assets/png/flow-mark-dark-128.png"
+    } else {
+        "assets/png/flow-mark-light-128.png"
+    };
+    view! {
+        <img
+            class="flow-mark"
+            src=src
+            width=size
+            height=size
+            alt="Local Flow"
+            draggable="false"
+        />
+    }
+}
+
+/// Professional Apple-style squircle app logo mark (used in the Hub chrome).
 #[component]
 pub fn FlowLogoMark(#[prop(default = 28)] size: u32) -> impl IntoView {
     view! {
         <svg
+            class="flow-logo"
             width=size
             height=size
             viewBox="0 0 512 512"
@@ -50,6 +75,19 @@ pub fn SparkleMark(#[prop(default = 16)] size: u32) -> impl IntoView {
     view! {
         <svg width=size height=size viewBox="0 0 24 24" fill="currentColor">
             <path d="M12 2L14.4 9.6L22 12L14.4 14.4L12 22L9.6 14.4L2 12L9.6 9.6L12 2Z" />
+        </svg>
+    }
+}
+
+/// Small microphone glyph used by the Flow Bar, in the same stroke weight as the mark.
+#[component]
+pub fn MicMark(#[prop(default = 16)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="2.5" width="6" height="11" rx="3" />
+            <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0" />
+            <path d="M12 18v3.5" />
         </svg>
     }
 }

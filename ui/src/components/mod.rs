@@ -2,6 +2,7 @@ pub mod brand;
 pub mod hub_dictionary;
 pub mod hub_home;
 pub mod hub_insights;
+pub mod hub_models;
 pub mod hub_notetaker;
 pub mod hub_scratchpad;
 pub mod hub_settings;

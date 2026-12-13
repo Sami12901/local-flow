@@ -1,8 +1,13 @@
 package com.localflow.app
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -19,7 +24,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.TextView
+import android.widget.ImageView
 import kotlin.math.sqrt
 
 /**
@@ -45,6 +50,7 @@ class OverlayBubbleService : Service(), SensorEventListener {
 
     override fun onCreate() {
         super.onCreate()
+        startForegroundCompat()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { accel ->
@@ -53,25 +59,74 @@ class OverlayBubbleService : Service(), SensorEventListener {
         createBubble()
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForegroundCompat()
+        return START_STICKY
+    }
+
+    private fun startForegroundCompat() {
+        val channelId = "local_flow_bubble"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val ch = NotificationChannel(
+                channelId,
+                "Local Flow Floating Dictation",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                setShowBadge(false)
+            }
+            mgr?.createNotificationChannel(ch)
+        }
+        val launchIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, channelId)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        val notification = builder
+            .setContentTitle("Local Flow Ready")
+            .setContentText("Tap floating orb to dictate offline")
+            .setSmallIcon(R.drawable.flow_mark_light)
+            .setContentIntent(launchIntent)
+            .setOngoing(true)
+            .build()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(101, notification)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun createBubble() {
         val density = resources.displayMetrics.density
-        val sizePx = (52 * density).toInt()
+        val sizePx = (48 * density).toInt()
+        val padPx = (11 * density).toInt()
 
-        val container = FrameLayout(this)
+        val container = FrameLayout(this).apply {
+            setPadding(padPx, padPx, padPx, padPx)
+            elevation = 8 * density
+        }
         val bg = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(Color.parseColor("#054D3D"))
-            setStroke((2 * density).toInt(), Color.parseColor("#E8D5FF"))
+            setColor(Color.parseColor("#E6141716"))
+            setStroke((1.2f * density).toInt().coerceAtLeast(1), Color.parseColor("#47FFFFFF"))
         }
         container.background = bg
 
-        val label = TextView(this).apply {
-            text = "🎙"
-            textSize = 20f
-            setTextColor(Color.parseColor("#FDFBF2"))
-            gravity = Gravity.CENTER
+        val icon = ImageView(this).apply {
+            setImageResource(R.drawable.flow_mark_light)
+            scaleType = ImageView.ScaleType.FIT_CENTER
         }
-        container.addView(label)
+        container.addView(icon)
 
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY

@@ -1,4 +1,4 @@
-use crate::components::brand::{FlowMark, MicMark, SparkleMark};
+use crate::components::brand::{FlowMark, SparkleMark};
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{DictationPhase, MeetingPhase, SharedAppState};
@@ -36,16 +36,16 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
         let (w, h) = match phase() {
             DictationPhase::Idle => {
                 if matches!(meeting(), MeetingPhase::Recording { .. }) {
-                    (232.0, 62.0)
+                    (214.0, 44.0)
                 } else if show_always() {
-                    (176.0, 56.0)
+                    (148.0, 44.0)
                 } else {
-                    (72.0, 40.0)
+                    (46.0, 46.0)
                 }
             }
-            DictationPhase::Processing => (196.0, 62.0),
-            DictationPhase::Error(_) => (356.0, 72.0),
-            _ => (244.0, 62.0),
+            DictationPhase::Processing => (164.0, 44.0),
+            DictationPhase::Error(_) => (324.0, 46.0),
+            _ => (212.0, 44.0),
         };
         sync_overlay_size(w, h);
     });
@@ -114,19 +114,33 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         view! {
                             <div
                                 class="flow-bar is-idle"
-                                title="Click to dictate. Right-click for options."
+                                title="Click to dictate. Drag grip to move. Right-click for options."
                                 on:click=start_hands_free
                             >
-                                <span class="flow-bar-mic"><MicMark size=15 /></span>
+                                <span
+                                    class="flow-bar-grip"
+                                    title="Drag to move"
+                                    data-tauri-drag-region=""
+                                    on:click=move |ev| ev.stop_propagation()
+                                    on:mousedown=move |ev| {
+                                        ev.stop_propagation();
+                                        wasm_bindgen_futures::spawn_local(async {
+                                            let _ = tauri_bridge::invoke_empty::<()>("start_drag_overlay").await;
+                                        });
+                                    }
+                                >
+                                    "⋮"
+                                </span>
+                                <span class="flow-bar-mic"><FlowMark size=16 tone="light" /></span>
                                 <span class="flow-bar-label">"Dictate"</span>
                                 <span class="flow-bar-hint">"⌃⌘"</span>
                             </div>
                         }.into_any()
                     } else {
-                        // Collapsed: the bare transparent mark, nothing else.
+                        // Collapsed: clean transparent PNG orb with zero bounding box.
                         view! {
                             <button class="flow-orb" title="Dictate (Ctrl+Win)" on:click=start_hands_free>
-                                <FlowMark size=22 tone="light" />
+                                <FlowMark size=24 tone="light" />
                             </button>
                         }.into_any()
                     }

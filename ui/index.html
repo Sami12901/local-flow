@@ -4,6 +4,17 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <title>Local Flow</title>
+    <script>
+      if (/[?&]view=(overlay|context_menu)\b/.test(window.location.search)) {
+        document.documentElement.classList.add('overlay-html');
+      }
+    </script>
+    <style>
+      html.overlay-html,
+      html.overlay-html body {
+        background: transparent !important;
+      }
+    </style>
     <link data-trunk rel="copy-dir" href="assets" />
     <link data-trunk rel="css" href="styles/main.css" />
     <link data-trunk rel="css" href="styles/flowbar.css" />

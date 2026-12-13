@@ -132,9 +132,25 @@ pub fn resolve_model_path(models_dir: &Path, model_id: &str) -> Option<PathBuf> 
 const DOWNLOAD_ATTEMPTS: usize = 5;
 /// Emit progress at most every 256 KiB so the WebView is not flooded.
 const PROGRESS_STEP_BYTES: u64 = 256 * 1024;
+/// Guard against silent mobile / Wi-Fi socket stalls between HTTP chunks.
+const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(25);
 
 fn storage_err(e: std::io::Error) -> LocalFlowError {
     LocalFlowError::Storage(e.to_string())
+}
+
+fn build_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!(
+            "LocalFlow/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/Sami12901/local-flow)"
+        ))
+        .connect_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .map_err(|e| LocalFlowError::Network(e.to_string()))
 }
 
 /// Primary URL first, then known read-through mirrors (hf-mirror mirrors huggingface.co
@@ -197,27 +213,52 @@ where
         let _ = tokio::fs::remove_file(&final_path).await;
     }
 
-    let client = reqwest::Client::builder()
-        .user_agent(concat!(
-            "LocalFlow/",
-            env!("CARGO_PKG_VERSION"),
-            " (+https://github.com/Sami12901/local-flow)"
-        ))
-        .connect_timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .map_err(|e| LocalFlowError::Network(e.to_string()))?;
-
     let urls = candidate_urls(&entry.download_url);
+    download_urls_resumable(
+        &entry.name,
+        &entry.filename,
+        &urls,
+        &final_path,
+        &part_path,
+        estimated_total,
+        entry.sha256.as_deref(),
+        cancel,
+        on_progress,
+    )
+    .await?;
+
+    #[cfg(all(not(feature = "local-whisper"), target_os = "windows"))]
+    if matches!(entry.kind, ModelKind::AsrWhisper) {
+        let _ = bootstrap_windows_whisper_cli(models_dir).await;
+    }
+    Ok(final_path)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_urls_resumable<F>(
+    display_name: &str,
+    filename: &str,
+    urls: &[String],
+    final_path: &Path,
+    part_path: &Path,
+    estimated_total: u64,
+    expected_sha256: Option<&str>,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(u64, u64) + Send,
+{
+    let client = build_http_client()?;
     let mut last_error = String::from("could not start the transfer");
 
     for attempt in 0..DOWNLOAD_ATTEMPTS {
-        for url in &urls {
+        for url in urls {
             if cancel.load(Ordering::SeqCst) {
                 return Err(LocalFlowError::Asr("Download cancelled".into()));
             }
 
-            let mut existing = tokio::fs::metadata(&part_path)
+            let mut existing = tokio::fs::metadata(part_path)
                 .await
                 .map(|m| m.len())
                 .unwrap_or(0);
@@ -235,6 +276,13 @@ where
                 }
             };
 
+            if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                // Corrupt or oversized `.part` past remote EOF: discard it and retry from 0.
+                let _ = tokio::fs::remove_file(&part_path).await;
+                last_error = format!("{url}: HTTP 416 (reset partial cache)");
+                continue;
+            }
+
             let resuming = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
             if !(resp.status().is_success() || resuming) {
                 last_error = format!("{url}: HTTP {}", resp.status());
@@ -244,15 +292,15 @@ where
                 existing = 0;
             }
 
-            let total = if resuming {
+            let known_total = if resuming {
                 resp.headers()
                     .get(reqwest::header::CONTENT_RANGE)
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_content_range_total)
-                    .unwrap_or(estimated_total.max(existing))
             } else {
-                resp.content_length().unwrap_or(estimated_total)
+                resp.content_length()
             };
+            let display_total = known_total.unwrap_or(estimated_total.max(existing));
 
             let mut file = match tokio::fs::OpenOptions::new()
                 .create(true)
@@ -268,26 +316,40 @@ where
 
             let mut downloaded = existing;
             let mut last_report = downloaded;
-            on_progress(downloaded, total.max(downloaded));
+            on_progress(downloaded, display_total.max(downloaded));
 
             let mut stream = resp;
+            let mut stream_eof = false;
             loop {
                 if cancel.load(Ordering::SeqCst) {
                     let _ = file.flush().await;
                     return Err(LocalFlowError::Asr("Download cancelled".into()));
                 }
-                match stream.chunk().await {
-                    Ok(Some(chunk)) => {
+                match tokio::time::timeout(CHUNK_READ_TIMEOUT, stream.chunk()).await {
+                    Ok(Ok(Some(chunk))) => {
                         file.write_all(&chunk).await.map_err(storage_err)?;
                         downloaded += chunk.len() as u64;
                         if downloaded - last_report >= PROGRESS_STEP_BYTES {
                             last_report = downloaded;
-                            on_progress(downloaded, total.max(downloaded));
+                            on_progress(downloaded, display_total.max(downloaded));
                         }
                     }
-                    Ok(None) => break,
-                    // Transport hiccup: keep the bytes we have, the next pass resumes.
-                    Err(_) => break,
+                    Ok(Ok(None)) => {
+                        stream_eof = true;
+                        break;
+                    }
+                    // Transport hiccup or timeout: keep bytes in `.part`, next pass resumes.
+                    Ok(Err(e)) => {
+                        last_error = format!("{url}: stream error ({e})");
+                        break;
+                    }
+                    Err(_) => {
+                        last_error = format!(
+                            "{url}: socket stalled for {}s — resuming",
+                            CHUNK_READ_TIMEOUT.as_secs()
+                        );
+                        break;
+                    }
                 }
             }
             let _ = file.flush().await;
@@ -298,34 +360,40 @@ where
                 .map(|m| m.len())
                 .unwrap_or(0);
 
-            // A complete transfer is at least the announced length; some CDNs omit it.
-            let complete = if total > 0 {
-                have >= total
-            } else {
-                have > 0 && have >= estimated_total / 2
+            let complete = match known_total {
+                Some(total) if total > 0 && have > total => {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    last_error = format!("{url}: oversize partial ({have} > {total}) — reset");
+                    continue;
+                }
+                Some(total) if total > 0 => have >= total,
+                _ => stream_eof && have > 0 && have >= (estimated_total / 2).max(1024),
             };
 
             if !complete {
-                last_error =
-                    format!("{url}: incomplete transfer ({have} of {total} bytes) — will resume");
+                if last_error == "could not start the transfer" {
+                    last_error = format!(
+                        "{url}: incomplete transfer ({have} of {display_total} bytes) — will resume"
+                    );
+                }
                 continue;
             }
 
-            if let Some(expected) = &entry.sha256 {
-                let bytes = tokio::fs::read(&part_path).await.map_err(storage_err)?;
+            if let Some(expected) = expected_sha256 {
+                let bytes = tokio::fs::read(part_path).await.map_err(storage_err)?;
                 let digest = hex::encode(Sha256::digest(&bytes));
                 if !digest.eq_ignore_ascii_case(expected) {
-                    let _ = tokio::fs::remove_file(&part_path).await;
-                    last_error = format!("{}: checksum mismatch", entry.filename);
+                    let _ = tokio::fs::remove_file(part_path).await;
+                    last_error = format!("{filename}: checksum mismatch");
                     continue;
                 }
             }
 
             on_progress(have, have);
-            tokio::fs::rename(&part_path, &final_path)
+            tokio::fs::rename(part_path, final_path)
                 .await
                 .map_err(storage_err)?;
-            return Ok(final_path);
+            return Ok(());
         }
 
         if attempt + 1 < DOWNLOAD_ATTEMPTS {
@@ -335,9 +403,8 @@ where
     }
 
     Err(LocalFlowError::Network(format!(
-        "Could not download '{}' after {DOWNLOAD_ATTEMPTS} attempts. Last error → {last_error}. \
+        "Could not download '{display_name}' after {DOWNLOAD_ATTEMPTS} attempts. Last error → {last_error}. \
          Partial data is kept in {} and the download resumes where it stopped.",
-        entry.name,
         part_path.display()
     )))
 }
@@ -598,7 +665,7 @@ async fn run_local_whisper(
     .map_err(|e| LocalFlowError::Asr(e.to_string()))?
 }
 
-#[cfg(not(feature = "local-whisper"))]
+#[cfg(all(not(feature = "local-whisper"), target_os = "android"))]
 async fn run_local_whisper(
     model_path: &Path,
     samples_16k: &[f32],
@@ -606,30 +673,166 @@ async fn run_local_whisper(
     initial_prompt: &str,
     _use_gpu: bool,
 ) -> Result<TranscriptionOutput> {
-    // Subprocess fallback if `whisper-cli` is present in models_dir or PATH.
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int};
+
+    let model_c = CString::new(model_path.to_string_lossy().as_bytes())
+        .map_err(|e| LocalFlowError::Asr(e.to_string()))?;
+    let lang_c = lang_hint
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| CString::new(s.trim()).ok());
+    let prompt_c = if initial_prompt.trim().is_empty() {
+        None
+    } else {
+        CString::new(initial_prompt.trim()).ok()
+    };
+    let audio = samples_16k.to_vec();
+    let lang_owned = lang_hint.map(str::to_string);
+
+    tokio::task::spawn_blocking(move || {
+        let lib = unsafe { libloading::Library::new("libwhisper_lf.so") }.map_err(|e| {
+            LocalFlowError::Asr(format!("Native Android Whisper engine not loaded: {e}"))
+        })?;
+        let transcribe: libloading::Symbol<
+            unsafe extern "C" fn(
+                *const c_char,
+                *const f32,
+                c_int,
+                *const c_char,
+                *const c_char,
+            ) -> *mut c_char,
+        > = unsafe { lib.get(b"lf_whisper_transcribe\0") }
+            .map_err(|e| LocalFlowError::Asr(format!("Missing lf_whisper_transcribe: {e}")))?;
+        let free_fn: libloading::Symbol<unsafe extern "C" fn(*mut c_char)> =
+            unsafe { lib.get(b"lf_whisper_free\0") }
+                .map_err(|e| LocalFlowError::Asr(format!("Missing lf_whisper_free: {e}")))?;
+
+        let raw_ptr = unsafe {
+            transcribe(
+                model_c.as_ptr(),
+                audio.as_ptr(),
+                audio.len() as c_int,
+                lang_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                prompt_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            )
+        };
+        if raw_ptr.is_null() {
+            return Err(LocalFlowError::Asr(
+                "Android Whisper returned an empty buffer".to_string(),
+            ));
+        }
+        let msg = unsafe { CStr::from_ptr(raw_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { free_fn(raw_ptr) };
+
+        if let Some(err) = msg.strip_prefix("ERR:") {
+            return Err(LocalFlowError::Asr(err.trim().to_string()));
+        }
+        let trimmed = msg.trim().to_string();
+        let detected = detect_text_language(&trimmed).or(lang_owned);
+        Ok(TranscriptionOutput {
+            text: trimmed,
+            detected_language: detected,
+            provider_used: "Local Whisper (Android)".to_string(),
+        })
+    })
+    .await
+    .map_err(|e| LocalFlowError::Asr(e.to_string()))?
+}
+
+#[cfg(all(not(feature = "local-whisper"), target_os = "windows"))]
+async fn bootstrap_windows_whisper_cli(models_dir: &Path) -> Option<PathBuf> {
+    static LOCK: tokio::sync::OnceCell<tokio::sync::Mutex<()>> = tokio::sync::OnceCell::const_new();
+    let mutex = LOCK
+        .get_or_init(|| async { tokio::sync::Mutex::new(()) })
+        .await;
+    let _guard = mutex.lock().await;
+
+    let bin_dir = models_dir.join("bin");
+    let exe_path = bin_dir.join("whisper-cli.exe");
+    if exe_path.exists() {
+        return Some(exe_path);
+    }
+
+    tokio::fs::create_dir_all(&bin_dir).await.ok()?;
+    let client = build_http_client().ok()?;
+    let url =
+        "https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.3/whisper-bin-x64.zip";
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = tokio::time::timeout(Duration::from_secs(90), resp.bytes())
+        .await
+        .ok()?
+        .ok()?;
+    let bin_dir_clone = bin_dir.clone();
+    let ok = tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+        let reader = std::io::Cursor::new(bytes);
+        let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+            let Some(name) = file.name().rsplit('/').next() else {
+                continue;
+            };
+            if matches!(
+                name,
+                "whisper-cli.exe" | "whisper.dll" | "ggml.dll" | "ggml-base.dll" | "ggml-cpu.dll"
+            ) {
+                let dst = bin_dir_clone.join(name);
+                let mut out = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
+                std::io::copy(&mut file, &mut out).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .ok()?
+    .is_ok();
+
+    if ok && exe_path.exists() {
+        Some(exe_path)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(not(feature = "local-whisper"), not(target_os = "android")))]
+async fn run_local_whisper(
+    model_path: &Path,
+    samples_16k: &[f32],
+    lang_hint: Option<&str>,
+    initial_prompt: &str,
+    _use_gpu: bool,
+) -> Result<TranscriptionOutput> {
     let wav = encode_wav_16k(samples_16k)?;
-    let tmp_wav = std::env::temp_dir().join(format!("local_flow_{}.wav", std::process::id()));
+    let tmp_wav = std::env::temp_dir().join(format!("local_flow_{}.wav", uuid::Uuid::new_v4()));
     tokio::fs::write(&tmp_wav, &wav)
         .await
         .map_err(|e| LocalFlowError::Asr(e.to_string()))?;
 
-    let cli_candidates = [
-        model_path
-            .parent()
-            .map(|p| {
-                p.join(if cfg!(windows) {
-                    "whisper-cli.exe"
-                } else {
-                    "whisper-cli"
-                })
-            })
-            .unwrap_or_default(),
-        PathBuf::from(if cfg!(windows) {
+    let mut cli_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = model_path.parent() {
+        let bin_name = if cfg!(windows) {
             "whisper-cli.exe"
         } else {
             "whisper-cli"
-        }),
-    ];
+        };
+        cli_candidates.push(parent.join("bin").join(bin_name));
+        cli_candidates.push(parent.join(bin_name));
+        #[cfg(target_os = "windows")]
+        if !parent.join("bin").join(bin_name).exists() && !parent.join(bin_name).exists() {
+            if let Some(downloaded) = bootstrap_windows_whisper_cli(parent).await {
+                cli_candidates.insert(0, downloaded);
+            }
+        }
+    }
+    cli_candidates.push(PathBuf::from(if cfg!(windows) {
+        "whisper-cli.exe"
+    } else {
+        "whisper-cli"
+    }));
 
     let mut args = vec![
         "-m".to_string(),
@@ -649,11 +852,17 @@ async fn run_local_whisper(
     }
 
     for bin in cli_candidates {
-        if let Ok(output) = tokio::process::Command::new(&bin)
-            .args(&args)
-            .output()
-            .await
+        if bin.is_absolute() && !bin.exists() {
+            continue;
+        }
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.args(&args);
+        #[cfg(target_os = "windows")]
         {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(output) = cmd.output().await {
             let _ = tokio::fs::remove_file(&tmp_wav).await;
             if output.status.success() {
                 let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -669,7 +878,7 @@ async fn run_local_whisper(
     }
     let _ = tokio::fs::remove_file(&tmp_wav).await;
     Err(LocalFlowError::Asr(
-        "Built-in whisper-rs feature is disabled and whisper-cli binary was not found. Enable `local-whisper` feature or configure a BYOK provider.".to_string(),
+        "Local Whisper engine could not be initialized. Check internet access once to fetch whisper-cli or configure a BYOK provider.".to_string(),
     ))
 }
 
@@ -684,5 +893,65 @@ mod tests {
         assert!(prompt.contains("term0"));
         assert!(prompt.contains("term199"));
         assert!(!prompt.contains("term200"));
+    }
+
+    #[tokio::test]
+    async fn recovers_from_416_stale_partial_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if idx == 0 {
+                    assert!(req.contains("range: bytes=999-"), "got: {req}");
+                    sock.write_all(
+                        b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    assert!(!req.contains("range:"), "unexpected range on retry: {req}");
+                    let body = vec![b'x'; 2048];
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&body).await.unwrap();
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("lf_test_416_{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let part = dir.join("test_416.bin.part");
+        let final_path = dir.join("test_416.bin");
+        tokio::fs::write(&part, vec![b'z'; 999]).await.unwrap();
+
+        let urls = vec![format!("http://{addr}/test_416.bin")];
+        download_urls_resumable(
+            "Test 416 Recovery",
+            "test_416.bin",
+            &urls,
+            &final_path,
+            &part,
+            2048,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(tokio::fs::metadata(&final_path).await.unwrap().len(), 2048);
+        assert!(!part.exists());
+
+        server.await.unwrap();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

@@ -23,7 +23,7 @@ body.overlay-body {
   display: grid;
   place-items: center;
   background: transparent;
-  padding: 4px;
+  padding: 0;
 }
 
 /* ---- the pill -------------------------------------------------- */
@@ -31,63 +31,81 @@ body.overlay-body {
 .flow-bar {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
-  height: 44px;
-  padding: 0 8px 0 12px;
-  border-radius: 22px;
-  background: linear-gradient(180deg, rgba(28, 30, 32, 0.93), rgba(14, 15, 16, 0.95));
-  border: 1px solid rgba(255, 255, 255, 0.13);
+  gap: 8px;
+  height: 38px;
+  padding: 0 8px 0 9px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(24, 26, 28, 0.94), rgba(13, 14, 15, 0.96));
+  border: 1px solid rgba(255, 255, 255, 0.16);
   color: #fdfbf2;
   font-family: var(--font-ui);
-  font-size: 0.82rem;
+  font-size: 0.81rem;
   font-weight: 600;
   letter-spacing: 0.002em;
   box-shadow:
-    0 12px 32px -8px rgba(0, 0, 0, 0.55),
-    0 2px 6px rgba(0, 0, 0, 0.3),
-    inset 0 1px 0 rgba(255, 255, 255, 0.1);
-  backdrop-filter: blur(20px) saturate(150%);
-  -webkit-backdrop-filter: blur(20px) saturate(150%);
-  animation: flow-bar-in 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+    0 2px 6px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  animation: flow-bar-in 0.16s cubic-bezier(0.22, 1, 0.36, 1);
   will-change: transform;
 }
 
+.flow-bar-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  font-size: 0.85rem;
+  line-height: 1;
+  color: rgba(253, 251, 242, 0.4);
+  cursor: grab;
+  transition: color 0.14s ease;
+}
+
+.flow-bar-grip:hover {
+  color: rgba(253, 251, 242, 0.9);
+}
+
 @keyframes flow-bar-in {
-  from { opacity: 0; transform: translateY(4px) scale(0.97); }
+  from { opacity: 0; transform: translateY(3px) scale(0.97); }
   to   { opacity: 1; transform: translateY(0) scale(1); }
 }
 
 .flow-bar.is-idle {
   cursor: pointer;
-  padding-right: 14px;
+  padding-right: 12px;
 }
 
 .flow-bar.is-idle:hover {
-  border-color: rgba(232, 213, 255, 0.55);
+  border-color: rgba(232, 213, 255, 0.6);
   box-shadow:
-    0 14px 36px -8px rgba(0, 0, 0, 0.6),
-    0 0 0 1px rgba(232, 213, 255, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    0 2px 8px rgba(0, 0, 0, 0.34),
+    0 0 0 1px rgba(232, 213, 255, 0.2),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
-/* collapsed state: a bare, borderless mark — no visible app frame */
+/* collapsed state: translucent circular PNG badge — background shows seamlessly */
 .flow-orb {
   width: 40px;
   height: 40px;
+  padding: 0;
   border-radius: 50%;
-  border: none;
-  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(18, 20, 22, 0.86);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
   display: grid;
   place-items: center;
   cursor: pointer;
-  opacity: 0.9;
-  transition: opacity 0.16s ease, transform 0.16s ease;
+  opacity: 0.94;
+  transition: opacity 0.16s ease, transform 0.16s ease, border-color 0.16s ease;
 }
 
 .flow-orb:hover {
   opacity: 1;
-  transform: scale(1.08);
-  background: rgba(255, 255, 255, 0.1);
+  transform: scale(1.06);
+  border-color: rgba(232, 213, 255, 0.65);
+  background: rgba(18, 20, 22, 0.96);
 }
 
 .flow-mark {

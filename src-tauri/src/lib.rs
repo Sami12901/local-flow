@@ -6,9 +6,10 @@ use local_flow_audio::{
     encode_wav_16k, estimate_speech_duration_secs, play_chime_async, ChimeKind, RecordingSession,
 };
 use local_flow_core::{
-    ActiveWindowContext, DictationPhase, DictionaryEntry, FolderItem, HistoryItem, MeetingItem,
-    MeetingPhase, ModelCatalogEntry, NoteItem, NoteVersion, NotificationItem, SharedAppState,
-    ShortcutStateMachine, TodoItem, TranscriptSegment, UserPrefs,
+    ActiveWindowContext, AsrProviderConfig, DictationPhase, DictionaryEntry, FolderItem,
+    HistoryItem, MeetingItem, MeetingPhase, ModelCatalogEntry, ModelDownloadProgress, ModelKind,
+    NoteItem, NoteVersion, NotificationItem, SharedAppState, ShortcutStateMachine, TodoItem,
+    TranscriptSegment, UserPrefs,
 };
 #[cfg(desktop)]
 use local_flow_core::{DockEdge, ShortcutEvent};
@@ -802,8 +803,34 @@ async fn download_model(
         flag
     };
 
+    let set_dl_state = |status: &str, done: u64, total: u64, err: Option<String>| {
+        let percent = if status == "completed" {
+            100
+        } else if total > 0 {
+            ((done as f64 / total as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u32
+        } else {
+            0
+        };
+        if let Ok(mut guard) = ctrl.shared.lock() {
+            guard.active_download = Some(ModelDownloadProgress {
+                model_id: model_id.clone(),
+                status: status.to_string(),
+                downloaded_bytes: done,
+                total_bytes: total,
+                percent,
+                error: err,
+            });
+        }
+        ctrl.broadcast_state(&app);
+    };
+
+    set_dl_state("downloading", 0, 0, None);
+
     let event_id = model_id.clone();
     let emit_app = app.clone();
+    let shared_cb = Arc::clone(&ctrl.shared);
     let result = download_model_resumable(&ctrl.models_dir, &model_id, Arc::clone(&cancel), {
         let mut last_emit: u64 = 0;
         move |done, total| {
@@ -812,18 +839,29 @@ async fn download_model(
                 return;
             }
             last_emit = done;
-            let percent = if total > 0 {
+            let percent_f = if total > 0 {
                 ((done as f64 / total as f64) * 100.0).min(100.0)
             } else {
                 0.0
             };
+            if let Ok(mut guard) = shared_cb.lock() {
+                guard.active_download = Some(ModelDownloadProgress {
+                    model_id: event_id.clone(),
+                    status: "downloading".to_string(),
+                    downloaded_bytes: done,
+                    total_bytes: total,
+                    percent: percent_f.round() as u32,
+                    error: None,
+                });
+                let _ = emit_app.emit("local-flow://state", &*guard);
+            }
             let _ = emit_app.emit(
                 "local-flow://model-progress",
                 serde_json::json!({
                     "model_id": event_id,
                     "downloaded": done,
                     "total": total,
-                    "percent": percent,
+                    "percent": percent_f,
                 }),
             );
         }
@@ -836,19 +874,61 @@ async fn download_model(
 
     match result {
         Ok(path) => {
+            let final_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(1);
+            // If this is a Whisper model and the configured local model wasn't installed yet,
+            // switch active dictation to this model immediately so Dictate works out of the box.
+            let is_whisper = builtin_model_catalog(&ctrl.models_dir)
+                .into_iter()
+                .any(|m| m.id == model_id && matches!(m.kind, ModelKind::AsrWhisper));
+            if is_whisper {
+                let updated_prefs = {
+                    let mut guard = ctrl.shared.lock().ok();
+                    guard.as_mut().and_then(|g| {
+                        let needs_switch = match &g.prefs.asr_provider {
+                            AsrProviderConfig::LocalWhisper { model_id: cur, .. } => {
+                                local_flow_asr::resolve_model_path(&ctrl.models_dir, cur).is_none()
+                            }
+                            _ => false,
+                        };
+                        if needs_switch {
+                            g.prefs.asr_provider = AsrProviderConfig::LocalWhisper {
+                                model_id: model_id.clone(),
+                                use_gpu: true,
+                            };
+                            Some(g.prefs.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(p) = updated_prefs {
+                    ctrl.save_prefs_to_disk(&p);
+                }
+            }
+
+            set_dl_state("completed", final_size, final_size, None);
             let _ = app.emit(
                 "local-flow://model-progress",
                 serde_json::json!({
                     "model_id": model_id,
-                    "downloaded": 1,
-                    "total": 1,
+                    "downloaded": final_size,
+                    "total": final_size,
                     "percent": 100.0,
                     "done": true,
                 }),
             );
             Ok(format!("Downloaded to {}", path.display()))
         }
-        Err(e) => Err(e.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.to_ascii_lowercase().contains("cancel") {
+                "cancelled"
+            } else {
+                "error"
+            };
+            set_dl_state(status, 0, 0, Some(msg.clone()));
+            Err(msg)
+        }
     }
 }
 
@@ -1008,6 +1088,7 @@ fn open_context_menu(app: AppHandle) -> Result<(), String> {
         )
         .decorations(false)
         .transparent(true)
+        .shadow(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .inner_size(240.0, 230.0)
@@ -1036,17 +1117,21 @@ fn resize_overlay(app: AppHandle, width: f64, height: f64) -> Result<(), String>
     let Some(win) = app.get_webview_window("overlay") else {
         return Ok(());
     };
-    let width = width.clamp(48.0, 640.0);
-    let height = height.clamp(32.0, 320.0);
+    let width = width.clamp(40.0, 560.0);
+    let height = height.clamp(36.0, 140.0);
     let _ = win.set_size(tauri::LogicalSize::new(width, height));
     Ok(())
 }
 
-/// Let the user drag the floating bar anywhere on screen.
-/// Tauri's own drag region handles the movement; this just keeps the window
-/// from being left behind when the pill is re-sized mid-drag.
+/// Let the user drag the floating bar anywhere on screen from its grip handle.
 #[tauri::command]
-fn start_drag_overlay() -> Result<(), String> {
+fn start_drag_overlay(
+    #[cfg_attr(not(desktop), allow(unused_variables))] app: AppHandle,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    if let Some(win) = app.get_webview_window("overlay") {
+        let _ = win.start_dragging();
+    }
     Ok(())
 }
 
@@ -1166,6 +1251,7 @@ pub fn run() {
                 unread_notifications: 0,
                 prefs: prefs.clone(),
                 stats,
+                active_download: None,
             }));
 
             let ctrl = Arc::new(AppController {
@@ -1192,23 +1278,24 @@ pub fn run() {
                 .title("Local Flow Bar")
                 .decorations(false)
                 .transparent(true)
+                .shadow(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .resizable(false)
                 .focused(false)
                 .visible(false)
-                .inner_size(176.0, 56.0)
+                .inner_size(148.0, 44.0)
                 .build();
 
                 if let Ok(ov) = overlay {
                     if let Some(rect) = ctrl.platform.cursor_monitor_work_area() {
                         let (x, y) = match prefs.dock_edge {
                             DockEdge::Bottom => {
-                                (rect.x + (rect.width - 176) / 2, rect.y + rect.height - 72)
+                                (rect.x + (rect.width - 148) / 2, rect.y + rect.height - 62)
                             }
-                            DockEdge::Left => (rect.x + 16, rect.y + rect.height / 2 - 28),
+                            DockEdge::Left => (rect.x + 16, rect.y + rect.height / 2 - 22),
                             DockEdge::Right => {
-                                (rect.x + rect.width - 192, rect.y + rect.height / 2 - 28)
+                                (rect.x + rect.width - 164, rect.y + rect.height / 2 - 22)
                             }
                         };
                         let _ = ov.set_position(tauri::Position::Physical(

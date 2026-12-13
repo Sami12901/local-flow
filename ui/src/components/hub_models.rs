@@ -2,7 +2,6 @@ use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{AsrProviderConfig, ModelCatalogEntry, SharedAppState, UserPrefs};
 use serde::Serialize;
-use std::collections::HashMap;
 
 #[derive(Serialize)]
 struct DownloadModelArg {
@@ -27,10 +26,9 @@ fn mb(bytes: u64) -> String {
 #[component]
 pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
     let (models, set_models) = signal::<Vec<ModelCatalogEntry>>(Vec::new());
-    let (progress, set_progress) = signal::<HashMap<String, (u64, u64)>>(HashMap::new());
-    let (busy, set_busy) = signal::<Vec<String>>(Vec::new());
     let (notice, set_notice) = signal::<Option<String>>(None);
     let (folder, set_folder) = signal(String::new());
+    let (last_terminal, set_last_terminal) = signal::<Option<String>>(None);
 
     let refresh = move || {
         wasm_bindgen_futures::spawn_local(async move {
@@ -51,39 +49,35 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
         });
     });
 
-    // Live progress events from the Rust downloader.
-    tauri_bridge::listen_event("local-flow://model-progress", move |val| {
-        let Some(id) = val
-            .get("model_id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-        else {
-            return;
-        };
-        let done = val.get("downloaded").and_then(|v| v.as_u64()).unwrap_or(0);
-        let total = val.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
-        let finished = val.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
-            || (total > 0 && done >= total);
-        set_progress.update(|map| {
-            if finished {
-                map.remove(&id);
-            } else {
-                map.insert(id.clone(), (done, total));
+    // React cleanly to host-broadcast download status changes even across tab navigation.
+    Effect::new(move |_| {
+        if let Some(dl) = state.get().active_download {
+            let key = format!("{}:{}", dl.model_id, dl.status);
+            if matches!(dl.status.as_str(), "completed" | "cancelled" | "error")
+                && last_terminal.get_untracked().as_deref() != Some(key.as_str())
+            {
+                set_last_terminal.set(Some(key));
+                match dl.status.as_str() {
+                    "completed" => {
+                        set_notice.set(Some(format!("✓ {} installed and ready.", dl.model_id)))
+                    }
+                    "cancelled" => set_notice.set(Some(format!(
+                        "Paused {} — click Resume anytime.",
+                        dl.model_id
+                    ))),
+                    "error" => set_notice.set(Some(format!(
+                        "⚠ {}",
+                        dl.error.unwrap_or_else(|| "Download failed".into())
+                    ))),
+                    _ => {}
+                }
+                refresh();
             }
-        });
-        if finished {
-            set_busy.update(|b| b.retain(|x| x != &id));
-            refresh();
         }
     });
 
     let start_download = move |id: String| {
-        set_busy.update(|b| {
-            if !b.contains(&id) {
-                b.push(id.clone());
-            }
-        });
-        set_notice.set(Some(format!("Downloading {id}…")));
+        set_notice.set(Some(format!("Starting download for {id}…")));
         wasm_bindgen_futures::spawn_local(async move {
             let res = tauri_bridge::invoke::<_, String>(
                 "download_model",
@@ -92,13 +86,8 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 },
             )
             .await;
-            set_busy.update(|b| b.retain(|x| x != &id));
-            set_progress.update(|m| {
-                m.remove(&id);
-            });
-            match res {
-                Ok(msg) => set_notice.set(Some(msg)),
-                Err(e) => set_notice.set(Some(format!("⚠ {e}"))),
+            if let Err(e) = res {
+                set_notice.set(Some(format!("⚠ {e}")));
             }
             refresh();
         });
@@ -176,7 +165,7 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
             <div class="model-list">
                 <For
                     each=move || models.get()
-                    key=|m| m.id.clone()
+                    key=|m| format!("{}:{}:{}", m.id, m.installed, m.partial_bytes)
                     children=move |m| {
                         let id_dl = m.id.clone();
                         let id_cancel = m.id.clone();
@@ -213,33 +202,30 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                     <div class="model-desc">{desc_a.clone()}</div>
 
                                     {move || {
-                                        let is_busy = busy.get().contains(&id_a);
-                                        let p = progress.get().get(&id_a).copied();
-                                        if let Some((done, total)) = p {
-                                            let pct = if total > 0 {
-                                                (done as f64 / total as f64 * 100.0).min(100.0)
+                                        let dl = state.get().active_download.filter(|d| d.model_id == id_a && d.status == "downloading");
+                                        if let Some(dl) = dl {
+                                            if dl.total_bytes > 0 {
+                                                let pct = (dl.downloaded_bytes as f64 / dl.total_bytes as f64 * 100.0).min(100.0);
+                                                view! {
+                                                    <div class="model-progress">
+                                                        <div class="model-progress-track">
+                                                            <div class="model-progress-fill" style=format!("width:{pct:.1}%")></div>
+                                                        </div>
+                                                        <span class="model-progress-label">
+                                                            {format!("{} / {} MB  ·  {pct:.0}%", mb(dl.downloaded_bytes), mb(dl.total_bytes))}
+                                                        </span>
+                                                    </div>
+                                                }.into_any()
                                             } else {
-                                                0.0
-                                            };
-                                            view! {
-                                                <div class="model-progress">
-                                                    <div class="model-progress-track">
-                                                        <div class="model-progress-fill" style=format!("width:{pct:.1}%")></div>
+                                                view! {
+                                                    <div class="model-progress">
+                                                        <div class="model-progress-track">
+                                                            <div class="model-progress-fill indeterminate"></div>
+                                                        </div>
+                                                        <span class="model-progress-label">"Connecting…"</span>
                                                     </div>
-                                                    <span class="model-progress-label">
-                                                        {format!("{} / {} MB  ·  {pct:.0}%", mb(done), mb(total))}
-                                                    </span>
-                                                </div>
-                                            }.into_any()
-                                        } else if is_busy {
-                                            view! {
-                                                <div class="model-progress">
-                                                    <div class="model-progress-track">
-                                                        <div class="model-progress-fill indeterminate"></div>
-                                                    </div>
-                                                    <span class="model-progress-label">"Connecting…"</span>
-                                                </div>
-                                            }.into_any()
+                                                }.into_any()
+                                            }
                                         } else if partial > 0 && !installed {
                                             let pct = (partial as f64 / size_bytes as f64 * 100.0).min(100.0);
                                             view! {
@@ -260,7 +246,7 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
 
                                 <div class="model-row-actions">
                                     {move || {
-                                        let is_busy = busy.get().contains(&id_b);
+                                        let is_busy = state.get().active_download.as_ref().is_some_and(|d| d.model_id == id_b && d.status == "downloading");
                                         if installed {
                                             if active_id().as_deref() == Some(id_b.as_str()) {
                                                 view! {

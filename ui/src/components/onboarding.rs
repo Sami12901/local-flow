@@ -1,7 +1,8 @@
 use crate::components::brand::FlowLogoMark;
+use crate::components::hub_models::ModelManager;
 use crate::tauri_bridge;
 use leptos::prelude::*;
-use local_flow_core::{AsrProviderConfig, ModelCatalogEntry, SharedAppState, UserPrefs};
+use local_flow_core::{SharedAppState, UserPrefs};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -9,27 +10,10 @@ struct UpdatePrefsArg {
     prefs: UserPrefs,
 }
 
-#[derive(Serialize)]
-struct DownloadModelArg {
-    model_id: String,
-}
-
 #[component]
 pub fn OnboardingView(state: ReadSignal<SharedAppState>, on_finish: Callback<()>) -> impl IntoView {
     let (step, set_step) = signal(0u8);
-    let (models, set_models) = signal::<Vec<ModelCatalogEntry>>(Vec::new());
-    let (msg, set_msg) = signal::<Option<String>>(None);
     let (demo_text, set_demo_text) = signal(String::new());
-
-    Effect::new(move |_| {
-        wasm_bindgen_futures::spawn_local(async move {
-            if let Ok(list) =
-                tauri_bridge::invoke_empty::<Vec<ModelCatalogEntry>>("list_models").await
-            {
-                set_models.set(list);
-            }
-        });
-    });
 
     let finish = move |_| {
         let mut p = state.get().prefs;
@@ -62,61 +46,19 @@ pub fn OnboardingView(state: ReadSignal<SharedAppState>, on_finish: Callback<()>
                         </div>
                     </div>
                 }.into_any(),
-                1 => {
-                    let top_models = move || models.get().into_iter().take(3).collect::<Vec<_>>();
-                    view! {
-                    <div class="card" style="display:flex;flex-direction:column;gap:12px;">
-                        <h2 class="display-title" style="font-size:1.7rem;">"Choose your free " <em>"Speech Model"</em></h2>
-                        <p style="color:var(--ink-muted);">"Download an offline Whisper model once, or skip to enter a free Groq/OpenAI BYOK key in Settings."</p>
-                        <Show when=move || msg.get().is_some()>
-                            <div class="mono-badge">{move || msg.get().unwrap_or_default()}</div>
-                        </Show>
-                        <For
-                            each=top_models
-                            key=|m| m.id.clone()
-                            children=move |m| {
-                                let mid = m.id.clone();
-                                view! {
-                                    <div class="history-row">
-                                        <div>
-                                            <div style="font-weight:600;">{m.name.clone()} " (" {m.size_mb} " MB)"</div>
-                                            <div style="font-size:0.83rem;color:var(--ink-muted);">{m.description.clone()}</div>
-                                        </div>
-                                        {if m.installed {
-                                            view! { <span class="mono-badge">"Installed ✓"</span> }.into_any()
-                                        } else {
-                                            view! {
-                                                <button
-                                                    class="btn btn-sm btn-lilac"
-                                                    on:click=move |_| {
-                                                        let id = mid.clone();
-                                                        set_msg.set(Some(format!("Downloading {id}…")));
-                                                        wasm_bindgen_futures::spawn_local(async move {
-                                                            match tauri_bridge::invoke::<_, String>("download_model", &DownloadModelArg { model_id: id.clone() }).await {
-                                                                Ok(ok) => {
-                                                                    set_msg.set(Some(ok));
-                                                                    let mut p = state.get().prefs;
-                                                                    p.asr_provider = AsrProviderConfig::LocalWhisper { model_id: id, use_gpu: true };
-                                                                    let _ = tauri_bridge::invoke::<_, ()>("update_prefs", &UpdatePrefsArg { prefs: p }).await;
-                                                                }
-                                                                Err(err) => set_msg.set(Some(err)),
-                                                            }
-                                                        });
-                                                    }
-                                                >"Download"</button>
-                                            }.into_any()
-                                        }}
-                                    </div>
-                                }
-                            }
-                        />
-                        <div style="display:flex;justify-content:space-between;margin-top:6px;">
+                1 => view! {
+                    <div style="display:flex;flex-direction:column;gap:14px;">
+                        <div class="card" style="display:flex;flex-direction:column;gap:8px;">
+                            <h2 class="display-title" style="font-size:1.7rem;margin:0;">"Choose your free " <em>"Speech Model"</em></h2>
+                            <p style="color:var(--ink-muted);margin:0;">"Download an offline Whisper model once (resumable), or skip to enter a free Groq/OpenAI BYOK key in Settings."</p>
+                        </div>
+                        <ModelManager state=state />
+                        <div style="display:flex;justify-content:space-between;margin-top:4px;">
                             <button class="btn" on:click=move |_| set_step.set(0)>"← Back"</button>
                             <button class="btn btn-teal" on:click=move |_| set_step.set(2)>"Next: Shortcuts →"</button>
                         </div>
                     </div>
-                }.into_any()
-                },
+                }.into_any(),
                 2 => view! {
                     <div class="card" style="display:flex;flex-direction:column;gap:12px;">
                         <h2 class="display-title" style="font-size:1.7rem;">"Your Flow " <em>"Shortcuts"</em></h2>

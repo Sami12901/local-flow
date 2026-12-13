@@ -1,23 +1,76 @@
 package com.localflow.app
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.enableEdgeToEdge
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 
 class MainActivity : TauriActivity() {
+
+  companion object {
+    private const val REQ_RUNTIME_PERMS = 1042
+
+    init {
+      try {
+        System.loadLibrary("whisper_lf")
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    ensureRuntimePermissions()
     ensureOverlayPermission()
   }
 
   override fun onResume() {
     super.onResume()
-    // The bubble service can only start once "Display over other apps" is granted.
-    if (Settings.canDrawOverlays(this)) {
+    // Android 14+ requires RECORD_AUDIO granted before starting a microphone foreground service.
+    val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+      PackageManager.PERMISSION_GRANTED
+    if (Settings.canDrawOverlays(this) && hasMic) {
       startBubbleService()
+    }
+  }
+
+  override fun onRequestPermissionsResult(
+    requestCode: Int,
+    permissions: Array<out String>,
+    grantResults: IntArray
+  ) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    if (requestCode == REQ_RUNTIME_PERMS && Settings.canDrawOverlays(this)) {
+      val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+        PackageManager.PERMISSION_GRANTED
+      if (hasMic) {
+        startBubbleService()
+      }
+    }
+  }
+
+  private fun ensureRuntimePermissions() {
+    val missing = mutableListOf<String>()
+    if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+      PackageManager.PERMISSION_GRANTED
+    ) {
+      missing += Manifest.permission.RECORD_AUDIO
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+      PackageManager.PERMISSION_GRANTED
+    ) {
+      missing += Manifest.permission.POST_NOTIFICATIONS
+    }
+    if (missing.isNotEmpty()) {
+      ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQ_RUNTIME_PERMS)
     }
   }
 
@@ -49,7 +102,12 @@ class MainActivity : TauriActivity() {
 
   private fun startBubbleService() {
     try {
-      startService(Intent(this, OverlayBubbleService::class.java))
+      val svcIntent = Intent(this, OverlayBubbleService::class.java)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        startForegroundService(svcIntent)
+      } else {
+        startService(svcIntent)
+      }
     } catch (_: Throwable) {
     }
   }

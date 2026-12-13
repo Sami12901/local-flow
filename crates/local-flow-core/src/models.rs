@@ -245,6 +245,17 @@ pub enum ModelKind {
     LlmGguf,
 }
 
+/// Live download status for the currently active offline model transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ModelDownloadProgress {
+    pub model_id: String,
+    pub status: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u32,
+    pub error: Option<String>,
+}
+
 /// Shared multi-window reactive state broadcast from Tauri host to all WebViews.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SharedAppState {
@@ -257,4 +268,6 @@ pub struct SharedAppState {
     pub unread_notifications: usize,
     pub prefs: crate::UserPrefs,
     pub stats: UsageStats,
+    #[serde(default)]
+    pub active_download: Option<ModelDownloadProgress>,
 }

@@ -256,6 +256,15 @@ pub struct ModelDownloadProgress {
     pub error: Option<String>,
 }
 
+/// Live Android permission state queried from `LocalFlowBridge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AndroidPermissionStatus {
+    pub is_android: bool,
+    pub mic: bool,
+    pub notifications: bool,
+    pub overlay: bool,
+}
+
 /// Shared multi-window reactive state broadcast from Tauri host to all WebViews.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SharedAppState {

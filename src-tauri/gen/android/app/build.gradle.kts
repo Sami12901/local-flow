@@ -26,20 +26,24 @@ val tauriProperties = Properties().apply {
 // Otherwise the well-known debug keystore is used so the artifact is always
 // installable for testers. Never commit a keystore.
 // ---------------------------------------------------------------------------
-val keystorePath = (project.findProperty("localFlowKeystore")
+val defaultReleaseKeystore = file("${System.getProperty("user.home")}/.android/localflow-release.keystore")
+val explicitKeystorePath = (project.findProperty("localFlowKeystore")
     ?: System.getenv("LOCAL_FLOW_KEYSTORE")
-    ?: System.getenv("KEYSTORE_PATH")
-    ?: "${System.getProperty("user.home")}/.android/debug.keystore") as String
+    ?: System.getenv("KEYSTORE_PATH")) as String?
+val useCustomReleaseDefault = explicitKeystorePath == null && defaultReleaseKeystore.exists()
+
+val keystorePath = explicitKeystorePath
+    ?: if (useCustomReleaseDefault) defaultReleaseKeystore.absolutePath else "${System.getProperty("user.home")}/.android/debug.keystore"
 val keystoreFile = file(keystorePath)
 
 val keystorePassword = (project.findProperty("localFlowKeystorePassword")
     ?: System.getenv("LOCAL_FLOW_KEYSTORE_PASSWORD")
     ?: System.getenv("KEYSTORE_PASSWORD")
-    ?: "android") as String
+    ?: if (useCustomReleaseDefault) "localflow_open_source" else "android") as String
 val keystoreAlias = (project.findProperty("localFlowKeyAlias")
     ?: System.getenv("LOCAL_FLOW_KEY_ALIAS")
     ?: System.getenv("KEY_ALIAS")
-    ?: "androiddebugkey") as String
+    ?: if (useCustomReleaseDefault) "localflow" else "androiddebugkey") as String
 val keystoreKeyPassword = (project.findProperty("localFlowKeyPassword")
     ?: System.getenv("LOCAL_FLOW_KEY_PASSWORD")
     ?: System.getenv("KEY_PASSWORD")

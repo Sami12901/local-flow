@@ -484,8 +484,6 @@ fn open_system_loopback_stream(
     host: &cpal::Host,
     sink: Arc<Mutex<Vec<f32>>>,
 ) -> Result<cpal::Stream> {
-    use cpal::traits::{DeviceTrait, HostTrait};
-
     #[cfg(target_os = "android")]
     {
         let _ = (host, sink);
@@ -496,6 +494,7 @@ fn open_system_loopback_stream(
 
     #[cfg(not(target_os = "android"))]
     {
+        use cpal::traits::{DeviceTrait, HostTrait};
         if let Some(out_dev) = host.default_output_device() {
             if let Ok(stream) = open_converted_input_stream(&out_dev, Arc::clone(&sink), true) {
                 return Ok(stream);

@@ -1029,6 +1029,7 @@ async fn run_local_llama_cpp(
     }
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn clean_llama_cli_output(raw: &str) -> String {
     let mut lines: Vec<&str> = Vec::new();
     for line in raw.lines() {

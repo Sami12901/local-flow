@@ -9,6 +9,7 @@ description = "Cross-platform OS hooks, active window context, clipboard/paste i
 [dependencies]
 local-flow-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -29,3 +30,4 @@ x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+ndk-context = "0.1"

@@ -50,18 +50,31 @@ class OverlayBubbleService : Service(), SensorEventListener {
 
     override fun onCreate() {
         super.onCreate()
-        startForegroundCompat()
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-        sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { accel ->
-            sensorManager?.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI)
+        try {
+            startForegroundCompat()
+            windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { accel ->
+                sensorManager?.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI)
+            }
+            createBubble()
+        } catch (_: Throwable) {
+            stopSelf()
         }
-        createBubble()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundCompat()
-        return START_STICKY
+        try {
+            startForegroundCompat()
+        } catch (_: Throwable) {
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun startForegroundCompat() {

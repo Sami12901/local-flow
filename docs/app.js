@@ -7,6 +7,31 @@
 
   var FALLBACK_RELEASES = [
     {
+      tag_name: 'v0.2.4',
+      name: 'Local Flow v0.2.4 — Android Startup Crash & Permission Popup Fix',
+      published_at: '2026-12-14T15:00:00Z',
+      html_url: 'https://github.com/' + REPO + '/releases/tag/v0.2.4',
+      body:
+        '### Critical Android Fixes\n' +
+        '- **Fixed Launch Crash**: Resolved missing libc++_static and libc++abi linkage inside arm64-v8a and armeabi-v7a native libraries so Android opens reliably.\n' +
+        '- **Play Protect & Install Cleanliness**: Replaced Android Debug keystore with dedicated release certificate, removed high-risk AccessibilityService screen-reading flags, and made overlay bubble opt-in.\n' +
+        '- **First-Launch Permission Popup**: Added single welcome permission popup inside the app plus working live permission toggles in Settings -> Android.',
+      assets: [
+        {
+          name: 'Local.Flow_0.2.4_x64-setup.exe',
+          size: 9800000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+        {
+          name: 'local-flow-android.apk',
+          size: 32000000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+      ],
+    },
+    {
       tag_name: 'v0.2.3',
       name: 'Local Flow v0.2.3 — Video-to-Note & Multi-AI Hub',
       published_at: '2026-12-14T14:00:00Z',

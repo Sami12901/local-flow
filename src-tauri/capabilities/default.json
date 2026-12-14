@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for the Local Flow Hub, floating Flow Bar, Scratchpad and context menu windows",
-  "windows": ["hub", "overlay", "scratchpad", "context_menu"],
+  "windows": ["main", "hub", "overlay", "scratchpad", "context_menu"],
   "permissions": [
     "core:default",
     "core:event:default",

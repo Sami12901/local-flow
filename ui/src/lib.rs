@@ -15,7 +15,9 @@ use crate::components::icons::{
 use crate::components::onboarding::OnboardingView;
 use crate::components::overlay::{ContextMenuView, OverlayView};
 use leptos::prelude::*;
-use local_flow_core::{NotificationItem, SharedAppState, ThemeMode, UserPrefs};
+use local_flow_core::{
+    AndroidPermissionStatus, NotificationItem, SharedAppState, ThemeMode, UserPrefs,
+};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -78,6 +80,7 @@ fn apply_theme_to_dom(mode: ThemeMode, reduce_motion: bool) {
 pub fn App() -> impl IntoView {
     let view_kind = current_view_param();
     let (state, set_state) = signal(SharedAppState::default());
+    let (show_perm_popup, set_show_perm_popup) = signal(false);
 
     if view_kind == "overlay" || view_kind == "context_menu" {
         if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
@@ -96,8 +99,20 @@ pub fn App() -> impl IntoView {
             if let Ok(initial) =
                 tauri_bridge::invoke_empty::<SharedAppState>("get_shared_state").await
             {
+                let prompt_seen = initial.prefs.android_permission_prompt_seen;
                 apply_theme_to_dom(initial.prefs.theme, initial.prefs.reduce_motion);
                 set_state.set(initial);
+                if !prompt_seen {
+                    if let Ok(perm) = tauri_bridge::invoke_empty::<AndroidPermissionStatus>(
+                        "get_android_permission_status",
+                    )
+                    .await
+                    {
+                        if perm.is_android && !perm.mic {
+                            set_show_perm_popup.set(true);
+                        }
+                    }
+                }
             }
         });
         tauri_bridge::listen_event("local-flow://state", move |val| {
@@ -127,12 +142,23 @@ pub fn App() -> impl IntoView {
             });
             view! { <OnboardingView state=state on_finish=on_finish /> }.into_any()
         }
-        _ => view! { <HubShell state=state /> }.into_any(),
+        _ => view! {
+            <HubShell
+                state=state
+                show_perm_popup=show_perm_popup
+                set_show_perm_popup=set_show_perm_popup
+            />
+        }
+        .into_any(),
     }
 }
 
 #[component]
-fn HubShell(state: ReadSignal<SharedAppState>) -> impl IntoView {
+fn HubShell(
+    state: ReadSignal<SharedAppState>,
+    show_perm_popup: ReadSignal<bool>,
+    set_show_perm_popup: WriteSignal<bool>,
+) -> impl IntoView {
     let (active_page, set_active_page) = signal("home");
     let (sidebar_collapsed, set_sidebar_collapsed) = signal(false);
     let (notif_open, set_notif_open) = signal(false);
@@ -356,6 +382,59 @@ fn HubShell(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         }}
                     </main>
                 </div>
+
+                // First-launch Android Permission Modal (single clean prompt inside the app)
+                <Show when=move || show_perm_popup.get()>
+                    <div style="position:fixed;inset:0;z-index:90;background:rgba(14,15,13,0.68);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:18px;">
+                        <div class="card" style="max-width:420px;width:100%;display:flex;flex-direction:column;gap:14px;padding:24px;box-shadow:0 24px 60px rgba(0,0,0,0.4);">
+                            <div style="display:flex;align-items:center;gap:12px;">
+                                <div style="width:42px;height:42px;border-radius:12px;background:rgba(5,77,61,0.14);color:var(--accent-teal);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+                                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                                        <rect x="9" y="2.5" width="6" height="11" rx="3" />
+                                        <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0" />
+                                        <path d="M12 18v3.5M8.5 21.5h7" />
+                                    </svg>
+                                </div>
+                                <div>
+                                    <h2 style="margin:0;font-family:var(--font-display);font-size:1.4rem;">"Enable Voice Permissions"</h2>
+                                    <div style="font-size:0.82rem;color:var(--ink-muted);">"Quick one-time setup"</div>
+                                </div>
+                            </div>
+                            <p style="margin:0;color:var(--ink-muted);font-size:0.9rem;line-height:1.55;">
+                                "Allow Microphone access so Local Flow can transcribe your voice and audio files 100% locally on your device. You can manage permissions anytime in Settings -> Android."
+                            </p>
+                            <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+                                <button
+                                    class="btn btn-ghost"
+                                    on:click=move |_| {
+                                        let mut p = state.get().prefs;
+                                        p.android_permission_prompt_seen = true;
+                                        set_show_perm_popup.set(false);
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            let _ = tauri_bridge::invoke::<_, ()>("update_prefs", &UpdatePrefsArg { prefs: p }).await;
+                                        });
+                                    }
+                                >
+                                    "Not Now"
+                                </button>
+                                <button
+                                    class="btn btn-teal"
+                                    on:click=move |_| {
+                                        let mut p = state.get().prefs;
+                                        p.android_permission_prompt_seen = true;
+                                        set_show_perm_popup.set(false);
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            let _ = tauri_bridge::invoke::<_, ()>("update_prefs", &UpdatePrefsArg { prefs: p }).await;
+                                            let _ = tauri_bridge::invoke_empty::<AndroidPermissionStatus>("request_android_runtime_permissions").await;
+                                        });
+                                    }
+                                >
+                                    "Allow Microphone"
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </Show>
 
                 // Android / Compact Bottom Tab Bar
                 <nav class="mobile-nav">

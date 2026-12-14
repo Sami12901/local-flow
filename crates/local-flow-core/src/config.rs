@@ -294,6 +294,8 @@ pub struct UserPrefs {
     pub android_bubble_enabled: bool,
     pub android_ime_fallback_enabled: bool,
     pub android_shake_to_wake: bool,
+    #[serde(default)]
+    pub android_permission_prompt_seen: bool,
 
     // AI Engines (100% Free Local Default + Multi-AI Profiles + Optional BYOK)
     pub asr_provider: AsrProviderConfig,
@@ -368,6 +370,7 @@ impl Default for UserPrefs {
             android_bubble_enabled: true,
             android_ime_fallback_enabled: true,
             android_shake_to_wake: true,
+            android_permission_prompt_seen: false,
 
             asr_provider: AsrProviderConfig::default(),
             llm_provider: LlmProviderConfig::default(),

@@ -2,9 +2,9 @@ use crate::components::hub_models::ModelManager;
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{
-    default_shortcuts, AiModelProfile, AiProfileRole, AsrProviderConfig, DockEdge,
-    LlmProviderConfig, LocalDataPolicy, SharedAppState, ShortcutAction, ShortcutEntry, ThemeMode,
-    UserPrefs,
+    default_shortcuts, AiModelProfile, AiProfileRole, AndroidPermissionStatus, AsrProviderConfig,
+    DockEdge, LlmProviderConfig, LocalDataPolicy, SharedAppState, ShortcutAction, ShortcutEntry,
+    ThemeMode, UserPrefs,
 };
 use serde::Serialize;
 
@@ -31,6 +31,16 @@ struct OllamaDiscoverArg {
 #[derive(Serialize)]
 struct TestAiArg {
     provider: LlmProviderConfig,
+}
+
+#[derive(Serialize)]
+struct AndroidPermTargetArg {
+    target: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AndroidBubbleArg {
+    enabled: bool,
 }
 
 fn describe_llm(p: &LlmProviderConfig) -> String {
@@ -163,7 +173,26 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
     let (ai_profile_role, set_ai_profile_role) = signal(AiProfileRole::General);
     let (ollama_models, set_ollama_models) = signal::<Vec<String>>(Vec::new());
     let (ai_test_status, set_ai_test_status) = signal::<Option<String>>(None);
+    let (android_perms, set_android_perms) = signal(AndroidPermissionStatus::default());
     let (recording_action, set_recording_action) = signal::<Option<ShortcutAction>>(None);
+
+    let refresh_android_perms = move || {
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(st) = tauri_bridge::invoke_empty::<AndroidPermissionStatus>(
+                "get_android_permission_status",
+            )
+            .await
+            {
+                set_android_perms.set(st);
+            }
+        });
+    };
+
+    Effect::new(move |_| {
+        if tab.get() == "android" {
+            refresh_android_perms();
+        }
+    });
     let (pending_keys, set_pending_keys) = signal::<Vec<String>>(Vec::new());
 
     let build_draft_provider = move || -> LlmProviderConfig {
@@ -952,19 +981,83 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 "android" => view! {
                     <div style="display:flex;flex-direction:column;gap:14px;">
                         <div class="card" style="display:flex;flex-direction:column;gap:12px;">
-                            <div style="font-weight:600;">"Android permissions"</div>
+                            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                                <div style="font-weight:600;">"Android App Permissions"</div>
+                                <button
+                                    class="btn btn-sm"
+                                    on:click=move |_| refresh_android_perms()
+                                >"Refresh Status"</button>
+                            </div>
                             <p style="margin:0;color:var(--ink-muted);font-size:0.86rem;line-height:1.5;">
-                                "Local Flow needs two one-time grants. Without them the floating bubble stays hidden and dictation cannot be pasted into other apps."
+                                "Allow only the permissions you want to use. Dictation and Video/Audio Notes work locally inside the app with Microphone permission alone."
                             </p>
-                            <button
-                                class="btn btn-teal"
-                                style="align-self:flex-start;"
-                                on:click=move |_| {
-                                    wasm_bindgen_futures::spawn_local(async {
-                                        let _ = tauri_bridge::invoke_empty::<()>("open_android_permission_settings").await;
-                                    });
-                                }
-                            >"Grant permissions"</button>
+                            <div class="history-row" style="padding:10px 14px;gap:10px;flex-wrap:wrap;">
+                                <div>
+                                    <div style="font-weight:600;font-size:0.9rem;">"Microphone (Voice Dictation & Notes)"</div>
+                                    <div style="font-size:0.78rem;color:var(--ink-muted);">
+                                        {move || if android_perms.get().mic { "Granted" } else { "Not yet allowed" }}
+                                    </div>
+                                </div>
+                                <button
+                                    class="btn btn-sm btn-teal"
+                                    on:click=move |_| {
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            if let Ok(st) = tauri_bridge::invoke_empty::<AndroidPermissionStatus>(
+                                                "request_android_runtime_permissions",
+                                            ).await {
+                                                set_android_perms.set(st);
+                                            }
+                                        });
+                                    }
+                                >
+                                    {move || if android_perms.get().mic { "Allowed ✓" } else { "Allow Now" }}
+                                </button>
+                            </div>
+                            <div class="history-row" style="padding:10px 14px;gap:10px;flex-wrap:wrap;">
+                                <div>
+                                    <div style="font-weight:600;font-size:0.9rem;">"Display Over Other Apps (Optional Floating Bubble)"</div>
+                                    <div style="font-size:0.78rem;color:var(--ink-muted);">
+                                        {move || if android_perms.get().overlay { "Allowed" } else { "Optional — tap to grant" }}
+                                    </div>
+                                </div>
+                                <button
+                                    class="btn btn-sm btn-lilac"
+                                    on:click=move |_| {
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            let _ = tauri_bridge::invoke::<_, ()>(
+                                                "open_android_permission_settings",
+                                                &AndroidPermTargetArg { target: Some("overlay".into()) },
+                                            ).await;
+                                        });
+                                    }
+                                >
+                                    {move || if android_perms.get().overlay { "Configure" } else { "Allow Overlay" }}
+                                </button>
+                            </div>
+                            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                                <button
+                                    class="btn btn-sm"
+                                    on:click=move |_| {
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            let _ = tauri_bridge::invoke::<_, ()>(
+                                                "open_android_permission_settings",
+                                                &AndroidPermTargetArg { target: Some("ime".into()) },
+                                            ).await;
+                                        });
+                                    }
+                                >"Voice Keyboard Settings"</button>
+                                <button
+                                    class="btn btn-sm"
+                                    on:click=move |_| {
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            let _ = tauri_bridge::invoke::<_, ()>(
+                                                "open_android_permission_settings",
+                                                &AndroidPermTargetArg { target: Some("app_info".into()) },
+                                            ).await;
+                                        });
+                                    }
+                                >"Open System App Settings"</button>
+                            </div>
                         </div>
                         <div class="card" style="display:flex;flex-direction:column;gap:12px;">
                             <div style="font-weight:600;">"Offline models on this phone"</div>
@@ -974,8 +1067,16 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         </div>
                         <div class="card" style="display:flex;flex-direction:column;gap:12px;">
                         <label style="display:flex;align-items:center;gap:8px;">
-                            <input type="checkbox" prop:checked=move || state.get().prefs.android_bubble_enabled on:change=move |e| { let mut p = state.get().prefs; p.android_bubble_enabled = event_target_checked(&e); save_prefs(p); } />
-                            "Enable Floating Flow Bubble (Display Over Other Apps + AccessibilityService)"
+                            <input type="checkbox" prop:checked=move || state.get().prefs.android_bubble_enabled on:change=move |e| {
+                                let checked = event_target_checked(&e);
+                                let mut p = state.get().prefs;
+                                p.android_bubble_enabled = checked;
+                                save_prefs(p);
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    let _ = tauri_bridge::invoke::<_, ()>("set_android_overlay_bubble", &AndroidBubbleArg { enabled: checked }).await;
+                                });
+                            } />
+                            "Show Floating Flow Bubble (requires Display Over Other Apps permission)"
                         </label>
                         <label style="display:flex;align-items:center;gap:8px;">
                             <input type="checkbox" prop:checked=move || state.get().prefs.android_shake_to_wake on:change=move |e| { let mut p = state.get().prefs; p.android_shake_to_wake = event_target_checked(&e); save_prefs(p); } />
@@ -983,7 +1084,7 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         </label>
                         <label style="display:flex;align-items:center;gap:8px;">
                             <input type="checkbox" prop:checked=move || state.get().prefs.android_ime_fallback_enabled on:change=move |e| { let mut p = state.get().prefs; p.android_ime_fallback_enabled = event_target_checked(&e); save_prefs(p); } />
-                            "Enable Local Flow Voice Keyboard (IME) fallback"
+                            "Enable Local Flow Voice Keyboard (IME)"
                         </label>
                         </div>
                     </div>

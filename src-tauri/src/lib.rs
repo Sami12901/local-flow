@@ -8,10 +8,11 @@ use local_flow_audio::{
     estimate_speech_duration_secs, play_chime_async, ChimeKind, RecordingSession,
 };
 use local_flow_core::{
-    ActiveWindowContext, AsrProviderConfig, DictationPhase, DictionaryEntry, FolderItem,
-    HistoryItem, LlmProviderConfig, MeetingItem, MeetingPhase, ModelCatalogEntry,
-    ModelDownloadProgress, ModelKind, NoteItem, NoteVersion, NotetakerCaptureSource,
-    NotificationItem, SharedAppState, ShortcutStateMachine, TodoItem, TranscriptSegment, UserPrefs,
+    ActiveWindowContext, AndroidPermissionStatus, AsrProviderConfig, DictationPhase,
+    DictionaryEntry, FolderItem, HistoryItem, LlmProviderConfig, MeetingItem, MeetingPhase,
+    ModelCatalogEntry, ModelDownloadProgress, ModelKind, NoteItem, NoteVersion,
+    NotetakerCaptureSource, NotificationItem, SharedAppState, ShortcutStateMachine, TodoItem,
+    TranscriptSegment, UserPrefs,
 };
 #[cfg(desktop)]
 use local_flow_core::{DockEdge, ShortcutEvent};
@@ -1302,7 +1303,56 @@ fn models_directory(ctrl: State<'_, Arc<AppController>>) -> String {
 /// Android asks for the two one-time grants from native code (MainActivity),
 /// so this command only nudges that path; harmless elsewhere.
 #[tauri::command]
-fn open_android_permission_settings() -> Result<(), String> {
+fn get_android_permission_status() -> AndroidPermissionStatus {
+    #[cfg(target_os = "android")]
+    {
+        local_flow_platform::android::query_android_permission_status()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        AndroidPermissionStatus::default()
+    }
+}
+
+#[tauri::command]
+fn request_android_runtime_permissions() -> Result<AndroidPermissionStatus, String> {
+    #[cfg(target_os = "android")]
+    {
+        local_flow_platform::android::request_android_permissions().map_err(|e| e.to_string())?;
+        Ok(local_flow_platform::android::query_android_permission_status())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(AndroidPermissionStatus::default())
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn open_android_permission_settings(target: Option<String>) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let tgt = target.as_deref().unwrap_or("app_info");
+        local_flow_platform::android::open_android_permission_target(tgt)
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = target;
+    }
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn set_android_overlay_bubble(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        local_flow_platform::android::set_android_overlay_bubble(enabled)
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = enabled;
+    }
     Ok(())
 }
 
@@ -1947,7 +1997,10 @@ pub fn run() {
             remove_model,
             models_directory,
             open_models_folder,
+            get_android_permission_status,
+            request_android_runtime_permissions,
             open_android_permission_settings,
+            set_android_overlay_bubble,
             export_backup_zip,
             import_backup_zip,
             list_notifications,

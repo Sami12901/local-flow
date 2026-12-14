@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Local Flow — 100% Local Open-Source Voice-to-Text in Rust</title>
+    <meta
+      name="description"
+      content="Speak 4x faster with Local Flow — a free, privacy-first, 100% open-source Rust clone of Wispr Flow for Windows, Linux, and Android. Offline Whisper AI, Floating Flow Bar, Meeting Notetaker & Custom Shortcuts."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Local Flow — Open-Source Local Voice-to-Text in Rust" />
+    <meta
+      property="og:description"
+      content="Free, privacy-first voice dictation, Floating Flow Bar, Meeting Notetaker & AI Transforms built in 100% Rust for Windows, Linux & Android."
+    />
+    <meta property="og:url" content="https://sami12901.github.io/local-flow/" />
+    <meta property="og:image" content="https://sami12901.github.io/local-flow/assets/png/flow-mark-light-512.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" type="image/svg+xml" href="assets/svg/local-flow-logo.svg" />
+    <script>
+      (function () {
+        var saved = localStorage.getItem('lf_web_theme');
+        var dark = saved ? saved === 'dark' : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      })();
+    </script>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="ambient-bg" aria-hidden="true">
+      <div class="orb orb-lilac"></div>
+      <div class="orb orb-teal"></div>
+    </div>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a href="#top" class="brand-link" aria-label="Local Flow Home">
+          <img src="assets/svg/local-flow-logo.svg" width="32" height="32" alt="Local Flow Logo" />
+          <span class="brand-wordmark">Local Flow</span>
+          <span class="version-chip" id="nav-version-chip">v0.2.2</span>
+        </a>
+
+        <nav class="site-nav" aria-label="Main navigation">
+          <a href="#features">Features</a>
+          <a href="#demo">Interactive Demo</a>
+          <a href="#download">Download</a>
+          <a href="#updates">Updates &amp; Fixes</a>
+        </nav>
+
+        <div class="header-cta">
+          <button type="button" class="icon-btn" id="theme-toggle" title="Toggle Light/Dark theme" aria-label="Toggle theme">
+            <svg class="icon-sun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+            </svg>
+            <svg class="icon-moon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm share-trigger" title="Copy Share Link">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="18" cy="5" r="3" />
+              <circle cx="6" cy="12" r="3" />
+              <circle cx="18" cy="19" r="3" />
+              <line x1="8.59" y1="13.51" x2="15.42" y2="17.49" />
+              <line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
+            </svg>
+            <span>Share</span>
+          </button>
+          <a href="#download" class="btn btn-lilac btn-sm">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            <span>Download</span>
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- Hero Section -->
+      <section class="hero">
+        <div class="container hero-grid">
+          <div class="hero-copy" data-reveal>
+            <a href="#updates" class="release-pill" id="hero-release-pill">
+              <span class="pulse-dot"></span>
+              <span id="hero-release-text">Loading latest release…</span>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="5" y1="12" x2="19" y2="12" />
+                <polyline points="12 5 19 12 12 19" />
+              </svg>
+            </a>
+
+            <h1 class="hero-title">
+              Speak 4&times; faster, <em>100% locally</em> in Rust.
+            </h1>
+
+            <p class="hero-subtitle">
+              An open-source, zero-account clone of Wispr Flow built from scratch in Rust. Dictate naturally into any app with offline Whisper AI, floating transparent Flow Bar, Bot-Free Meeting Notetaker, and customizable shortcuts across Windows, Linux, and Android.
+            </p>
+
+            <div class="hero-actions">
+              <a
+                id="smart-download-btn"
+                href="https://github.com/Sami12901/local-flow/releases/latest"
+                class="btn btn-lilac btn-lg"
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+                <span id="smart-download-label">Download Latest Release</span>
+              </a>
+
+              <a href="#download" class="btn btn-outline btn-lg">
+                <span>All Platforms</span>
+              </a>
+
+              <button type="button" class="btn btn-ghost btn-lg share-trigger">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+                <span>Copy Site Link</span>
+              </button>
+            </div>
+
+            <div class="hero-trust">
+              <span>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
+                MIT / Apache-2.0 Open Source
+              </span>
+              <span>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
+                Zero Subscription &middot; Offline AI
+              </span>
+              <span>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
+                Windows &middot; Linux &middot; Android
+              </span>
+            </div>
+          </div>
+
+          <!-- Interactive Animated Preview -->
+          <div class="hero-stage" id="demo" data-reveal>
+            <div class="stage-window">
+              <div class="stage-topbar">
+                <div class="stage-dots"><span></span><span></span><span></span></div>
+                <div class="stage-tabs" role="tablist" aria-label="Interactive feature preview">
+                  <button type="button" class="stage-tab active" data-demo="dictation">Dictation</button>
+                  <button type="button" class="stage-tab" data-demo="command">Command</button>
+                  <button type="button" class="stage-tab" data-demo="notetaker">Notetaker</button>
+                  <button type="button" class="stage-tab" data-demo="scratchpad">Scratchpad</button>
+                </div>
+                <span class="stage-status"><span class="status-dot"></span> <span id="demo-engine-label">Offline Whisper</span></span>
+              </div>
+
+              <div class="stage-body">
+                <div class="demo-caption" id="demo-caption">Natural speech with Backtrack &amp; Cleanup</div>
+                <div class="demo-speech-box">
+                  <div class="demo-label">Spoken Input</div>
+                  <p class="demo-raw" id="demo-raw">"Umm let's meet Thursday at 4, actually make it Friday at 3 pm in Slack."</p>
+                </div>
+                <div class="demo-arrow" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19" /><polyline points="19 12 12 19 5 12" /></svg>
+                </div>
+                <div class="demo-output-box">
+                  <div class="demo-label">Formatted &amp; Pasted</div>
+                  <p class="demo-clean" id="demo-clean">Let's meet Friday at 3:00 PM.</p>
+                </div>
+              </div>
+
+              <!-- Floating PNG Flow Bar Simulation -->
+              <div class="stage-flowbar-wrap">
+                <div class="sim-flowbar" id="sim-flowbar">
+                  <img src="assets/png/flow-mark-light-128.png" width="18" height="18" alt="" />
+                  <span class="sim-label" id="sim-bar-label">Listening</span>
+                  <span class="sim-waves" aria-hidden="true">
+                    <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+                  </span>
+                  <span class="sim-check" aria-hidden="true">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><polyline points="20 6 9 17 4 12" /></svg>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Features Grid (100% SVG Icons) -->
+      <section class="section" id="features">
+        <div class="container">
+          <div class="section-head" data-reveal>
+            <span class="eyebrow">Capabilities</span>
+            <h2 class="section-title">Everything Wispr Flow offers — <em>free &amp; local</em></h2>
+            <p class="section-desc">Built natively in Rust for speed, low RAM, zero telemetry, and instant cross-platform dictation.</p>
+          </div>
+
+          <div class="features-grid">
+            <article class="feature-card" data-reveal>
+              <div class="feature-icon teal">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3" /><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0" /><path d="M12 18v3.5M8.5 21.5h7" /></svg>
+              </div>
+              <h3>On-Device Whisper AI</h3>
+              <p>Download quantized Whisper models (<code>Tiny 32 MB</code> to <code>Large-v3-Turbo</code>) directly inside the app with resumable transfers &mdash; or plug in your own Groq/OpenAI BYOK key.</p>
+            </article>
+
+            <article class="feature-card" data-reveal>
+              <div class="feature-icon lilac">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="10" rx="5" /><path d="M7 10v4M11 9v6M15 10.5v3M18 11v2" /></svg>
+              </div>
+              <h3>Floating PNG Flow Bar</h3>
+              <p>Borderless translucent overlay with 60fps reactive equalizer, draggable grip, edge docking, 1-hour snooze, and Windows screen-capture exclusion.</p>
+            </article>
+
+            <article class="feature-card" data-reveal>
+              <div class="feature-icon teal">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2.5" /><path d="M6 10h2M10 10h2M14 10h4M7 14h10" /></svg>
+              </div>
+              <h3>Customizable Global Hotkeys</h3>
+              <p>Record custom Push-to-Talk, Hands-Free, Command Mode, and Transform shortcuts (<code>Ctrl+Win</code>, <code>F8</code>, <code>Alt+Space</code>, <code>Mouse4/5</code>) right inside Settings.</p>
+            </article>
+
+            <article class="feature-card" data-reveal>
+              <div class="feature-icon lilac">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6L4.5 10.5l5.6-1.9L12 3z" /><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z" /></svg>
+              </div>
+              <h3>Backtrack, Styles &amp; Transforms</h3>
+              <p>Say <em>"scratch that"</em> to fix mistakes mid-sentence, match Formal / Casual / Excited tones per app, or apply Polish &amp; Prompt Engineer transforms.</p>
+            </article>
+
+            <article class="feature-card" data-reveal>
+              <div class="feature-icon teal">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /><path d="M9 7h6M9 11h4" /></svg>
+              </div>
+              <h3>Dictionary, Snippets &amp; @Files</h3>
+              <p>Auto-learn rare spellings and CSV glossaries, expand voice snippets, and tag IDE workspace symbols cleanly while Vibe Coding.</p>
+            </article>
+
+            <article class="feature-card" data-reveal>
+              <div class="feature-icon lilac">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" /></svg>
+              </div>
+              <h3>Bot-Free Meeting Notetaker</h3>
+              <p>Record meetings locally without inviting bots. Generate structured summaries, action items, folders, and Ask Anything Q&amp;A offline.</p>
+            </article>
+
+            <article class="feature-card" data-reveal>
+              <div class="feature-icon teal">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="8" y1="13" x2="16" y2="13" /><line x1="8" y1="17" x2="13" y2="17" /></svg>
+              </div>
+              <h3>5-Tab Scratchpad &amp; History</h3>
+              <p>Draft notes across 5 tabs with version history, rich formatting, and an Insights 4-week WPM streak heatmap.</p>
+            </article>
+
+            <article class="feature-card" data-reveal>
+              <div class="feature-icon lilac">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /><polyline points="9 12 11 14 15 10" /></svg>
+              </div>
+              <h3>100% Rust &amp; Android Native</h3>
+              <p>Zero telemetry, local SQLite WAL storage with ZIP export/import, plus Android Floating Orb, Accessibility paste, and built-in CMake Whisper.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Live Auto-Updating Download Portal -->
+      <section class="section section-tinted" id="download">
+        <div class="container">
+          <div class="section-head" data-reveal>
+            <span class="eyebrow">Auto-Synced Releases</span>
+            <h2 class="section-title">Download Local Flow <em id="dl-version-em">Latest</em></h2>
+            <p class="section-desc" id="dl-meta-line">
+              Automatically connected to GitHub Releases — every new release updates here instantly.
+            </p>
+          </div>
+
+          <div class="download-grid">
+            <!-- Windows Card -->
+            <div class="dl-card" data-reveal>
+              <div class="dl-card-head">
+                <div class="dl-os-icon">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M3 5.5L10.5 4.4V11.4H3V5.5ZM11.5 4.2L21 2.8V11.4H11.5V4.2ZM3 12.4H10.5V19.6L3 18.5V12.4ZM11.5 12.4H21V21.2L11.5 19.8V12.4Z" />
+                  </svg>
+                </div>
+                <div>
+                  <h3>Windows</h3>
+                  <span class="dl-arch">Windows 10 / 11 (x64)</span>
+                </div>
+              </div>
+              <p class="dl-desc">Includes system-wide <code>Ctrl+Win</code> hook, transparent PNG Flow Bar, and automatic <code>whisper-cli</code> bootstrap.</p>
+              <div class="dl-buttons" id="dl-windows">
+                <a class="btn btn-lilac" href="https://github.com/Sami12901/local-flow/releases/latest">Download Setup (.exe)</a>
+              </div>
+            </div>
+
+            <!-- Android Card -->
+            <div class="dl-card featured" data-reveal>
+              <div class="dl-card-head">
+                <div class="dl-os-icon">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="6" y="2.5" width="12" height="19" rx="2.5" />
+                    <line x1="10.5" y1="18" x2="13.5" y2="18" />
+                  </svg>
+                </div>
+                <div>
+                  <h3>Android</h3>
+                  <span class="dl-arch">Signed APK (arm64-v8a &amp; armv7)</span>
+                </div>
+              </div>
+              <p class="dl-desc">Native CMake <code>whisper.cpp</code> offline engine baked in, 16KB page-aligned, Floating Orb &amp; Accessibility Paste.</p>
+              <div class="dl-buttons" id="dl-android">
+                <a class="btn btn-teal" href="https://github.com/Sami12901/local-flow/releases/latest">Download Signed APK</a>
+              </div>
+            </div>
+
+            <!-- Linux Card -->
+            <div class="dl-card" data-reveal>
+              <div class="dl-card-head">
+                <div class="dl-os-icon">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="14" rx="2.5" />
+                    <path d="M8 9l3 3-3 3M13 15h3" />
+                  </svg>
+                </div>
+                <div>
+                  <h3>Linux</h3>
+                  <span class="dl-arch">X11 &amp; Wayland (.AppImage / .deb)</span>
+                </div>
+              </div>
+              <p class="dl-desc">Built-in X11 key listener, <code>xdotool</code>/<code>ydotool</code> paste engine, plus local Whisper compilation in CI builds.</p>
+              <div class="dl-buttons" id="dl-linux">
+                <a class="btn btn-outline" href="https://github.com/Sami12901/local-flow/releases/latest">Check Linux Builds</a>
+              </div>
+            </div>
+          </div>
+
+          <div class="share-banner" data-reveal>
+            <div>
+              <strong>Share Local Flow with anyone</strong>
+              <p>Send them this clean download page link — always up to date with your latest release:</p>
+            </div>
+            <div class="share-input-wrap">
+              <code id="share-url-display">https://sami12901.github.io/local-flow/</code>
+              <button type="button" class="btn btn-sm btn-teal share-trigger">Copy Link</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Latest Updates, Features & Bug Fixes Timeline (Dynamic from GitHub Releases) -->
+      <section class="section" id="updates">
+        <div class="container">
+          <div class="updates-head" data-reveal>
+            <div>
+              <span class="eyebrow">Live Release Feed</span>
+              <h2 class="section-title">Latest Updates, Features &amp; <em>Bug Fixes</em></h2>
+              <p class="section-desc">Pulled automatically from GitHub Releases so users always see every new feature and resolved bug.</p>
+            </div>
+            <div class="filter-pills" role="group" aria-label="Filter release updates">
+              <button type="button" class="filter-pill active" data-filter="all">All Updates</button>
+              <button type="button" class="filter-pill" data-filter="fixes">Bug Fixes</button>
+              <button type="button" class="filter-pill" data-filter="features">Features &amp; Improvements</button>
+            </div>
+          </div>
+
+          <div class="releases-feed" id="releases-feed" aria-live="polite">
+            <div class="release-skeleton">Fetching release notes and bug fixes from GitHub&hellip;</div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <img src="assets/svg/local-flow-logo.svg" width="26" height="26" alt="Local Flow" />
+          <span>Local Flow &mdash; Open-source under MIT OR Apache-2.0</span>
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/Sami12901/local-flow" target="_blank" rel="noopener">GitHub Repository</a>
+          <a href="https://github.com/Sami12901/local-flow/releases" target="_blank" rel="noopener">All Releases</a>
+          <a href="https://github.com/Sami12901" target="_blank" rel="noopener">Built by Sami12901</a>
+        </div>
+      </div>
+    </footer>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="app.js" defer></script>
+  </body>
+</html>

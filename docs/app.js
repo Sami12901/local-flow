@@ -1,0 +1,437 @@
+(function () {
+  var REPO = 'Sami12901/local-flow';
+  var RELEASES_API = 'https://api.github.com/repos/' + REPO + '/releases?per_page=12';
+  var SITE_URL = 'https://sami12901.github.io/local-flow/';
+  var CACHE_KEY = 'lf_releases_cache_v1';
+  var CACHE_TTL_MS = 10 * 60 * 1000;
+
+  var FALLBACK_RELEASES = [
+    {
+      tag_name: 'v0.2.2',
+      name: 'Local Flow v0.2.2',
+      published_at: '2026-12-14T13:04:00Z',
+      html_url: 'https://github.com/' + REPO + '/releases/tag/v0.2.2',
+      body:
+        '### Critical Fixes & Improvements\n' +
+        '- **Interactive Global Shortcut Customizer**: Added live key-combo capture in Settings -> General supporting Ctrl+Win, F1-F24, Alt+Space, Mouse4/5, and Reset Defaults.\n' +
+        '- **Global Hotkey Reliability**: Fixed stuck modifiers via GetAsyncKeyState reconciliation, LLKHF_INJECTED filtering, and Linux X11 polling.\n' +
+        '- **Complete Shortcut Action Wiring**: Wired Polish, Prompt Engineer, ViewDiff, and TriggerNotetaker actions.',
+      assets: [
+        {
+          name: 'Local.Flow_0.2.2_x64-setup.exe',
+          size: 9195000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+        {
+          name: 'local-flow-android.apk',
+          size: 59000000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+      ],
+    },
+  ];
+
+  var cachedReleases = FALLBACK_RELEASES;
+  var currentFilter = 'all';
+
+  // Theme toggle
+  var themeBtn = document.getElementById('theme-toggle');
+  if (themeBtn) {
+    themeBtn.addEventListener('click', function () {
+      var cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+      var next = cur === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      localStorage.setItem('lf_web_theme', next);
+    });
+  }
+
+  // Toast & Copy Share Link
+  var toastTimer = null;
+  function showToast(msg) {
+    var el = document.getElementById('toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      el.classList.remove('show');
+    }, 2400);
+  }
+
+  var shareButtons = document.querySelectorAll('.share-trigger');
+  shareButtons.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var url = window.location.protocol.startsWith('http') ? window.location.href.split('#')[0] : SITE_URL;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(
+          function () { showToast('Website link copied! Ready to share.'); },
+          function () { showToast('Share link: ' + url); }
+        );
+      } else {
+        showToast('Share link: ' + url);
+      }
+    });
+  });
+
+  // Scroll Reveal animations
+  var revealEls = document.querySelectorAll('[data-reveal]');
+  if ('IntersectionObserver' in window) {
+    var io = new IntersectionObserver(
+      function (entries) {
+        entries.forEach(function (entry) {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('is-visible');
+            io.unobserve(entry.target);
+          }
+        });
+      },
+      { threshold: 0.12 }
+    );
+    revealEls.forEach(function (el) { io.observe(el); });
+  } else {
+    revealEls.forEach(function (el) { el.classList.add('is-visible'); });
+  }
+
+  // Interactive Demo Tabs
+  var DEMOS = {
+    dictation: {
+      caption: 'Natural speech with Backtrack & Cleanup',
+      engine: 'Offline Whisper',
+      bar: 'Listening',
+      raw: '"Umm let\'s meet Thursday at 4, actually make it Friday at 3 pm."',
+      clean: 'Let\'s meet Friday at 3:00 PM.',
+    },
+    command: {
+      caption: 'Command Mode (Ctrl+Alt+Win) — Rewrite Selected Text',
+      engine: 'Local Qwen / BYOK',
+      bar: 'Command Mode',
+      raw: '"Make this polite and concise for a client email."',
+      clean: 'Hi Sarah — I\'ve attached the updated timeline. Let me know if Tuesday works for a quick review.',
+    },
+    notetaker: {
+      caption: 'Bot-Free Meeting Notetaker (No bot joins your call)',
+      engine: 'System + Mic',
+      bar: 'Recording 04:18',
+      raw: '"[You]: Let\'s ship v0.2.2 Android APK and auto-updating site today."',
+      clean: 'Decisions Made: Ship signed dual-ABI v0.2.2 Android APK and publish GitHub Pages portal.',
+    },
+    scratchpad: {
+      caption: '5-Tab Scratchpad with AI Transforms & Version History',
+      engine: 'Prompt Engineer',
+      bar: 'Transform Ready',
+      raw: '"Write a release summary bullet list for GitHub."',
+      clean: '• Fixed Tauri snake_case IPC  • Resolved Android APK startup crash  • Added customizable shortcuts',
+    },
+  };
+
+  var demoTabs = document.querySelectorAll('.stage-tab');
+  demoTabs.forEach(function (tab) {
+    tab.addEventListener('click', function () {
+      var key = tab.getAttribute('data-demo');
+      var data = DEMOS[key];
+      if (!data) return;
+      demoTabs.forEach(function (t) { t.classList.remove('active'); });
+      tab.classList.add('active');
+      document.getElementById('demo-caption').textContent = data.caption;
+      document.getElementById('demo-engine-label').textContent = data.engine;
+      document.getElementById('sim-bar-label').textContent = data.bar;
+      document.getElementById('demo-raw').textContent = data.raw;
+      document.getElementById('demo-clean').textContent = data.clean;
+    });
+  });
+
+  function formatMb(bytes) {
+    if (!bytes || bytes <= 0) return '';
+    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  }
+
+  function formatDate(iso) {
+    if (!iso) return '';
+    try {
+      return new Date(iso).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
+    } catch (_) {
+      return iso.slice(0, 10);
+    }
+  }
+
+  function detectVisitorOs() {
+    var ua = (navigator.userAgent || '').toLowerCase();
+    if (ua.indexOf('android') !== -1) return 'android';
+    if (ua.indexOf('linux') !== -1) return 'linux';
+    return 'windows';
+  }
+
+  function pickAssets(release) {
+    var assets = Array.isArray(release.assets) ? release.assets : [];
+    var find = function (pred) { return assets.find(pred) || null; };
+    return {
+      exe: find(function (a) { return /\.exe$/i.test(a.name); }),
+      msi: find(function (a) { return /\.msi$/i.test(a.name); }),
+      apk: find(function (a) { return /\.apk$/i.test(a.name); }),
+      appimage: find(function (a) { return /\.appimage$/i.test(a.name); }),
+      deb: find(function (a) { return /\.deb$/i.test(a.name); }),
+    };
+  }
+
+  function makeButton(href, text, cls, sizeBytes, count) {
+    var wrap = document.createElement('div');
+    var a = document.createElement('a');
+    a.href = href;
+    a.className = 'btn ' + cls;
+    a.textContent = text;
+    wrap.appendChild(a);
+    if (sizeBytes || count) {
+      var meta = document.createElement('div');
+      meta.className = 'dl-asset-meta';
+      var left = document.createElement('span');
+      left.textContent = sizeBytes ? formatMb(sizeBytes) : 'Direct installer';
+      var right = document.createElement('span');
+      right.textContent = count > 0 ? count + ' downloads' : 'Latest release';
+      meta.appendChild(left);
+      meta.appendChild(right);
+      wrap.appendChild(meta);
+    }
+    return wrap;
+  }
+
+  function renderDownloadCards(latest) {
+    var picked = pickAssets(latest);
+    var tag = latest.tag_name || 'Latest';
+    var totalDownloads = (latest.assets || []).reduce(function (sum, a) { return sum + (a.download_count || 0); }, 0);
+
+    var navChip = document.getElementById('nav-version-chip');
+    var heroText = document.getElementById('hero-release-text');
+    var dlEm = document.getElementById('dl-version-em');
+    var dlMeta = document.getElementById('dl-meta-line');
+    if (navChip) navChip.textContent = tag;
+    if (heroText) heroText.textContent = tag + ' · Live Release · Auto-Synced';
+    if (dlEm) dlEm.textContent = tag;
+    if (dlMeta) {
+      dlMeta.textContent = 'Synced live from GitHub Releases · Published ' +
+        formatDate(latest.published_at) +
+        (totalDownloads > 0 ? ' · ' + totalDownloads + ' downloads on this version' : '');
+    }
+
+    // OS Smart CTA
+    var os = detectVisitorOs();
+    var smartBtn = document.getElementById('smart-download-btn');
+    var smartLbl = document.getElementById('smart-download-label');
+    if (smartBtn && smartLbl) {
+      if (os === 'android' && picked.apk) {
+        smartBtn.href = picked.apk.browser_download_url;
+        smartLbl.textContent = 'Download APK (' + tag + ')';
+      } else if (os === 'linux' && (picked.appimage || picked.deb)) {
+        var lx = picked.appimage || picked.deb;
+        smartBtn.href = lx.browser_download_url;
+        smartLbl.textContent = 'Download for Linux (' + tag + ')';
+      } else if (picked.exe || picked.msi) {
+        var win = picked.exe || picked.msi;
+        smartBtn.href = win.browser_download_url;
+        smartLbl.textContent = 'Download for Windows (' + tag + ')';
+      } else {
+        smartBtn.href = latest.html_url || ('https://github.com/' + REPO + '/releases/latest');
+        smartLbl.textContent = 'Download ' + tag;
+      }
+    }
+
+    // Windows container
+    var winBox = document.getElementById('dl-windows');
+    if (winBox) {
+      winBox.innerHTML = '';
+      if (picked.exe) {
+        winBox.appendChild(makeButton(picked.exe.browser_download_url, 'Download Setup (.exe)', 'btn-lilac', picked.exe.size, picked.exe.download_count));
+      }
+      if (picked.msi) {
+        winBox.appendChild(makeButton(picked.msi.browser_download_url, 'Windows Installer (.msi)', 'btn-outline btn-sm', picked.msi.size, picked.msi.download_count));
+      }
+      if (!picked.exe && !picked.msi) {
+        winBox.appendChild(makeButton(latest.html_url, 'View Windows Release', 'btn-lilac', 0, 0));
+      }
+    }
+
+    // Android container
+    var andBox = document.getElementById('dl-android');
+    if (andBox) {
+      andBox.innerHTML = '';
+      if (picked.apk) {
+        andBox.appendChild(makeButton(picked.apk.browser_download_url, 'Download Signed APK', 'btn-teal', picked.apk.size, picked.apk.download_count));
+      } else {
+        andBox.appendChild(makeButton(latest.html_url, 'Check Android APK', 'btn-teal', 0, 0));
+      }
+    }
+
+    // Linux container
+    var linBox = document.getElementById('dl-linux');
+    if (linBox) {
+      linBox.innerHTML = '';
+      if (picked.appimage) {
+        linBox.appendChild(makeButton(picked.appimage.browser_download_url, 'Download AppImage', 'btn-outline', picked.appimage.size, picked.appimage.download_count));
+      }
+      if (picked.deb) {
+        linBox.appendChild(makeButton(picked.deb.browser_download_url, 'Download Debian (.deb)', 'btn-outline btn-sm', picked.deb.size, picked.deb.download_count));
+      }
+      if (!picked.appimage && !picked.deb) {
+        linBox.appendChild(makeButton('https://github.com/' + REPO + '/releases', 'Open Releases (CI Building)', 'btn-outline', 0, 0));
+      }
+    }
+  }
+
+  function parseReleaseBullets(body) {
+    var lines = (body || '').split(/\r?\n/);
+    var items = [];
+    var sectionKind = 'update';
+    lines.forEach(function (raw) {
+      var line = raw.trim();
+      if (!line) return;
+      if (/^#+\s*/.test(line)) {
+        var h = line.toLowerCase();
+        if (h.indexOf('fix') !== -1 || h.indexOf('bug') !== -1) sectionKind = 'fix';
+        else if (h.indexOf('feature') !== -1 || h.indexOf('new') !== -1 || h.indexOf('improv') !== -1) sectionKind = 'feature';
+        else sectionKind = 'update';
+        return;
+      }
+      if (/^[-*]\s+/.test(line)) {
+        var text = line.replace(/^[-*]\s+/, '').replace(/\*\*/g, '').replace(/`/g, '');
+        var low = text.toLowerCase();
+        var kind = sectionKind;
+        if (/\b(fix|fixed|crash|resolv|broken|prevent|stuck)\b/.test(low)) kind = 'fix';
+        else if (/\b(add|added|new|interactive|upgrade|built-in|support)\b/.test(low)) kind = 'feature';
+        items.push({ kind: kind, text: text });
+      }
+    });
+    if (items.length === 0 && body) {
+      items.push({ kind: 'update', text: body.replace(/[#*`]/g, '').trim().slice(0, 260) });
+    }
+    return items;
+  }
+
+  function renderReleaseFeed(releases) {
+    var feed = document.getElementById('releases-feed');
+    if (!feed) return;
+    feed.innerHTML = '';
+
+    releases.forEach(function (rel, idx) {
+      var parsed = parseReleaseBullets(rel.body);
+      var filtered = parsed.filter(function (item) {
+        if (currentFilter === 'fixes') return item.kind === 'fix';
+        if (currentFilter === 'features') return item.kind === 'feature' || item.kind === 'update';
+        return true;
+      });
+      if (filtered.length === 0) return;
+
+      var card = document.createElement('article');
+      card.className = 'release-card' + (idx === 0 ? ' is-latest' : '');
+
+      var top = document.createElement('div');
+      top.className = 'release-card-top';
+
+      var titleGrp = document.createElement('div');
+      titleGrp.className = 'release-title-group';
+
+      var tagSpan = document.createElement('span');
+      tagSpan.className = 'release-tag';
+      tagSpan.textContent = rel.tag_name;
+      titleGrp.appendChild(tagSpan);
+
+      if (idx === 0) {
+        var latestSpan = document.createElement('span');
+        latestSpan.className = 'latest-badge';
+        latestSpan.textContent = 'Latest Release';
+        titleGrp.appendChild(latestSpan);
+      }
+
+      var titleStrong = document.createElement('strong');
+      titleStrong.textContent = rel.name || rel.tag_name;
+      titleGrp.appendChild(titleStrong);
+
+      var dateSpan = document.createElement('span');
+      dateSpan.className = 'release-date';
+      dateSpan.textContent = formatDate(rel.published_at);
+
+      top.appendChild(titleGrp);
+      top.appendChild(dateSpan);
+      card.appendChild(top);
+
+      var ul = document.createElement('ul');
+      ul.className = 'release-items';
+      filtered.forEach(function (item) {
+        var li = document.createElement('li');
+        li.className = 'release-item';
+        var badge = document.createElement('span');
+        badge.className = 'change-badge ' + item.kind;
+        badge.textContent = item.kind === 'fix' ? 'Fix' : item.kind === 'feature' ? 'New' : 'Update';
+        var txt = document.createElement('span');
+        txt.textContent = item.text;
+        li.appendChild(badge);
+        li.appendChild(txt);
+        ul.appendChild(li);
+      });
+      card.appendChild(ul);
+
+      if (Array.isArray(rel.assets) && rel.assets.length > 0) {
+        var footer = document.createElement('div');
+        footer.className = 'release-footer-links';
+        rel.assets.forEach(function (a) {
+          var aEl = document.createElement('a');
+          aEl.className = 'asset-mini-link';
+          aEl.href = a.browser_download_url;
+          aEl.textContent = a.name + (a.size ? ' (' + formatMb(a.size) + ')' : '');
+          footer.appendChild(aEl);
+        });
+        card.appendChild(footer);
+      }
+
+      feed.appendChild(card);
+    });
+  }
+
+  // Filter buttons
+  var filterPills = document.querySelectorAll('.filter-pill');
+  filterPills.forEach(function (pill) {
+    pill.addEventListener('click', function () {
+      filterPills.forEach(function (p) { p.classList.remove('active'); });
+      pill.classList.add('active');
+      currentFilter = pill.getAttribute('data-filter') || 'all';
+      renderReleaseFeed(cachedReleases);
+    });
+  });
+
+  function applyReleases(list) {
+    if (!Array.isArray(list) || list.length === 0) return;
+    var clean = list.filter(function (r) { return !r.draft; });
+    if (clean.length === 0) return;
+    cachedReleases = clean;
+    renderDownloadCards(clean[0]);
+    renderReleaseFeed(clean);
+  }
+
+  // Use recent cache immediately, then refresh live from GitHub Releases API
+  try {
+    var rawCache = localStorage.getItem(CACHE_KEY);
+    if (rawCache) {
+      var parsedCache = JSON.parse(rawCache);
+      if (parsedCache && parsedCache.data && Date.now() - parsedCache.ts < CACHE_TTL_MS) {
+        applyReleases(parsedCache.data);
+      }
+    }
+  } catch (_) {}
+
+  fetch(RELEASES_API, { headers: { Accept: 'application/vnd.github+json' } })
+    .then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    })
+    .then(function (data) {
+      applyReleases(data);
+      try {
+        localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data: data }));
+      } catch (_) {}
+    })
+    .catch(function () {
+      if (cachedReleases === FALLBACK_RELEASES) {
+        applyReleases(FALLBACK_RELEASES);
+      }
+    });
+})();

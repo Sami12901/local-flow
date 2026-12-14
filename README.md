@@ -4,6 +4,14 @@
 
 <h1 align="center">Local Flow</h1>
 
+<p align="center">
+  <a href="https://sami12901.github.io/local-flow/"><strong>Official Website &amp; Live Downloads</strong></a> &middot;
+  <a href="https://github.com/Sami12901/local-flow/releases/latest"><strong>Latest Release</strong></a> &middot;
+  <a href="https://sami12901.github.io/local-flow/#updates"><strong>Changelog &amp; Bug Fixes</strong></a>
+</p>
+
+> **Official Website**: Visit **[https://sami12901.github.io/local-flow/](https://sami12901.github.io/local-flow/)** to download Windows, Android, and Linux installers (automatically updated from GitHub Releases) and explore all features.
+
 **Local Flow** is a 100% open-source, free, local-first voice-to-text dictation and meeting notetaker suite built in **Rust** for **Windows**, **Linux (X11 & Wayland)**, and **Android**.
 
 ## Key Features

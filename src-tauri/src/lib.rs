@@ -42,6 +42,8 @@ pub struct AppController {
     pub recording: Arc<Mutex<Option<RecordingSession>>>,
     pub meeting_recording: Arc<Mutex<Option<(String, RecordingSession)>>>,
     pub shortcut_sm: Arc<Mutex<ShortcutStateMachine>>,
+    /// Temporarily pauses global hotkey triggers while recording a new shortcut in Settings.
+    pub shortcuts_paused: Arc<AtomicBool>,
     /// One cancellation flag per in-flight model download.
     pub downloads: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
@@ -1212,6 +1214,17 @@ fn snooze_flow_bar_1h(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Re
     Ok(())
 }
 
+/// Pause/resume global hotkeys while Settings captures a new keyboard binding.
+#[tauri::command(rename_all = "snake_case")]
+fn set_shortcut_recording(ctrl: State<'_, Arc<AppController>>, paused: bool) -> Result<(), String> {
+    ctrl.shortcuts_paused
+        .store(paused, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut sm) = ctrl.shortcut_sm.lock() {
+        sm.reset_pressed_keys();
+    }
+    Ok(())
+}
+
 // -----------------------------------------------------------------------------
 // Entry Point (Desktop + Android)
 // -----------------------------------------------------------------------------
@@ -1321,6 +1334,7 @@ pub fn run() {
                 recording: Arc::new(Mutex::new(None)),
                 meeting_recording: Arc::new(Mutex::new(None)),
                 shortcut_sm,
+                shortcuts_paused: Arc::new(AtomicBool::new(false)),
                 downloads: Arc::new(Mutex::new(HashMap::new())),
             });
             app.manage(Arc::clone(&ctrl));
@@ -1422,6 +1436,12 @@ pub fn run() {
                 let app_hk = app.handle().clone();
                 std::thread::spawn(move || {
                     while let Ok(ev) = key_rx.recv() {
+                        if ctrl_hk
+                            .shortcuts_paused
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            continue;
+                        }
                         let events = if let Ok(mut sm) = ctrl_hk.shortcut_sm.lock() {
                             if ev.is_down {
                                 sm.on_key_down(&ev.key, ev.timestamp_ms)
@@ -1499,8 +1519,58 @@ pub fn run() {
                                             let _ = w.show();
                                             let _ = w.set_focus();
                                         }
+                                        let _ = a.emit("local-flow://navigate", "notetaker");
                                     }
-                                    _ => {}
+                                    ShortcutEvent::TriggerPolish
+                                    | ShortcutEvent::TriggerCustomPolish => {
+                                        let card_id = if matches!(sev, ShortcutEvent::TriggerPolish)
+                                        {
+                                            "polish"
+                                        } else {
+                                            "prompt_engineer"
+                                        };
+                                        if let Some(selected) = c.platform.read_selected_text() {
+                                            let prefs = c
+                                                .shared
+                                                .lock()
+                                                .ok()
+                                                .map(|g| g.prefs.clone())
+                                                .unwrap_or_default();
+                                            if let Some(card) = prefs
+                                                .transform_cards
+                                                .into_iter()
+                                                .find(|card| card.id == card_id && card.enabled)
+                                            {
+                                                if let Ok(transformed) = run_transform(
+                                                    &prefs.llm_provider,
+                                                    &card.prompt,
+                                                    &card.writing_samples,
+                                                    &selected,
+                                                )
+                                                .await
+                                                {
+                                                    if prefs.polish_auto_paste {
+                                                        let _ =
+                                                            c.platform.paste_text_into_active_app(
+                                                                &transformed,
+                                                                false,
+                                                            );
+                                                    } else {
+                                                        let _ = c
+                                                            .platform
+                                                            .copy_text_to_clipboard(&transformed);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ShortcutEvent::ViewDiff => {
+                                        if let Some(w) = a.get_webview_window("hub") {
+                                            let _ = w.show();
+                                            let _ = w.set_focus();
+                                        }
+                                        let _ = a.emit("local-flow://navigate", "home");
+                                    }
                                 }
                             });
                         }
@@ -1595,6 +1665,7 @@ pub fn run() {
             start_drag_overlay,
             show_flow_bar,
             snooze_flow_bar_1h,
+            set_shortcut_recording,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Local Flow");

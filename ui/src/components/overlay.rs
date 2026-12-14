@@ -2,7 +2,7 @@ use crate::components::brand::{FlowMark, SparkleMark};
 use crate::components::icons::{IconCheck, IconClose, IconGrip};
 use crate::tauri_bridge;
 use leptos::prelude::*;
-use local_flow_core::{DictationPhase, MeetingPhase, SharedAppState};
+use local_flow_core::{DictationPhase, MeetingPhase, SharedAppState, ShortcutAction};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -140,9 +140,17 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                             </div>
                         }.into_any()
                     } else {
+                        let ptt_label = state
+                            .get()
+                            .prefs
+                            .shortcuts
+                            .iter()
+                            .find(|s| s.action == ShortcutAction::PushToTalk)
+                            .map(|s| s.label.clone())
+                            .unwrap_or_else(|| "Ctrl+Win".to_string());
                         // Collapsed: clean transparent PNG orb with zero bounding box.
                         view! {
-                            <button class="flow-orb" title="Dictate (Ctrl+Win)" on:click=start_hands_free>
+                            <button class="flow-orb" title=format!("Dictate ({ptt_label})") on:click=start_hands_free>
                                 <FlowMark size=24 tone="light" />
                             </button>
                         }.into_any()

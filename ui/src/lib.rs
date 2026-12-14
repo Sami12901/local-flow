@@ -139,6 +139,20 @@ fn HubShell(state: ReadSignal<SharedAppState>) -> impl IntoView {
     let (notifs, set_notifs) = signal::<Vec<NotificationItem>>(Vec::new());
     let (show_onboarding, set_show_onboarding) = signal(false);
 
+    tauri_bridge::listen_event("local-flow://navigate", move |val| {
+        if let Some(target) = val.as_str() {
+            let page = match target {
+                "notetaker" => "notetaker",
+                "dictionary" => "dictionary",
+                "snippets" => "snippets",
+                "settings" => "settings",
+                "scratchpad" => "scratchpad",
+                _ => "home",
+            };
+            set_active_page.set(page);
+        }
+    });
+
     let on_navigate = Callback::new(move |page: &'static str| {
         set_active_page.set(page);
     });

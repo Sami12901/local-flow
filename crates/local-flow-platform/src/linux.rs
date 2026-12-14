@@ -135,15 +135,17 @@ impl PlatformBridge for LinuxPlatform {
     }
 
     fn start_global_key_listener(&self, tx: Sender<GlobalInputEvent>) -> Result<()> {
-        // Spawn a background thread reading `/dev/input/event*` when user belongs to `input` group,
-        // and gracefully fall back to Tauri global-shortcut / portal triggers otherwise.
+        let is_wayland = self.is_wayland;
         std::thread::Builder::new()
-            .name("local-flow-linux-evdev".to_string())
+            .name("local-flow-linux-keys".to_string())
             .spawn(move || {
-                let _ = tx;
-                tracing::info!(
-                    "Linux global key listener initialized (X11/Wayland portal + evdev)"
-                );
+                if is_wayland {
+                    tracing::info!(
+                        "Linux Wayland session active; use xdg-desktop-portal or Flow Bar clicks."
+                    );
+                    return;
+                }
+                poll_x11_keymap(tx);
             })
             .map_err(|e| LocalFlowError::Platform(e.to_string()))?;
         Ok(())
@@ -230,4 +232,96 @@ fn extract_json_field(raw: &str, key: &str) -> Option<String> {
         return Some(stripped[..end].to_string());
     }
     None
+}
+
+fn poll_x11_keymap(tx: Sender<GlobalInputEvent>) {
+    use std::collections::{HashMap, HashSet};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+
+    let Ok((conn, _)) = x11rb::connect(None) else {
+        return;
+    };
+    let setup = conn.setup();
+    let min_kc = setup.min_keycode;
+    let max_kc = setup.max_keycode;
+    let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+    let Ok(reply) = conn
+        .get_keyboard_mapping(min_kc, count)
+        .and_then(|c| c.reply())
+    else {
+        return;
+    };
+    let per = reply.keysyms_per_keycode as usize;
+    if per == 0 {
+        return;
+    }
+
+    let mut kc_to_token: HashMap<u8, &'static str> = HashMap::new();
+    for idx in 0..(count as usize) {
+        let kc = min_kc.wrapping_add(idx as u8);
+        let sym = reply.keysyms.get(idx * per).copied().unwrap_or(0);
+        let tok = match sym {
+            0xFFE3 | 0xFFE4 => Some("Control"),
+            0xFFE9 | 0xFFEA => Some("Alt"),
+            0xFFE1 | 0xFFE2 => Some("Shift"),
+            0xFFEB | 0xFFEC => Some("Super"),
+            0x0020 => Some("Space"),
+            0xFF1B => Some("Escape"),
+            0xFF0D => Some("Enter"),
+            0xFF09 => Some("Tab"),
+            0xFFE5 => Some("CapsLock"),
+            0xFFBE => Some("F1"),
+            0xFFBF => Some("F2"),
+            0xFFC0 => Some("F3"),
+            0xFFC1 => Some("F4"),
+            0xFFC2 => Some("F5"),
+            0xFFC3 => Some("F6"),
+            0xFFC4 => Some("F7"),
+            0xFFC5 => Some("F8"),
+            0xFFC6 => Some("F9"),
+            0xFFC7 => Some("F10"),
+            0xFFC8 => Some("F11"),
+            0xFFC9 => Some("F12"),
+            _ => None,
+        };
+        if let Some(t) = tok {
+            kc_to_token.insert(kc, t);
+        }
+    }
+
+    let mut prev_tokens: HashSet<&'static str> = HashSet::new();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(22));
+        let Ok(km) = conn.query_keymap().and_then(|c| c.reply()) else {
+            break;
+        };
+        let mut curr_tokens: HashSet<&'static str> = HashSet::new();
+        for (&kc, &tok) in &kc_to_token {
+            let byte = (kc as usize) / 8;
+            let bit = (kc as usize) % 8;
+            if byte < km.keys.len() && (km.keys[byte] & (1 << bit)) != 0 {
+                curr_tokens.insert(tok);
+            }
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        for tok in prev_tokens.difference(&curr_tokens) {
+            let _ = tx.send(GlobalInputEvent {
+                key: (*tok).to_string(),
+                is_down: false,
+                timestamp_ms: now,
+            });
+        }
+        for tok in curr_tokens.difference(&prev_tokens) {
+            let _ = tx.send(GlobalInputEvent {
+                key: (*tok).to_string(),
+                is_down: true,
+                timestamp_ms: now,
+            });
+        }
+        prev_tokens = curr_tokens;
+    }
 }

@@ -2,8 +2,8 @@ use crate::components::hub_models::ModelManager;
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{
-    AsrProviderConfig, DockEdge, LlmProviderConfig, LocalDataPolicy, SharedAppState, ThemeMode,
-    UserPrefs,
+    default_shortcuts, AsrProviderConfig, DockEdge, LlmProviderConfig, LocalDataPolicy,
+    SharedAppState, ShortcutAction, ShortcutEntry, ThemeMode, UserPrefs,
 };
 use serde::Serialize;
 
@@ -15,6 +15,103 @@ struct UpdatePrefsArg {
 #[derive(Serialize)]
 struct BackupPathArg {
     path: String,
+}
+
+#[derive(Serialize)]
+struct PauseShortcutArg {
+    paused: bool,
+}
+
+fn action_title(action: ShortcutAction) -> &'static str {
+    match action {
+        ShortcutAction::PushToTalk => "Push-to-Talk (Hold)",
+        ShortcutAction::HandsFree => "Hands-Free Lock (Toggle)",
+        ShortcutAction::CommandMode => "Command Mode (Rewrite / Ask)",
+        ShortcutAction::Dismiss => "Cancel / Dismiss",
+        ShortcutAction::PasteLastText => "Paste Last Dictation",
+        ShortcutAction::CopyLastText => "Copy Last Dictation",
+        ShortcutAction::OpenMeetingRecorder => "Open Meeting Notetaker",
+        ShortcutAction::Polish => "Transform: Polish Selected",
+        ShortcutAction::PolishPrompt1 => "Transform: Prompt Engineer",
+        ShortcutAction::ViewDiff => "Open Hub / Recent Activity",
+    }
+}
+
+fn is_modifier_token(tok: &str) -> bool {
+    matches!(tok, "Control" | "Alt" | "Shift" | "Super")
+}
+
+fn normalize_code_token(ev: &web_sys::KeyboardEvent) -> Option<String> {
+    let code = ev.code();
+    let tok = match code.as_str() {
+        "ControlLeft" | "ControlRight" => "Control",
+        "AltLeft" | "AltRight" => "Alt",
+        "ShiftLeft" | "ShiftRight" => "Shift",
+        "MetaLeft" | "MetaRight" | "OSLeft" | "OSRight" => "Super",
+        "Space" | "Escape" | "Enter" | "Tab" | "Backspace" | "CapsLock" | "Insert" | "Delete"
+        | "Home" | "End" | "PageUp" | "PageDown" | "ArrowLeft" | "ArrowUp" | "ArrowRight"
+        | "ArrowDown" | "PrintScreen" | "Backquote" | "Minus" | "Equal" | "BracketLeft"
+        | "BracketRight" | "Backslash" | "Semicolon" | "Quote" | "Comma" | "Period" | "Slash" => {
+            return Some(code);
+        }
+        other if other.starts_with("Key") || other.starts_with("Digit") => return Some(code),
+        other
+            if other.starts_with('F')
+                && other[1..]
+                    .parse::<u8>()
+                    .is_ok_and(|n| (1..=24).contains(&n)) =>
+        {
+            return Some(code);
+        }
+        _ => match ev.key().as_str() {
+            "Control" => "Control",
+            "Alt" => "Alt",
+            "Shift" => "Shift",
+            "Meta" | "OS" => "Super",
+            _ => return None,
+        },
+    };
+    Some(tok.to_string())
+}
+
+fn format_shortcut_label(keys: &[String]) -> String {
+    if keys.is_empty() {
+        return "Unbound".to_string();
+    }
+    keys.iter()
+        .map(|k| match k.as_str() {
+            "Control" => "Ctrl".to_string(),
+            "Super" => "Win".to_string(),
+            "Escape" => "Esc".to_string(),
+            "Backquote" => "~".to_string(),
+            "MouseMiddle" => "Middle Click".to_string(),
+            "Mouse4" => "Mouse 4".to_string(),
+            "Mouse5" => "Mouse 5".to_string(),
+            other => other
+                .strip_prefix("Key")
+                .or_else(|| other.strip_prefix("Digit"))
+                .unwrap_or(other)
+                .to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn collect_active_modifiers(ev: &web_sys::KeyboardEvent) -> Vec<String> {
+    let mut mods = Vec::new();
+    if ev.ctrl_key() {
+        mods.push("Control".to_string());
+    }
+    if ev.alt_key() {
+        mods.push("Alt".to_string());
+    }
+    if ev.shift_key() {
+        mods.push("Shift".to_string());
+    }
+    if ev.meta_key() {
+        mods.push("Super".to_string());
+    }
+    mods
 }
 
 #[component]
@@ -33,11 +130,42 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
         signal("https://api.groq.com/openai/v1".to_string());
     let (byok_llm_model, set_byok_llm_model) = signal("llama-3.3-70b-versatile".to_string());
     let (byok_llm_key, set_byok_llm_key) = signal(String::new());
+    let (recording_action, set_recording_action) = signal::<Option<ShortcutAction>>(None);
+    let (pending_keys, set_pending_keys) = signal::<Vec<String>>(Vec::new());
+
+    let set_hook_paused = move |paused: bool| {
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = tauri_bridge::invoke::<_, ()>(
+                "set_shortcut_recording",
+                &PauseShortcutArg { paused },
+            )
+            .await;
+        });
+    };
 
     let save_prefs = move |prefs: UserPrefs| {
         wasm_bindgen_futures::spawn_local(async move {
             let _ = tauri_bridge::invoke::<_, ()>("update_prefs", &UpdatePrefsArg { prefs }).await;
         });
+    };
+
+    let commit_shortcut = move |action: ShortcutAction, keys: Vec<String>| {
+        let mut p = state.get().prefs;
+        let label = format_shortcut_label(&keys);
+        if let Some(entry) = p.shortcuts.iter_mut().find(|s| s.action == action) {
+            entry.keys = keys;
+            entry.label = label;
+        } else {
+            p.shortcuts.push(ShortcutEntry {
+                action,
+                label,
+                keys,
+            });
+        }
+        save_prefs(p);
+        set_recording_action.set(None);
+        set_pending_keys.set(Vec::new());
+        set_hook_paused(false);
     };
 
     view! {
@@ -155,16 +283,126 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         </label>
 
                         <div>
-                            <div class="stat-label" style="margin-bottom:8px;">"Desktop Global Shortcuts"</div>
+                            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:8px;flex-wrap:wrap;">
+                                <div>
+                                    <div class="stat-label">"Desktop Global Shortcuts"</div>
+                                    <div style="font-size:0.8rem;color:var(--ink-muted);margin-top:2px;">
+                                        "Click Change, then press any key combo (e.g. F8, Alt+Space, Ctrl+Shift+Space, or two modifiers like Ctrl+Win)."
+                                    </div>
+                                </div>
+                                <button
+                                    class="btn btn-sm btn-ghost"
+                                    on:click=move |_| {
+                                        let mut p = state.get().prefs;
+                                        p.shortcuts = default_shortcuts();
+                                        save_prefs(p);
+                                        set_recording_action.set(None);
+                                        set_pending_keys.set(Vec::new());
+                                        set_hook_paused(false);
+                                    }
+                                >
+                                    "Reset Defaults"
+                                </button>
+                            </div>
                             <div class="grid-2">
                                 <For
                                     each=move || state.get().prefs.shortcuts
-                                    key=|s| format!("{:?}", s.action)
-                                    children=|s| view! {
-                                        <div class="history-row" style="padding:10px 14px;">
-                                            <span style="font-size:0.88rem;font-weight:600;">{format!("{:?}", s.action)}</span>
-                                            <span class="mono-badge">{s.label}</span>
-                                        </div>
+                                    key=|s| format!("{:?}:{}", s.action, s.label)
+                                    children=move |s| {
+                                        let action = s.action;
+                                        let is_rec = move || recording_action.get() == Some(action);
+                                        let label_txt = s.label.clone();
+                                        view! {
+                                            <div class="history-row" style="padding:10px 14px;gap:10px;flex-wrap:wrap;">
+                                                <span style="font-size:0.88rem;font-weight:600;">{action_title(action)}</span>
+                                                <div style="display:flex;align-items:center;gap:6px;">
+                                                    <Show
+                                                        when=is_rec
+                                                        fallback=move || view! {
+                                                            <span class="mono-badge">{label_txt.clone()}</span>
+                                                            <button
+                                                                class="btn btn-sm"
+                                                                on:click=move |_| {
+                                                                    set_pending_keys.set(Vec::new());
+                                                                    set_recording_action.set(Some(action));
+                                                                    set_hook_paused(true);
+                                                                }
+                                                            >
+                                                                "Change"
+                                                            </button>
+                                                        }
+                                                    >
+                                                        <input
+                                                            class="input"
+                                                            style="width:170px;padding:4px 10px;font-family:var(--font-mono);font-size:0.78rem;border-color:var(--accent-teal);"
+                                                            readonly=true
+                                                            autofocus=true
+                                                            placeholder="Press keys…"
+                                                            prop:value=move || {
+                                                                let cur = pending_keys.get();
+                                                                if cur.is_empty() {
+                                                                    "Press keys…".to_string()
+                                                                } else {
+                                                                    format_shortcut_label(&cur)
+                                                                }
+                                                            }
+                                                            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                                ev.prevent_default();
+                                                                ev.stop_propagation();
+                                                                if let Some(tok) = normalize_code_token(&ev) {
+                                                                    let mut combo = collect_active_modifiers(&ev);
+                                                                    if !combo.contains(&tok) {
+                                                                        combo.push(tok.clone());
+                                                                    }
+                                                                    if is_modifier_token(&tok) {
+                                                                        set_pending_keys.update(|cur| {
+                                                                            for k in combo {
+                                                                                if !cur.contains(&k) {
+                                                                                    cur.push(k);
+                                                                                }
+                                                                            }
+                                                                        });
+                                                                    } else {
+                                                                        commit_shortcut(action, combo);
+                                                                    }
+                                                                }
+                                                            }
+                                                            on:keyup=move |ev: web_sys::KeyboardEvent| {
+                                                                ev.prevent_default();
+                                                                ev.stop_propagation();
+                                                                let cur = pending_keys.get();
+                                                                if cur.len() >= 2 && cur.iter().all(|k| is_modifier_token(k)) {
+                                                                    commit_shortcut(action, cur);
+                                                                }
+                                                            }
+                                                            on:mousedown=move |ev: web_sys::MouseEvent| {
+                                                                let btn = ev.button();
+                                                                let tok = match btn {
+                                                                    1 => Some("MouseMiddle".to_string()),
+                                                                    3 => Some("Mouse4".to_string()),
+                                                                    4 => Some("Mouse5".to_string()),
+                                                                    _ => None,
+                                                                };
+                                                                if let Some(t) = tok {
+                                                                    ev.prevent_default();
+                                                                    commit_shortcut(action, vec![t]);
+                                                                }
+                                                            }
+                                                        />
+                                                        <button
+                                                            class="btn btn-sm btn-ghost"
+                                                            on:click=move |_| {
+                                                                set_recording_action.set(None);
+                                                                set_pending_keys.set(Vec::new());
+                                                                set_hook_paused(false);
+                                                            }
+                                                        >
+                                                            "Cancel"
+                                                        </button>
+                                                    </Show>
+                                                </div>
+                                            </div>
+                                        }
                                     }
                                 />
                             </div>

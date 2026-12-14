@@ -2,6 +2,7 @@ use crate::{
     classify_app_category, is_sensitive_app_or_title, GlobalInputEvent, MonitorRect, PlatformBridge,
 };
 use local_flow_core::{ActiveWindowContext, LocalFlowError, Result};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -12,9 +13,11 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_INSERT,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_SHIFT, VK_SPACE,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT,
+    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL,
+    VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB,
+    VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
@@ -25,6 +28,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 static HOOK_TX: OnceLock<std::sync::Mutex<Option<Sender<GlobalInputEvent>>>> = OnceLock::new();
+/// Bitmask of currently tracked modifiers (1=Control, 2=Alt, 4=Shift, 8=Super) so missed
+/// `WM_KEYUP` events during UAC/Start Menu/Alt-Tab can be reconciled via `GetAsyncKeyState`.
+static TRACKED_MODS: AtomicU8 = AtomicU8::new(0);
 
 pub struct WindowsPlatform;
 
@@ -255,16 +261,50 @@ unsafe fn send_key_chord(vks: &[u16]) {
 unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && !lparam.eq(&0) {
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
-        let wp = wparam as u32;
-        let is_down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
-        let is_up = wp == WM_KEYUP || wp == WM_SYSKEYUP;
-        if is_down || is_up {
-            if let Some(key_name) = vk_to_token(kb.vkCode as u16) {
-                emit_hook_event(key_name, is_down);
+        // Ignore our own synthetic SendInput paste/copy keystrokes.
+        const LLKHF_INJECTED: u32 = 0x10;
+        if kb.flags & LLKHF_INJECTED == 0 {
+            let wp = wparam as u32;
+            let is_down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
+            let is_up = wp == WM_KEYUP || wp == WM_SYSKEYUP;
+            if is_down || is_up {
+                if let Some(key_name) = vk_to_token(kb.vkCode as u16) {
+                    reconcile_modifier_state(&key_name, is_down);
+                    emit_hook_event(key_name, is_down);
+                }
             }
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+unsafe fn reconcile_modifier_state(current_key: &str, is_down: bool) {
+    let mut tracked = TRACKED_MODS.load(Ordering::Relaxed);
+    let checks: [(u8, &str, bool); 4] = [
+        (1, "Control", GetAsyncKeyState(VK_CONTROL as i32) < 0),
+        (2, "Alt", GetAsyncKeyState(VK_MENU as i32) < 0),
+        (4, "Shift", GetAsyncKeyState(VK_SHIFT as i32) < 0),
+        (
+            8,
+            "Super",
+            GetAsyncKeyState(VK_LWIN as i32) < 0 || GetAsyncKeyState(VK_RWIN as i32) < 0,
+        ),
+    ];
+    for (bit, name, physical_down) in checks {
+        if name == current_key {
+            if is_down {
+                tracked |= bit;
+            } else {
+                tracked &= !bit;
+            }
+            continue;
+        }
+        if (tracked & bit) != 0 && !physical_down {
+            tracked &= !bit;
+            emit_hook_event(name.to_string(), false);
+        }
+    }
+    TRACKED_MODS.store(tracked, Ordering::Relaxed);
 }
 
 unsafe extern "system" fn ms_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -317,14 +357,53 @@ fn vk_to_token(vk: u16) -> Option<String> {
     if vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_SHIFT {
         return Some("Shift".into());
     }
-    if vk == VK_SPACE {
-        return Some("Space".into());
-    }
     match vk {
-        0x1B => Some("Escape".into()),
-        0x14 => Some("CapsLock".into()),
+        VK_SPACE => Some("Space".into()),
+        VK_ESCAPE => Some("Escape".into()),
+        VK_RETURN => Some("Enter".into()),
+        VK_TAB => Some("Tab".into()),
+        VK_BACK => Some("Backspace".into()),
+        VK_CAPITAL => Some("CapsLock".into()),
+        VK_INSERT => Some("Insert".into()),
+        VK_DELETE => Some("Delete".into()),
+        VK_HOME => Some("Home".into()),
+        VK_END => Some("End".into()),
+        VK_PRIOR => Some("PageUp".into()),
+        VK_NEXT => Some("PageDown".into()),
+        VK_LEFT => Some("ArrowLeft".into()),
+        VK_UP => Some("ArrowUp".into()),
+        VK_RIGHT => Some("ArrowRight".into()),
+        VK_DOWN => Some("ArrowDown".into()),
+        VK_SNAPSHOT => Some("PrintScreen".into()),
+        0x70..=0x87 => Some(format!("F{}", vk - 0x6F)),
         0x30..=0x39 => Some(format!("Digit{}", (vk as u8) as char)),
         0x41..=0x5A => Some(format!("Key{}", (vk as u8) as char)),
+        0xBA => Some("Semicolon".into()),
+        0xBB => Some("Equal".into()),
+        0xBC => Some("Comma".into()),
+        0xBD => Some("Minus".into()),
+        0xBE => Some("Period".into()),
+        0xBF => Some("Slash".into()),
+        0xC0 => Some("Backquote".into()),
+        0xDB => Some("BracketLeft".into()),
+        0xDC => Some("Backslash".into()),
+        0xDD => Some("BracketRight".into()),
+        0xDE => Some("Quote".into()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vk_to_token;
+
+    #[test]
+    fn maps_function_nav_and_punctuation_vks() {
+        assert_eq!(vk_to_token(0x70).as_deref(), Some("F1"));
+        assert_eq!(vk_to_token(0x77).as_deref(), Some("F8"));
+        assert_eq!(vk_to_token(0x7B).as_deref(), Some("F12"));
+        assert_eq!(vk_to_token(0xC0).as_deref(), Some("Backquote"));
+        assert_eq!(vk_to_token(0x44).as_deref(), Some("KeyD"));
+        assert_eq!(vk_to_token(0x31).as_deref(), Some("Digit1"));
     }
 }

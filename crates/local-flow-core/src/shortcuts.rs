@@ -78,6 +78,17 @@ impl ShortcutStateMachine {
             .map(|e| (e.action, e.keys.iter().cloned().collect()))
             .collect();
         self.triple_tap_notetaker_enabled = triple_tap;
+        self.reset_pressed_keys();
+    }
+
+    /// Clear any tracked key-down state (e.g. when rebinding shortcuts or pausing hooks).
+    pub fn reset_pressed_keys(&mut self) {
+        self.pressed_keys.clear();
+        self.active_ptt = false;
+        self.hands_free_locked = false;
+        self.active_command = false;
+        self.last_ptt_tap_ms = None;
+        self.ptt_tap_count = 0;
     }
 
     pub fn set_hands_free_locked(&mut self, locked: bool) {
@@ -257,5 +268,28 @@ mod tests {
         sm.on_key_down("Super", 110);
         let ev = sm.on_key_down("Escape", 200);
         assert_eq!(ev, vec![ShortcutEvent::CancelActive]);
+    }
+
+    #[test]
+    fn update_bindings_replaces_shortcut_and_clears_stale_keys() {
+        let mut entries = default_shortcuts();
+        if let Some(ptt) = entries
+            .iter_mut()
+            .find(|e| e.action == ShortcutAction::PushToTalk)
+        {
+            ptt.keys = vec!["F8".into()];
+            ptt.label = "F8".into();
+        }
+        let mut sm = ShortcutStateMachine::new(&default_shortcuts(), true);
+        // Simulate a stale stuck modifier before rebinding
+        sm.on_key_down("Control", 10);
+        sm.update_bindings(&entries, true);
+
+        // New single-key F8 Push-to-Talk should immediately fire
+        assert_eq!(
+            sm.on_key_down("F8", 200),
+            vec![ShortcutEvent::StartPushToTalk]
+        );
+        assert_eq!(sm.on_key_up("F8", 700), vec![ShortcutEvent::StopPushToTalk]);
     }
 }

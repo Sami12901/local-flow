@@ -2,7 +2,7 @@ use crate::components::brand::{MicMark, SparkleMark};
 use crate::components::icons::{IconAlert, IconCheck, IconDownload};
 use crate::tauri_bridge;
 use leptos::prelude::*;
-use local_flow_core::{DictationPhase, HistoryItem, SharedAppState};
+use local_flow_core::{DictationPhase, HistoryItem, SharedAppState, ShortcutAction};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -87,7 +87,19 @@ pub fn HubHomeView(
                     </p>
                 </div>
                 <div style="display:flex;gap:10px;align-items:center;">
-                    <span class="mono-badge">"Hold Ctrl+Win"</span>
+                    <span class="mono-badge">
+                        {move || {
+                            let label = state
+                                .get()
+                                .prefs
+                                .shortcuts
+                                .iter()
+                                .find(|s| s.action == ShortcutAction::PushToTalk)
+                                .map(|s| s.label.clone())
+                                .unwrap_or_else(|| "Ctrl+Win".to_string());
+                            format!("Hold {label}")
+                        }}
+                    </span>
                     <button class="btn btn-lilac" on:click=toggle_dictation>
                         {move || if matches!(state.get().dictation_phase, DictationPhase::Idle) {
                             view! {

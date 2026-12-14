@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 static ANDROID_CONTEXT: OnceLock<Mutex<ActiveWindowContext>> = OnceLock::new();
 static PENDING_ANDROID_PASTE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static PENDING_ANDROID_ACTION: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 pub struct AndroidPlatform;
 
@@ -205,6 +206,40 @@ pub fn take_pending_android_paste() -> Option<String> {
         .lock()
         .ok()
         .and_then(|mut g| g.take())
+}
+
+/// Queue a UI action dispatched from Android native overlay/notification intents.
+pub fn queue_android_action(action: &str) {
+    if let Ok(mut guard) = PENDING_ANDROID_ACTION
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *guard = Some(action.to_string());
+    }
+}
+
+/// Drain pending Android UI action once handled by the WebView hub.
+pub fn take_pending_android_action() -> Option<String> {
+    PENDING_ANDROID_ACTION
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_localflow_app_LocalFlowBridge_nativeQueueAction(
+    mut env: jni::JNIEnv,
+    _class: JClass,
+    action: JString,
+) {
+    let act: String = env
+        .get_string(&action)
+        .map(|s| s.into())
+        .unwrap_or_default();
+    if !act.is_empty() {
+        queue_android_action(&act);
+    }
 }
 
 #[no_mangle]

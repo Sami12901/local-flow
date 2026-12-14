@@ -7,6 +7,34 @@
 
   var FALLBACK_RELEASES = [
     {
+      tag_name: 'v0.2.5',
+      name: 'Local Flow v0.2.5 — Mobile-First Android Redesign, Voice Keyboard Fix & Security Hardening',
+      published_at: '2026-12-15T00:10:00Z',
+      html_url: 'https://github.com/' + REPO + '/releases/tag/v0.2.5',
+      body:
+        '### Critical Android & Voice Fixes\n' +
+        '- **Mobile-First Android Redesign**: Dedicated responsive phone header with Local Flow mark, prominent Wispr-style pulsing Tap-to-Speak Orb card, compact 3-up metrics, safe-area padding, and desktop shortcut clutter hidden on touch screens.\n' +
+        '- **Android Back Button Navigation**: Wired WebView history + popstate so system Back navigates cleanly to Home and closes modals instead of exiting the app.\n' +
+        '- **Voice Keyboard & Bubble Action Fix**: Rebuilt LocalFlowInputMethodService with the Local Flow logo, one-tap dictation launcher, automatic transcript insertion on return, Paste/Backspace/Switch Keyboard controls, and fixed floating bubble tap action.\n' +
+        '- **Live Equalizer & Clear Error Alerts**: Added animated audio waveform bar during dictation, proactive Android mic permission prompting, and dismissible inline error banners.\n' +
+        '### Security Hardening\n' +
+        '- **Zero-Leak Backups & Key Protection**: Stripped BYOK API keys from ZIP backups, moved Gemini keys out of query URLs into x-goog-api-key headers, and enabled explicit Tauri & Website CSP.',
+      assets: [
+        {
+          name: 'Local.Flow_0.2.5_x64-setup.exe',
+          size: 9800000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+        {
+          name: 'local-flow-android.apk',
+          size: 32000000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+      ],
+    },
+    {
       tag_name: 'v0.2.4',
       name: 'Local Flow v0.2.4 — Android Startup Crash & Permission Popup Fix',
       published_at: '2026-12-14T15:00:00Z',

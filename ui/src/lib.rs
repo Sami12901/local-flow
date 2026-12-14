@@ -16,13 +16,20 @@ use crate::components::onboarding::OnboardingView;
 use crate::components::overlay::{ContextMenuView, OverlayView};
 use leptos::prelude::*;
 use local_flow_core::{
-    AndroidPermissionStatus, NotificationItem, SharedAppState, ThemeMode, UserPrefs,
+    AndroidPermissionStatus, DictationPhase, NotificationItem, SharedAppState, ThemeMode, UserPrefs,
 };
 use serde::Serialize;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
 
 #[derive(Serialize)]
 struct UpdatePrefsArg {
     prefs: UserPrefs,
+}
+
+#[derive(Serialize)]
+struct AndroidActionDictationArg {
+    mode: String,
 }
 
 fn current_view_param() -> String {
@@ -165,6 +172,94 @@ fn HubShell(
     let (notifs, set_notifs) = signal::<Vec<NotificationItem>>(Vec::new());
     let (show_onboarding, set_show_onboarding) = signal(false);
 
+    let navigate_to = move |page: &'static str| {
+        let cur = active_page.get_untracked();
+        if cur != page {
+            if let Some(win) = web_sys::window() {
+                if let Ok(hist) = win.history() {
+                    let _ = hist.push_state_with_url(
+                        &wasm_bindgen::JsValue::from_str(page),
+                        "",
+                        Some(&format!("#/{page}")),
+                    );
+                }
+            }
+            set_active_page.set(page);
+        }
+        set_notif_open.set(false);
+    };
+
+    // Handle Android Back button / WebView popstate + floating bubble intent actions
+    Effect::new(move |_| {
+        let Some(win) = web_sys::window() else { return };
+
+        let on_pop = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+            if show_perm_popup.get_untracked() {
+                set_show_perm_popup.set(false);
+                return;
+            }
+            if show_onboarding.get_untracked() {
+                set_show_onboarding.set(false);
+                return;
+            }
+            if notif_open.get_untracked() {
+                set_notif_open.set(false);
+                return;
+            }
+            let target = web_sys::window()
+                .and_then(|w| w.location().hash().ok())
+                .and_then(|h| h.strip_prefix("#/").map(str::to_string))
+                .unwrap_or_else(|| "home".to_string());
+            let mapped = match target.as_str() {
+                "notetaker" => "notetaker",
+                "dictionary" => "dictionary",
+                "snippets" => "snippets",
+                "style" => "style",
+                "transforms" => "transforms",
+                "scratchpad" => "scratchpad",
+                "insights" => "insights",
+                "settings" => "settings",
+                "help" => "help",
+                _ => "home",
+            };
+            set_active_page.set(mapped);
+        });
+        let _ = win.add_event_listener_with_callback("popstate", on_pop.as_ref().unchecked_ref());
+        on_pop.forget();
+
+        let check_pending_action = move || {
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(Some(act)) =
+                    tauri_bridge::invoke_empty::<Option<String>>("take_android_pending_action")
+                        .await
+                {
+                    if act == "toggle_dictation" {
+                        set_active_page.set("home");
+                        let phase = state.get_untracked().dictation_phase;
+                        if matches!(phase, DictationPhase::Idle | DictationPhase::Error(_)) {
+                            let _ = tauri_bridge::invoke::<_, ()>(
+                                "start_dictation",
+                                &AndroidActionDictationArg {
+                                    mode: "hands_free".into(),
+                                },
+                            )
+                            .await;
+                        } else {
+                            let _ = tauri_bridge::invoke_empty::<()>("stop_and_transcribe").await;
+                        }
+                    }
+                }
+            });
+        };
+
+        check_pending_action();
+        let on_focus = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+            check_pending_action();
+        });
+        let _ = win.add_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref());
+        on_focus.forget();
+    });
+
     tauri_bridge::listen_event("local-flow://navigate", move |val| {
         if let Some(target) = val.as_str() {
             let page = match target {
@@ -175,12 +270,12 @@ fn HubShell(
                 "scratchpad" => "scratchpad",
                 _ => "home",
             };
-            set_active_page.set(page);
+            navigate_to(page);
         }
     });
 
     let on_navigate = Callback::new(move |page: &'static str| {
-        set_active_page.set(page);
+        navigate_to(page);
     });
 
     let toggle_theme = move |_| {
@@ -232,7 +327,7 @@ fn HubShell(
                         {nav_items.into_iter().map(|(id, label)| view! {
                             <button
                                 class=move || if active_page.get() == id { "nav-item active" } else { "nav-item" }
-                                on:click=move |_| set_active_page.set(id)
+                                on:click=move |_| navigate_to(id)
                             >
                                 <span class="nav-icon"><NavIcon kind=id size=16 /></span>
                                 <Show when=move || !sidebar_collapsed.get()>
@@ -246,7 +341,7 @@ fn HubShell(
                         {bottom_items.into_iter().map(|(id, label)| view! {
                             <button
                                 class=move || if active_page.get() == id { "nav-item active" } else { "nav-item" }
-                                on:click=move |_| set_active_page.set(id)
+                                on:click=move |_| navigate_to(id)
                             >
                                 <span class="nav-icon"><NavIcon kind=id size=16 /></span>
                                 <Show when=move || !sidebar_collapsed.get()>
@@ -259,19 +354,25 @@ fn HubShell(
 
                 <div class="main-area">
                     <header class="top-header">
-                        <div style="display:flex;align-items:center;gap:10px;">
+                        <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
                             <button
-                                class="btn btn-sm btn-ghost"
+                                class="btn btn-sm btn-ghost sidebar-toggle-btn"
                                 title="Toggle Sidebar (Ctrl+E)"
                                 on:click=move |_| set_sidebar_collapsed.update(|v| *v = !*v)
                             >
                                 <IconPanelLeft size=16 />
                             </button>
+                            <div class="mobile-brand">
+                                <span style="color:var(--accent-teal);display:inline-flex;">
+                                    <FlowLogoMark size=20 />
+                                </span>
+                                <span class="mobile-brand-name">"Local Flow"</span>
+                            </div>
                             <button
-                                class="mono-badge"
+                                class="mono-badge header-model-pill"
                                 style="cursor:pointer;"
                                 title="Click to manage offline speech models & API engines"
-                                on:click=move |_| set_active_page.set("settings")
+                                on:click=move |_| navigate_to("settings")
                             >
                                 <span class=move || if state.get().active_model_ready { "status-dot ready" } else { "status-dot missing" }></span>
                                 {move || {
@@ -293,7 +394,7 @@ fn HubShell(
 
                         <div class="header-actions">
                             <button
-                                class="btn btn-sm"
+                                class="btn btn-sm desktop-only"
                                 on:click=move |_| set_show_onboarding.set(true)
                             >
                                 "Setup Tour"
@@ -319,9 +420,9 @@ fn HubShell(
                             </button>
                             <button class="btn btn-sm" on:click=toggle_theme title="Cycle Theme (Light / Dark / System)">
                                 {move || match state.get().prefs.theme {
-                                    ThemeMode::Light => view! { <span class="btn-icon"><IconSun size=14 /></span><span>"Light"</span> }.into_any(),
-                                    ThemeMode::Dark => view! { <span class="btn-icon"><IconMoon size=14 /></span><span>"Dark"</span> }.into_any(),
-                                    ThemeMode::System => view! { <span class="btn-icon"><IconMonitor size=14 /></span><span>"System"</span> }.into_any(),
+                                    ThemeMode::Light => view! { <span class="btn-icon"><IconSun size=14 /></span><span class="btn-theme-label">"Light"</span> }.into_any(),
+                                    ThemeMode::Dark => view! { <span class="btn-icon"><IconMoon size=14 /></span><span class="btn-theme-label">"Dark"</span> }.into_any(),
+                                    ThemeMode::System => view! { <span class="btn-icon"><IconMonitor size=14 /></span><span class="btn-theme-label">"System"</span> }.into_any(),
                                 }}
                             </button>
                         </div>
@@ -443,7 +544,7 @@ fn HubShell(
                         .map(|(id, label)| view! {
                             <button
                                 class=move || if active_page.get() == id { "mobile-tab active" } else { "mobile-tab" }
-                                on:click=move |_| set_active_page.set(id)
+                                on:click=move |_| navigate_to(id)
                             >
                                 <NavIcon kind=id size=18 />
                                 <span>{label}</span>

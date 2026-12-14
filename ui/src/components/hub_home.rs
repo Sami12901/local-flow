@@ -1,5 +1,5 @@
-use crate::components::brand::{MicMark, SparkleMark};
-use crate::components::icons::{IconAlert, IconCheck, IconDownload};
+use crate::components::brand::{FlowMark, MicMark, SparkleMark};
+use crate::components::icons::{IconAlert, IconCheck, IconClose, IconDownload};
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{DictationPhase, HistoryItem, SharedAppState, ShortcutAction};
@@ -29,6 +29,7 @@ pub fn HubHomeView(
     let (history, set_history) = signal::<Vec<HistoryItem>>(Vec::new());
     let (search, set_search) = signal(String::new());
     let (copied_id, set_copied_id) = signal::<Option<String>>(None);
+    let (action_error, set_action_error) = signal::<Option<String>>(None);
 
     let load_history = move || {
         wasm_bindgen_futures::spawn_local(async move {
@@ -45,18 +46,22 @@ pub fn HubHomeView(
     });
 
     let toggle_dictation = move |_| {
+        set_action_error.set(None);
         let phase = state.get().dictation_phase;
         wasm_bindgen_futures::spawn_local(async move {
-            if matches!(phase, DictationPhase::Idle) {
-                let _ = tauri_bridge::invoke::<_, ()>(
+            let res = if matches!(phase, DictationPhase::Idle | DictationPhase::Error(_)) {
+                tauri_bridge::invoke::<_, ()>(
                     "start_dictation",
                     &StartDictationArg {
                         mode: "hands_free".into(),
                     },
                 )
-                .await;
+                .await
             } else {
-                let _ = tauri_bridge::invoke_empty::<()>("stop_and_transcribe").await;
+                tauri_bridge::invoke_empty::<()>("stop_and_transcribe").await
+            };
+            if let Err(err) = res {
+                set_action_error.set(Some(err));
             }
         });
     };
@@ -86,7 +91,7 @@ pub fn HubHomeView(
                         "Speak naturally in any app. 100% local, free, and open-source."
                     </p>
                 </div>
-                <div style="display:flex;gap:10px;align-items:center;">
+                <div style="display:flex;gap:10px;align-items:center;" class="desktop-only">
                     <span class="mono-badge">
                         {move || {
                             let label = state
@@ -101,7 +106,7 @@ pub fn HubHomeView(
                         }}
                     </span>
                     <button class="btn btn-lilac" on:click=toggle_dictation>
-                        {move || if matches!(state.get().dictation_phase, DictationPhase::Idle) {
+                        {move || if matches!(state.get().dictation_phase, DictationPhase::Idle | DictationPhase::Error(_)) {
                             view! {
                                 <span class="btn-icon"><MicMark size=15 /></span>
                                 <span>"Start Dictating"</span>
@@ -115,6 +120,117 @@ pub fn HubHomeView(
                     </button>
                 </div>
             </div>
+
+            // Mobile-first Wispr Flow Voice Hero Card (with centered logo + pulsing speak orb)
+            <div class="card mobile-voice-hero">
+                <button
+                    class=move || match state.get().dictation_phase {
+                        DictationPhase::RecordingPushToTalk
+                        | DictationPhase::RecordingHandsFree
+                        | DictationPhase::RecordingCommand => "mobile-speak-orb is-live",
+                        DictationPhase::Processing => "mobile-speak-orb is-busy",
+                        _ => "mobile-speak-orb",
+                    }
+                    on:click=toggle_dictation
+                    aria-label="Tap to Speak"
+                >
+                    <FlowMark size=32 tone="light" />
+                </button>
+                <div style="text-align:center;">
+                    <div style="font-family:var(--font-display);font-size:1.35rem;line-height:1.2;">
+                        {move || match state.get().dictation_phase {
+                            DictationPhase::RecordingPushToTalk
+                            | DictationPhase::RecordingHandsFree => "Listening… Tap to finish",
+                            DictationPhase::RecordingCommand => "Command listening…",
+                            DictationPhase::Processing => "Polishing transcript…",
+                            _ => "Tap Logo to Speak",
+                        }}
+                    </div>
+                    <div style="font-size:0.82rem;color:var(--ink-muted);margin-top:3px;">
+                        {move || if state.get().active_model_ready {
+                            "Offline Whisper ready · Auto-copies for paste"
+                        } else {
+                            "Download a 32–60 MB offline model below first"
+                        }}
+                    </div>
+                </div>
+            </div>
+
+            // Active live recording / processing bar across both Desktop & Mobile
+            <Show when=move || !matches!(state.get().dictation_phase, DictationPhase::Idle | DictationPhase::Error(_))>
+                <div class="card live-voice-card">
+                    <div style="display:flex;align-items:center;gap:12px;min-width:0;">
+                        <span class="live-dot"></span>
+                        <div class="voice-eq-bars" aria-hidden="true">
+                            {move || {
+                                let levels = state.get().audio_levels;
+                                levels.into_iter().take(12).map(|lv| {
+                                    let h = (lv.clamp(0.08, 1.0) * 24.0).round() as i32;
+                                    view! { <span class="voice-eq-bar" style=format!("height:{h}px;")></span> }
+                                }).collect_view()
+                            }}
+                        </div>
+                        <span style="font-weight:600;font-size:0.9rem;">
+                            {move || match state.get().dictation_phase {
+                                DictationPhase::RecordingCommand => "Voice Command…",
+                                DictationPhase::Processing => "Transcribing & polishing…",
+                                _ => "Listening offline…",
+                            }}
+                        </span>
+                    </div>
+                    <div style="display:flex;gap:8px;align-items:center;">
+                        <Show when=move || !matches!(state.get().dictation_phase, DictationPhase::Processing)>
+                            <button
+                                class="btn btn-sm btn-teal"
+                                on:click=move |_| {
+                                    wasm_bindgen_futures::spawn_local(async {
+                                        let _ = tauri_bridge::invoke_empty::<()>("stop_and_transcribe").await;
+                                    });
+                                }
+                            >
+                                <IconCheck size=13 /> " Done"
+                            </button>
+                            <button
+                                class="btn btn-sm btn-ghost"
+                                on:click=move |_| {
+                                    wasm_bindgen_futures::spawn_local(async {
+                                        let _ = tauri_bridge::invoke_empty::<()>("cancel_dictation").await;
+                                    });
+                                }
+                            >
+                                <IconClose size=13 />
+                            </button>
+                        </Show>
+                    </div>
+                </div>
+            </Show>
+
+            // Clear actionable error alert (e.g. missing mic permission or model)
+            {move || {
+                let err_msg = action_error.get().or_else(|| match state.get().dictation_phase {
+                    DictationPhase::Error(m) => Some(m),
+                    _ => None,
+                });
+                err_msg.map(|msg| view! {
+                    <div class="card model-alert-banner error-banner">
+                        <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+                            <span class="btn-icon" style="color:var(--danger);"><IconAlert size=18 /></span>
+                            <span style="font-size:0.86rem;line-height:1.4;">{msg}</span>
+                        </div>
+                        <button
+                            class="btn btn-sm btn-ghost"
+                            on:click=move |_| {
+                                set_action_error.set(None);
+                                wasm_bindgen_futures::spawn_local(async {
+                                    let _ = tauri_bridge::invoke_empty::<()>("cancel_dictation").await;
+                                });
+                            }
+                        >
+                            <IconClose size=13 />
+                        </button>
+                    </div>
+                })
+            }}
 
             <Show when=move || !state.get().active_model_ready>
                 <div class="card model-alert-banner">
@@ -164,12 +280,15 @@ pub fn HubHomeView(
                     </div>
                 </div>
                 <div style="display:flex;gap:8px;align-items:center;">
-                    <span class="mono-badge">"Alt+Win+M"</span>
+                    <span class="mono-badge desktop-only">"Alt+Win+M"</span>
                     <button
                         class="btn btn-teal"
                         on:click=move |_| {
-                            wasm_bindgen_futures::spawn_local(async {
-                                let _ = tauri_bridge::invoke_empty::<()>("start_meeting_recording").await;
+                            set_action_error.set(None);
+                            wasm_bindgen_futures::spawn_local(async move {
+                                if let Err(err) = tauri_bridge::invoke_empty::<()>("start_meeting_recording").await {
+                                    set_action_error.set(Some(err));
+                                }
                             });
                             on_navigate.run("notetaker");
                         }

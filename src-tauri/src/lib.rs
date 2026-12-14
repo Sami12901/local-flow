@@ -108,6 +108,21 @@ fn load_prefs_from_disk(path: &PathBuf) -> UserPrefs {
 // Dictation Pipeline
 // -----------------------------------------------------------------------------
 
+fn ensure_android_mic_permission() -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let perm = local_flow_platform::android::query_android_permission_status();
+        if !perm.mic {
+            let _ = local_flow_platform::android::request_android_permissions();
+            return Err(
+                "Microphone permission is required — tap Allow in the prompt, then tap Speak again."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn start_dictation_internal(
     app: &AppHandle,
     ctrl: &AppController,
@@ -150,8 +165,26 @@ async fn start_dictation_internal(
         return Err(msg);
     }
 
+    if let Err(msg) = ensure_android_mic_permission() {
+        if let Ok(mut guard) = ctrl.shared.lock() {
+            guard.dictation_phase = DictationPhase::Error(msg.clone());
+        }
+        ctrl.broadcast_state(app);
+        return Err(msg);
+    }
+
     let ctx = ctrl.platform.detect_active_context();
-    let session = RecordingSession::start(device_id.as_deref()).map_err(|e| e.to_string())?;
+    let session = match RecordingSession::start(device_id.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = e.to_string();
+            if let Ok(mut guard) = ctrl.shared.lock() {
+                guard.dictation_phase = DictationPhase::Error(msg.clone());
+            }
+            ctrl.broadcast_state(app);
+            return Err(msg);
+        }
+    };
 
     if let Ok(mut rec) = ctrl.recording.lock() {
         *rec = Some(session);
@@ -638,6 +671,7 @@ fn start_meeting_recording(
     folder_id: Option<String>,
     title: Option<String>,
 ) -> Result<(), String> {
+    ensure_android_mic_permission()?;
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
     let device_id = prefs.override_audio_device_id.clone();
     let capture_source = source.unwrap_or(prefs.notetaker_capture_source);
@@ -1359,6 +1393,18 @@ fn set_android_overlay_bubble(enabled: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn take_android_pending_action() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        local_flow_platform::android::take_pending_android_action()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+#[tauri::command]
 fn open_models_folder(ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
     let dir = ctrl.models_dir.clone();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -2005,6 +2051,7 @@ pub fn run() {
             request_android_runtime_permissions,
             open_android_permission_settings,
             set_android_overlay_bubble,
+            take_android_pending_action,
             export_backup_zip,
             import_backup_zip,
             list_notifications,

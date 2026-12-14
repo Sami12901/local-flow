@@ -179,6 +179,7 @@ class OverlayBubbleService : Service(), SensorEventListener {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (isSnoozed) return@setOnTouchListener true
                     lp.x = startX - (event.rawX - touchX).toInt()
                     lp.y = startY + (event.rawY - touchY).toInt()
                     windowManager.updateViewLayout(container, lp)

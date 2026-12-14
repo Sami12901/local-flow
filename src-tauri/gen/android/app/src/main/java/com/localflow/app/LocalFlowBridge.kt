@@ -42,6 +42,17 @@ object LocalFlowBridge {
     external fun nativeTakePendingPaste(): String
 
     @JvmStatic
+    external fun nativeQueueAction(action: String)
+
+    @JvmStatic
+    fun dispatchAction(action: String) {
+        try {
+            nativeQueueAction(action)
+        } catch (_: UnsatisfiedLinkError) {
+        }
+    }
+
+    @JvmStatic
     fun requestRuntimePermissions() {
         val act = activityRef?.get() ?: return
         act.runOnUiThread {

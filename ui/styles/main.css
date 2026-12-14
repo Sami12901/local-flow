@@ -339,6 +339,8 @@ html.overlay-html {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-card);
   padding: 20px 22px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
 .card-stone {
@@ -346,13 +348,15 @@ html.overlay-html {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-card);
   padding: 20px 22px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 .card-teal {
-  background: var(--accent-teal);
+  background: linear-gradient(155deg, var(--accent-teal), #033f32);
   color: #FDFBF2;
   border-radius: var(--radius-card);
   padding: 20px 24px;
+  box-shadow: 0 6px 18px rgba(5, 77, 61, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.16);
 }
 
 .grid-3 {
@@ -557,6 +561,91 @@ html.overlay-html {
   display: none;
 }
 
+.mobile-brand {
+  display: none;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.mobile-brand-name {
+  font-family: var(--font-display);
+  font-size: 1.2rem;
+  font-weight: 400;
+}
+
+.header-model-pill {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-voice-hero {
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 22px 18px;
+  background: radial-gradient(circle at top center, rgba(232, 213, 255, 0.12), transparent 70%), var(--bg-card-soft);
+}
+
+.mobile-speak-orb {
+  width: 76px;
+  height: 76px;
+  border-radius: 50%;
+  border: 2px solid rgba(232, 213, 255, 0.55);
+  background: linear-gradient(180deg, rgba(24, 26, 28, 0.96), rgba(13, 14, 15, 0.98));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28), 0 0 0 6px rgba(232, 213, 255, 0.12);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: transform 0.14s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+}
+
+.mobile-speak-orb:active {
+  transform: scale(0.95);
+}
+
+.mobile-speak-orb.is-live {
+  border-color: #ef4444;
+  box-shadow: 0 8px 24px rgba(239, 68, 68, 0.35), 0 0 0 10px rgba(239, 68, 68, 0.16);
+}
+
+.mobile-speak-orb.is-busy {
+  border-color: #158062;
+  box-shadow: 0 8px 24px rgba(21, 128, 98, 0.32), 0 0 0 8px rgba(21, 128, 98, 0.16);
+}
+
+.live-voice-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  border-color: rgba(216, 180, 254, 0.45);
+}
+
+.voice-eq-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 26px;
+}
+
+.voice-eq-bar {
+  width: 3px;
+  min-height: 4px;
+  border-radius: 99px;
+  background: linear-gradient(180deg, var(--accent-lilac), var(--accent-teal));
+  transition: height 0.08s ease;
+}
+
+.error-banner {
+  border-color: rgba(185, 28, 28, 0.48);
+  background: rgba(185, 28, 28, 0.07);
+}
+
 .btn-icon {
   display: inline-flex;
   align-items: center;
@@ -628,14 +717,54 @@ html.overlay-html {
 }
 
 @media (max-width: 760px) {
-  .sidebar {
+  .sidebar,
+  .sidebar-toggle-btn,
+  .desktop-only {
+    display: none !important;
+  }
+  .mobile-brand {
+    display: inline-flex;
+  }
+  .mobile-voice-hero {
+    display: flex;
+  }
+  .top-header {
+    height: auto;
+    min-height: 54px;
+    padding: calc(8px + env(safe-area-inset-top, 0px)) 12px 8px;
+    gap: 8px;
+  }
+  .header-model-pill {
+    max-width: 132px;
+    font-size: 0.7rem;
+  }
+  .btn-theme-label {
     display: none;
   }
-  .grid-3, .grid-4, .grid-2 {
+  .display-title {
+    font-size: 1.65rem;
+  }
+  .grid-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .grid-3 > .card,
+  .grid-3 > .card-teal {
+    padding: 12px 10px;
+    border-radius: 14px;
+  }
+  .grid-3 .stat-value {
+    font-size: 1.35rem;
+  }
+  .grid-3 .stat-label {
+    font-size: 0.65rem;
+    letter-spacing: 0.03em;
+  }
+  .grid-4, .grid-2 {
     grid-template-columns: 1fr;
   }
   .page-scroll {
-    padding: 16px 16px 84px;
+    padding: 14px 14px calc(84px + env(safe-area-inset-bottom, 0px));
   }
   .mobile-nav {
     display: flex;
@@ -643,7 +772,8 @@ html.overlay-html {
     bottom: 0;
     left: 0;
     right: 0;
-    height: 64px;
+    height: calc(64px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
     background: var(--bg-sidebar);
     border-top: 1px solid var(--border-subtle);
     justify-content: space-around;

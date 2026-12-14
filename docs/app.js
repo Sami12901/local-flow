@@ -556,7 +556,7 @@
   // ---------------------------------------------------------------------------
   // Set `window.LOCAL_FLOW_API_BASE = 'https://local-flow-api.<your-subdomain>.workers.dev'`
   // (or deploy `cloudflare-worker/` and paste your Worker URL below).
-  var rawApiBase = (window.LOCAL_FLOW_API_BASE || '').replace(/\/+$/, '');
+  var rawApiBase = (window.LOCAL_FLOW_API_BASE || 'https://local-flow-api.sami12901.workers.dev').replace(/\/+$/, '');
   var API_BASE = /^https:\/\/[a-z0-9.-]+$/i.test(rawApiBase) ? rawApiBase : '';
   var DEVICE_ID_KEY = 'lf_device_token_v1';
   var REVIEW_LOCK_KEY = 'lf_review_submitted_v1';

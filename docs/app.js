@@ -7,8 +7,35 @@
 
   var FALLBACK_RELEASES = [
     {
+      tag_name: 'v0.2.3',
+      name: 'Local Flow v0.2.3 — Video-to-Note & Multi-AI Hub',
+      published_at: '2026-12-14T14:00:00Z',
+      html_url: 'https://github.com/' + REPO + '/releases/tag/v0.2.3',
+      body:
+        '### New Features\n' +
+        '- **Video-to-Note & System Audio Capture**: Capture live playback sound from playing videos (WASAPI loopback + mic mixer) or import MP4/MKV/WebM/MP3/WAV files to generate timestamped transcripts and structured AI notes.\n' +
+        '- **Multi-AI PC Support & Local Summarization**: Run local GGUF models (Qwen 2.5 0.5B/1.5B/3B, Llama 3.2) offline via auto-bootstrapped llama-cli, scan local Ollama models, and save/switch multiple AI profiles on PC.\n' +
+        '### Bug Fixes & Website Polish\n' +
+        '- **Notetaker & Offline Summarizer Fixes**: Replaced static summary caching with live reactive updates, added responsive layout, and built a real TF/cue extractive offline summarizer.\n' +
+        '- **Website Layout Fixes**: Fixed download button vertical padding, mobile header overflow clipping, tablet nav wrapping, italic descender underline spacing, and release bullet formatting.',
+      assets: [
+        {
+          name: 'Local.Flow_0.2.3_x64-setup.exe',
+          size: 10500000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+        {
+          name: 'local-flow-android.apk',
+          size: 59000000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+      ],
+    },
+    {
       tag_name: 'v0.2.2',
-      name: 'Local Flow v0.2.2',
+      name: 'Local Flow v0.2.2 — Shortcut Customizer & Global Hotkeys',
       published_at: '2026-12-14T13:04:00Z',
       html_url: 'https://github.com/' + REPO + '/releases/tag/v0.2.2',
       body:
@@ -21,13 +48,13 @@
           name: 'Local.Flow_0.2.2_x64-setup.exe',
           size: 9195000,
           download_count: 0,
-          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+          browser_download_url: 'https://github.com/' + REPO + '/releases/tag/v0.2.2',
         },
         {
           name: 'local-flow-android.apk',
           size: 59000000,
           download_count: 0,
-          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+          browser_download_url: 'https://github.com/' + REPO + '/releases/tag/v0.2.2',
         },
       ],
     },
@@ -111,11 +138,11 @@
       clean: 'Hi Sarah — I\'ve attached the updated timeline. Let me know if Tuesday works for a quick review.',
     },
     notetaker: {
-      caption: 'Bot-Free Meeting Notetaker (No bot joins your call)',
-      engine: 'System + Mic',
-      bar: 'Recording 04:18',
-      raw: '"[You]: Let\'s ship v0.2.2 Android APK and auto-updating site today."',
-      clean: 'Decisions Made: Ship signed dual-ABI v0.2.2 Android APK and publish GitHub Pages portal.',
+      caption: 'Video-to-Note & Bot-Free Notetaker (System Audio + MP4 Import)',
+      engine: 'Multi-AI Local',
+      bar: 'Listening System',
+      raw: '"[Video 01:14]: Let\'s migrate audio decoding to pure Rust symphonia and ship v0.2.3."',
+      clean: 'Key Takeaways: Extracted video audio track -> Action Item: Ship v0.2.3 PC & Android APK.',
     },
     scratchpad: {
       caption: '5-Tab Scratchpad with AI Transforms & Version History',
@@ -278,31 +305,72 @@
     }
   }
 
+  function trimClean(text, maxLen) {
+    var clean = (text || '').replace(/\s+/g, ' ').trim();
+    if (clean.length <= maxLen) return clean;
+    var cut = clean.slice(0, maxLen);
+    var lastSpace = cut.lastIndexOf(' ');
+    if (lastSpace > Math.floor(maxLen * 0.55)) {
+      cut = cut.slice(0, lastSpace);
+    }
+    return cut.replace(/[.,;:\-–—]+$/, '') + '…';
+  }
+
+  function stripMdInline(line) {
+    return (line || '')
+      .replace(/\\n/g, ' ')
+      .replace(/\*\*(.+?)\*\*/g, '$1')
+      .replace(/__(.+?)__/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/\\+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
   function parseReleaseBullets(body) {
-    var lines = (body || '').split(/\r?\n/);
+    var normalized = (body || '').replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n');
+    var lines = normalized.split(/\r?\n/);
     var items = [];
     var sectionKind = 'update';
+    var skipDownloadsSection = false;
     lines.forEach(function (raw) {
       var line = raw.trim();
       if (!line) return;
       if (/^#+\s*/.test(line)) {
         var h = line.toLowerCase();
+        skipDownloadsSection = h.indexOf('download') !== -1 || h.indexOf('sha256') !== -1 || h.indexOf('checksum') !== -1;
         if (h.indexOf('fix') !== -1 || h.indexOf('bug') !== -1) sectionKind = 'fix';
-        else if (h.indexOf('feature') !== -1 || h.indexOf('new') !== -1 || h.indexOf('improv') !== -1) sectionKind = 'feature';
+        else if (h.indexOf('feature') !== -1 || h.indexOf('new') !== -1 || h.indexOf('improv') !== -1 || h.indexOf('initial') !== -1) sectionKind = 'feature';
         else sectionKind = 'update';
         return;
       }
+      if (skipDownloadsSection) return;
       if (/^[-*]\s+/.test(line)) {
-        var text = line.replace(/^[-*]\s+/, '').replace(/\*\*/g, '').replace(/`/g, '');
+        var text = stripMdInline(line.replace(/^[-*]\s+/, ''));
+        if (!text) return;
+        // Skip duplicate raw binary file listings already rendered as footer asset badges
+        if (/\.(exe|msi|apk|appimage|deb|zip)\b/i.test(text) && /^(windows|android|linux)\b/i.test(text)) {
+          return;
+        }
         var low = text.toLowerCase();
         var kind = sectionKind;
-        if (/\b(fix|fixed|crash|resolv|broken|prevent|stuck)\b/.test(low)) kind = 'fix';
-        else if (/\b(add|added|new|interactive|upgrade|built-in|support)\b/.test(low)) kind = 'feature';
-        items.push({ kind: kind, text: text });
+        if (/\b(fix|fixed|crash|resolv|broken|prevent|stuck|overflow|clipping)\b/.test(low)) kind = 'fix';
+        else if (/\b(add|added|new|interactive|upgrade|built-in|support|video|multi-ai)\b/.test(low)) kind = 'feature';
+        items.push({ kind: kind, text: trimClean(text, 220) });
       }
     });
-    if (items.length === 0 && body) {
-      items.push({ kind: 'update', text: body.replace(/[#*`]/g, '').trim().slice(0, 260) });
+    if (items.length === 0 && normalized) {
+      var para = normalized
+        .split('\n')
+        .map(stripMdInline)
+        .filter(function (s) {
+          return s && !/^downloads$/i.test(s) && !/^#/.test(s) && !/\.(exe|msi|apk|zip)$/i.test(s);
+        })
+        .join(' ');
+      if (para) {
+        items.push({ kind: 'update', text: trimClean(para, 220) });
+      }
     }
     return items;
   }

@@ -2,8 +2,9 @@ use crate::components::hub_models::ModelManager;
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{
-    default_shortcuts, AsrProviderConfig, DockEdge, LlmProviderConfig, LocalDataPolicy,
-    SharedAppState, ShortcutAction, ShortcutEntry, ThemeMode, UserPrefs,
+    default_shortcuts, AiModelProfile, AiProfileRole, AsrProviderConfig, DockEdge,
+    LlmProviderConfig, LocalDataPolicy, SharedAppState, ShortcutAction, ShortcutEntry, ThemeMode,
+    UserPrefs,
 };
 use serde::Serialize;
 
@@ -20,6 +21,31 @@ struct BackupPathArg {
 #[derive(Serialize)]
 struct PauseShortcutArg {
     paused: bool,
+}
+
+#[derive(Serialize)]
+struct OllamaDiscoverArg {
+    endpoint: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TestAiArg {
+    provider: LlmProviderConfig,
+}
+
+fn describe_llm(p: &LlmProviderConfig) -> String {
+    match p {
+        LlmProviderConfig::DeterministicOnly => "Offline Extractive & Deterministic".to_string(),
+        LlmProviderConfig::LocalLlamaCpp { model_id } => format!("Local GGUF · {model_id}"),
+        LlmProviderConfig::LocalOllama { model, .. } => format!("Ollama · {model}"),
+        LlmProviderConfig::ByokOpenAiCompatible {
+            provider_name,
+            model,
+            ..
+        } => format!("{provider_name} · {model}"),
+        LlmProviderConfig::ByokGemini { model, .. } => format!("Gemini · {model}"),
+        LlmProviderConfig::ByokAnthropic { model, .. } => format!("Claude · {model}"),
+    }
 }
 
 fn action_title(action: ShortcutAction) -> &'static str {
@@ -130,8 +156,42 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
         signal("https://api.groq.com/openai/v1".to_string());
     let (byok_llm_model, set_byok_llm_model) = signal("llama-3.3-70b-versatile".to_string());
     let (byok_llm_key, set_byok_llm_key) = signal(String::new());
+    let (ai_kind, set_ai_kind) = signal("local_gguf".to_string());
+    let (ai_profile_name, set_ai_profile_name) = signal("Custom AI Profile".to_string());
+    let (ai_local_model_id, set_ai_local_model_id) = signal("qwen2.5-1.5b-instruct-q4".to_string());
+    let (ai_provider_label, set_ai_provider_label) = signal("Groq".to_string());
+    let (ai_profile_role, set_ai_profile_role) = signal(AiProfileRole::General);
+    let (ollama_models, set_ollama_models) = signal::<Vec<String>>(Vec::new());
+    let (ai_test_status, set_ai_test_status) = signal::<Option<String>>(None);
     let (recording_action, set_recording_action) = signal::<Option<ShortcutAction>>(None);
     let (pending_keys, set_pending_keys) = signal::<Vec<String>>(Vec::new());
+
+    let build_draft_provider = move || -> LlmProviderConfig {
+        match ai_kind.get().as_str() {
+            "local_gguf" => LlmProviderConfig::LocalLlamaCpp {
+                model_id: ai_local_model_id.get(),
+            },
+            "ollama" => LlmProviderConfig::LocalOllama {
+                endpoint: byok_llm_endpoint.get(),
+                model: byok_llm_model.get(),
+            },
+            "gemini" => LlmProviderConfig::ByokGemini {
+                model: byok_llm_model.get(),
+                api_key: byok_llm_key.get(),
+            },
+            "anthropic" => LlmProviderConfig::ByokAnthropic {
+                model: byok_llm_model.get(),
+                api_key: byok_llm_key.get(),
+            },
+            "deterministic" => LlmProviderConfig::DeterministicOnly,
+            _ => LlmProviderConfig::ByokOpenAiCompatible {
+                provider_name: ai_provider_label.get(),
+                endpoint: byok_llm_endpoint.get(),
+                model: byok_llm_model.get(),
+                api_key: byok_llm_key.get(),
+            },
+        }
+    };
 
     let set_hook_paused = move |paused: bool| {
         wasm_bindgen_futures::spawn_local(async move {
@@ -440,47 +500,334 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                             </button>
                         </div>
 
-                        <div class="card" style="display:flex;flex-direction:column;gap:10px;">
-                            <div style="font-weight:600;">"LLM Provider for Transforms, Command Mode & Summaries"</div>
-                            <div class="grid-3">
-                                <input class="input" placeholder="Endpoint (or Ollama)" prop:value=byok_llm_endpoint on:input=move |e| set_byok_llm_endpoint.set(event_target_value(&e)) />
-                                <input class="input" placeholder="Model" prop:value=byok_llm_model on:input=move |e| set_byok_llm_model.set(event_target_value(&e)) />
-                                <input class="input" type="password" placeholder="API Key (optional for Ollama)" prop:value=byok_llm_key on:input=move |e| set_byok_llm_key.set(event_target_value(&e)) />
+                        // Multi-AI & Model Switcher Card for PC
+                        <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+                            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+                                <div>
+                                    <div style="font-weight:600;font-size:1.02rem;">"Multi-AI Engines & Model Switcher (PC)"</div>
+                                    <div style="font-size:0.83rem;color:var(--ink-muted);">
+                                        "Save & switch between multiple local GGUF models, Ollama models, Groq, OpenAI, Gemini, or Claude."
+                                    </div>
+                                </div>
                             </div>
-                            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                                <button
-                                    class="btn btn-sm"
-                                    on:click=move |_| {
-                                        let mut p = state.get().prefs;
-                                        p.llm_provider = LlmProviderConfig::DeterministicOnly;
-                                        save_prefs(p);
-                                    }
-                                >"Deterministic Offline Only"</button>
-                                <button
-                                    class="btn btn-sm"
-                                    on:click=move |_| {
-                                        let mut p = state.get().prefs;
-                                        p.llm_provider = LlmProviderConfig::LocalOllama {
-                                            endpoint: "http://localhost:11434".into(),
-                                            model: "qwen2.5:3b".into(),
+
+                            <div class="grid-2">
+                                <div class="card-stone" style="padding:10px 14px;">
+                                    <div class="stat-label">"Active Default AI (Transforms & Chat)"</div>
+                                    <div style="font-weight:600;margin-top:4px;">
+                                        {move || describe_llm(state.get().prefs.effective_general_provider())}
+                                    </div>
+                                </div>
+                                <div class="card-stone" style="padding:10px 14px;">
+                                    <div class="stat-label">"Notetaker Auto-Summarizer AI"</div>
+                                    <div style="font-weight:600;margin-top:4px;">
+                                        {move || describe_llm(state.get().prefs.effective_summarizer_provider())}
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div style="display:flex;flex-direction:column;gap:8px;">
+                                <div class="stat-label">"Saved AI Profiles"</div>
+                                <For
+                                    each=move || state.get().prefs.ai_profiles
+                                    key=|p| p.id.clone()
+                                    children=move |prof| {
+                                        let pid_def = prof.id.clone();
+                                        let pid_sum = prof.id.clone();
+                                        let pid_del = prof.id.clone();
+                                        let pid_act = prof.id.clone();
+                                        let pid_issum = prof.id.clone();
+                                        let prov_test = prof.provider.clone();
+                                        let prov_desc = describe_llm(&prof.provider);
+                                        let prov_def = prof.provider.clone();
+                                        let role_label = match prof.role {
+                                            AiProfileRole::General => "General",
+                                            AiProfileRole::Summarizer => "Summarizer",
+                                            AiProfileRole::FastTransform => "Fast",
                                         };
-                                        save_prefs(p);
+                                        view! {
+                                            <div class="history-row" style="padding:10px 14px;gap:10px;flex-wrap:wrap;">
+                                                <div style="min-width:0;flex:1;">
+                                                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                                        <span style="font-weight:600;">{prof.name.clone()}</span>
+                                                        <span class="mono-badge">{role_label}</span>
+                                                        {move || {
+                                                            let p = state.get().prefs;
+                                                            if p.active_ai_profile_id.as_deref() == Some(&pid_act) {
+                                                                view! { <span class="mono-badge" style="background:var(--accent-teal);color:#fdfbf2;">"Default"</span> }.into_any()
+                                                            } else {
+                                                                view! { <span/> }.into_any()
+                                                            }
+                                                        }}
+                                                        {move || {
+                                                            let p = state.get().prefs;
+                                                            if p.summarizer_ai_profile_id.as_deref() == Some(&pid_issum) {
+                                                                view! { <span class="mono-badge" style="background:var(--accent-lilac);color:#161714;">"Summarizer"</span> }.into_any()
+                                                            } else {
+                                                                view! { <span/> }.into_any()
+                                                            }
+                                                        }}
+                                                    </div>
+                                                    <div style="font-size:0.78rem;color:var(--ink-muted);margin-top:2px;">{prov_desc}</div>
+                                                </div>
+                                                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                                                    <button
+                                                        class="btn btn-sm btn-teal"
+                                                        on:click=move |_| {
+                                                            let mut p = state.get().prefs;
+                                                            p.active_ai_profile_id = Some(pid_def.clone());
+                                                            p.llm_provider = prov_def.clone();
+                                                            save_prefs(p);
+                                                            set_ai_test_status.set(Some("Activated as Default AI engine.".into()));
+                                                        }
+                                                    >"Use Default"</button>
+                                                    <button
+                                                        class="btn btn-sm btn-lilac"
+                                                        on:click=move |_| {
+                                                            let mut p = state.get().prefs;
+                                                            p.summarizer_ai_profile_id = Some(pid_sum.clone());
+                                                            save_prefs(p);
+                                                            set_ai_test_status.set(Some("Assigned to Notetaker Summarizer.".into()));
+                                                        }
+                                                    >"Set Summarizer"</button>
+                                                    <button
+                                                        class="btn btn-sm"
+                                                        on:click=move |_| {
+                                                            let prov = prov_test.clone();
+                                                            set_ai_test_status.set(Some("Testing model connection…".into()));
+                                                            wasm_bindgen_futures::spawn_local(async move {
+                                                                match tauri_bridge::invoke::<_, String>(
+                                                                    "test_ai_provider",
+                                                                    &TestAiArg { provider: prov },
+                                                                ).await {
+                                                                    Ok(msg) => set_ai_test_status.set(Some(msg)),
+                                                                    Err(err) => set_ai_test_status.set(Some(format!("Test failed: {err}"))),
+                                                                }
+                                                            });
+                                                        }
+                                                    >"Test"</button>
+                                                    <button
+                                                        class="btn btn-sm btn-ghost"
+                                                        on:click=move |_| {
+                                                            let mut p = state.get().prefs;
+                                                            p.ai_profiles.retain(|x| x.id != pid_del);
+                                                            if p.active_ai_profile_id.as_deref() == Some(&pid_del) {
+                                                                p.active_ai_profile_id = None;
+                                                            }
+                                                            if p.summarizer_ai_profile_id.as_deref() == Some(&pid_del) {
+                                                                p.summarizer_ai_profile_id = None;
+                                                            }
+                                                            save_prefs(p);
+                                                        }
+                                                    >"Remove"</button>
+                                                </div>
+                                            </div>
+                                        }
                                     }
-                                >"Local Ollama (qwen2.5:3b)"</button>
+                                />
+                            </div>
+
+                            <hr style="border:none;border-top:1px solid var(--border-subtle);width:100%;" />
+
+                            <div style="font-weight:600;">"Add or Switch AI Engine"</div>
+                            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                                <button class=move || if ai_kind.get() == "local_gguf" { "seg-btn active" } else { "seg-btn" } on:click=move |_| {
+                                    set_ai_kind.set("local_gguf".into());
+                                    set_ai_profile_name.set("Local GGUF Model".into());
+                                }>"Local GGUF (Offline)"</button>
+                                <button class=move || if ai_kind.get() == "ollama" { "seg-btn active" } else { "seg-btn" } on:click=move |_| {
+                                    set_ai_kind.set("ollama".into());
+                                    set_byok_llm_endpoint.set("http://127.0.0.1:11434".into());
+                                    set_byok_llm_model.set("qwen2.5:3b".into());
+                                    set_ai_profile_name.set("Ollama Local".into());
+                                }>"Ollama"</button>
+                                <button class=move || if ai_kind.get() == "openai_compat" && ai_provider_label.get() == "Groq" { "seg-btn active" } else { "seg-btn" } on:click=move |_| {
+                                    set_ai_kind.set("openai_compat".into());
+                                    set_ai_provider_label.set("Groq".into());
+                                    set_byok_llm_endpoint.set("https://api.groq.com/openai/v1".into());
+                                    set_byok_llm_model.set("llama-3.3-70b-versatile".into());
+                                    set_ai_profile_name.set("Groq Llama 3.3 70B".into());
+                                }>"Groq"</button>
+                                <button class=move || if ai_kind.get() == "openai_compat" && ai_provider_label.get() == "OpenAI" { "seg-btn active" } else { "seg-btn" } on:click=move |_| {
+                                    set_ai_kind.set("openai_compat".into());
+                                    set_ai_provider_label.set("OpenAI".into());
+                                    set_byok_llm_endpoint.set("https://api.openai.com/v1".into());
+                                    set_byok_llm_model.set("gpt-4o-mini".into());
+                                    set_ai_profile_name.set("OpenAI GPT-4o mini".into());
+                                }>"OpenAI"</button>
+                                <button class=move || if ai_kind.get() == "openai_compat" && ai_provider_label.get() == "OpenRouter" { "seg-btn active" } else { "seg-btn" } on:click=move |_| {
+                                    set_ai_kind.set("openai_compat".into());
+                                    set_ai_provider_label.set("OpenRouter".into());
+                                    set_byok_llm_endpoint.set("https://openrouter.ai/api/v1".into());
+                                    set_byok_llm_model.set("qwen/qwen-2.5-72b-instruct".into());
+                                    set_ai_profile_name.set("OpenRouter Multi-Model".into());
+                                }>"OpenRouter"</button>
+                                <button class=move || if ai_kind.get() == "gemini" { "seg-btn active" } else { "seg-btn" } on:click=move |_| {
+                                    set_ai_kind.set("gemini".into());
+                                    set_byok_llm_model.set("gemini-2.5-flash".into());
+                                    set_ai_profile_name.set("Google Gemini Flash".into());
+                                }>"Gemini"</button>
+                                <button class=move || if ai_kind.get() == "anthropic" { "seg-btn active" } else { "seg-btn" } on:click=move |_| {
+                                    set_ai_kind.set("anthropic".into());
+                                    set_byok_llm_model.set("claude-3-5-sonnet-latest".into());
+                                    set_ai_profile_name.set("Anthropic Claude".into());
+                                }>"Claude"</button>
+                                <button class=move || if ai_kind.get() == "deterministic" { "seg-btn active" } else { "seg-btn" } on:click=move |_| {
+                                    set_ai_kind.set("deterministic".into());
+                                    set_ai_profile_name.set("Offline Smart Extractive".into());
+                                }>"Offline Extractive"</button>
+                            </div>
+
+                            <div class="grid-3">
+                                <input class="input" placeholder="Profile display name" prop:value=ai_profile_name on:input=move |e| set_ai_profile_name.set(event_target_value(&e)) />
+                                {move || match ai_kind.get().as_str() {
+                                    "local_gguf" => view! {
+                                        <select class="select" prop:value=ai_local_model_id on:change=move |e| set_ai_local_model_id.set(event_target_value(&e))>
+                                            <option value="qwen2.5-0.5b-instruct-q4">"Qwen 2.5 0.5B Instruct (469 MB · Fast)"</option>
+                                            <option value="qwen2.5-1.5b-instruct-q4">"Qwen 2.5 1.5B Instruct (986 MB · Balanced)"</option>
+                                            <option value="llama3.2-1b-instruct-q4">"Llama 3.2 1B Instruct (770 MB)"</option>
+                                            <option value="qwen2.5-3b-instruct-q4">"Qwen 2.5 3B Instruct (2.0 GB · Pro)"</option>
+                                            <option value="llama3.2-3b-instruct-q4">"Llama 3.2 3B Instruct (1.9 GB · Pro)"</option>
+                                        </select>
+                                    }.into_any(),
+                                    _ => view! {
+                                        <input class="input" placeholder="Model ID" prop:value=byok_llm_model on:input=move |e| set_byok_llm_model.set(event_target_value(&e)) />
+                                    }.into_any(),
+                                }}
+                                <select
+                                    class="select"
+                                    on:change=move |e| {
+                                        let r = match event_target_value(&e).as_str() {
+                                            "summarizer" => AiProfileRole::Summarizer,
+                                            "fast" => AiProfileRole::FastTransform,
+                                            _ => AiProfileRole::General,
+                                        };
+                                        set_ai_profile_role.set(r);
+                                    }
+                                >
+                                    <option value="general">"Role: General"</option>
+                                    <option value="summarizer">"Role: Summarizer"</option>
+                                    <option value="fast">"Role: Fast Transform"</option>
+                                </select>
+                            </div>
+
+                            <Show when=move || matches!(ai_kind.get().as_str(), "ollama" | "openai_compat" | "gemini" | "anthropic")>
+                                <div class="grid-2">
+                                    <Show when=move || matches!(ai_kind.get().as_str(), "ollama" | "openai_compat")>
+                                        <input class="input" placeholder="Endpoint URL" prop:value=byok_llm_endpoint on:input=move |e| set_byok_llm_endpoint.set(event_target_value(&e)) />
+                                    </Show>
+                                    <Show when=move || ai_kind.get() != "ollama">
+                                        <input class="input" type="password" placeholder="API Key (stored locally)" prop:value=byok_llm_key on:input=move |e| set_byok_llm_key.set(event_target_value(&e)) />
+                                    </Show>
+                                </div>
+                            </Show>
+
+                            <Show when=move || ai_kind.get() == "ollama">
+                                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                                    <button
+                                        class="btn btn-sm"
+                                        on:click=move |_| {
+                                            let ep = byok_llm_endpoint.get();
+                                            set_ai_test_status.set(Some("Scanning local Ollama models…".into()));
+                                            wasm_bindgen_futures::spawn_local(async move {
+                                                match tauri_bridge::invoke::<_, Vec<String>>(
+                                                    "discover_ollama_models_cmd",
+                                                    &OllamaDiscoverArg { endpoint: Some(ep) },
+                                                ).await {
+                                                    Ok(list) => {
+                                                        set_ai_test_status.set(Some(format!("Found {} installed Ollama model(s).", list.len())));
+                                                        set_ollama_models.set(list);
+                                                    }
+                                                    Err(err) => set_ai_test_status.set(Some(err)),
+                                                }
+                                            });
+                                        }
+                                    >"Scan Installed Ollama Models"</button>
+                                    {move || ollama_models.get().into_iter().map(|m| {
+                                        let m_pick = m.clone();
+                                        view! {
+                                            <button
+                                                class="btn btn-sm btn-ghost"
+                                                on:click=move |_| {
+                                                    set_byok_llm_model.set(m_pick.clone());
+                                                    set_ai_profile_name.set(format!("Ollama ({})", m_pick));
+                                                }
+                                            >{m}</button>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                            </Show>
+
+                            <div style="display:flex;gap:8px;flex-wrap:wrap;">
                                 <button
                                     class="btn btn-sm btn-lilac"
                                     on:click=move |_| {
+                                        let prov = build_draft_provider();
+                                        let name = ai_profile_name.get();
+                                        let slug = format!("prof-{}", name.to_lowercase().replace(' ', "-"));
                                         let mut p = state.get().prefs;
-                                        p.llm_provider = LlmProviderConfig::ByokOpenAiCompatible {
-                                            provider_name: "BYOK LLM".into(),
-                                            endpoint: byok_llm_endpoint.get(),
-                                            model: byok_llm_model.get(),
-                                            api_key: byok_llm_key.get(),
+                                        let entry = AiModelProfile {
+                                            id: slug.clone(),
+                                            name,
+                                            provider: prov.clone(),
+                                            role: ai_profile_role.get(),
                                         };
+                                        if let Some(ex) = p.ai_profiles.iter_mut().find(|x| x.id == slug) {
+                                            *ex = entry;
+                                        } else {
+                                            p.ai_profiles.push(entry);
+                                        }
+                                        p.active_ai_profile_id = Some(slug);
+                                        p.llm_provider = prov;
                                         save_prefs(p);
+                                        set_ai_test_status.set(Some("Saved profile & activated as Default AI!".into()));
                                     }
-                                >"Activate BYOK LLM"</button>
+                                >"Save Profile & Set Default"</button>
+                                <button
+                                    class="btn btn-sm btn-teal"
+                                    on:click=move |_| {
+                                        let prov = build_draft_provider();
+                                        let name = ai_profile_name.get();
+                                        let slug = format!("prof-{}", name.to_lowercase().replace(' ', "-"));
+                                        let mut p = state.get().prefs;
+                                        let entry = AiModelProfile {
+                                            id: slug.clone(),
+                                            name,
+                                            provider: prov,
+                                            role: AiProfileRole::Summarizer,
+                                        };
+                                        if let Some(ex) = p.ai_profiles.iter_mut().find(|x| x.id == slug) {
+                                            *ex = entry;
+                                        } else {
+                                            p.ai_profiles.push(entry);
+                                        }
+                                        p.summarizer_ai_profile_id = Some(slug);
+                                        save_prefs(p);
+                                        set_ai_test_status.set(Some("Saved profile & assigned to Notetaker Summarizer!".into()));
+                                    }
+                                >"Save & Set Summarizer"</button>
+                                <button
+                                    class="btn btn-sm"
+                                    on:click=move |_| {
+                                        let prov = build_draft_provider();
+                                        set_ai_test_status.set(Some("Testing AI connection…".into()));
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            match tauri_bridge::invoke::<_, String>(
+                                                "test_ai_provider",
+                                                &TestAiArg { provider: prov },
+                                            ).await {
+                                                Ok(msg) => set_ai_test_status.set(Some(msg)),
+                                                Err(err) => set_ai_test_status.set(Some(format!("Error: {err}"))),
+                                            }
+                                        });
+                                    }
+                                >"Test Engine"</button>
                             </div>
+                            <Show when=move || ai_test_status.get().is_some()>
+                                <div class="card-stone" style="font-size:0.84rem;padding:8px 12px;">
+                                    {move || ai_test_status.get().unwrap_or_default()}
+                                </div>
+                            </Show>
                         </div>
                     </div>
                 }.into_any(),

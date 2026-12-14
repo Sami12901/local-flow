@@ -1,15 +1,17 @@
 use chrono::Utc;
 use local_flow_asr::{
     builtin_model_catalog, delete_model, download_model_resumable, transcribe_audio,
+    transcribe_long_audio_chunked,
 };
 use local_flow_audio::{
-    encode_wav_16k, estimate_speech_duration_secs, play_chime_async, ChimeKind, RecordingSession,
+    decode_media_bytes_to_mono_16k, decode_media_to_mono_16k, encode_wav_16k,
+    estimate_speech_duration_secs, play_chime_async, ChimeKind, RecordingSession,
 };
 use local_flow_core::{
     ActiveWindowContext, AsrProviderConfig, DictationPhase, DictionaryEntry, FolderItem,
-    HistoryItem, MeetingItem, MeetingPhase, ModelCatalogEntry, ModelDownloadProgress, ModelKind,
-    NoteItem, NoteVersion, NotificationItem, SharedAppState, ShortcutStateMachine, TodoItem,
-    TranscriptSegment, UserPrefs,
+    HistoryItem, LlmProviderConfig, MeetingItem, MeetingPhase, ModelCatalogEntry,
+    ModelDownloadProgress, ModelKind, NoteItem, NoteVersion, NotetakerCaptureSource,
+    NotificationItem, SharedAppState, ShortcutStateMachine, TodoItem, TranscriptSegment, UserPrefs,
 };
 #[cfg(desktop)]
 use local_flow_core::{DockEdge, ShortcutEvent};
@@ -237,7 +239,13 @@ async fn stop_and_transcribe_internal(app: &AppHandle, ctrl: &AppController) -> 
     if was_command {
         let selected = ctrl.platform.read_selected_text();
         command_label = Some(output.text.clone());
-        match execute_command_mode(&output.text, selected.as_deref(), &prefs.llm_provider).await {
+        match execute_command_mode(
+            &output.text,
+            selected.as_deref(),
+            prefs.effective_general_provider(),
+        )
+        .await
+        {
             Ok(CommandOutcome::OpenWebSearchUrl(url)) => {
                 #[allow(deprecated)]
                 {
@@ -266,7 +274,7 @@ async fn stop_and_transcribe_internal(app: &AppHandle, ctrl: &AppController) -> 
             &prefs.category_styles,
             &ctx,
             prefs.ide_file_tagging,
-            &prefs.llm_provider,
+            prefs.effective_general_provider(),
         )
         .await;
         let _ = ctrl
@@ -542,11 +550,12 @@ async fn run_transform_card(
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
     let card = prefs
         .transform_cards
-        .into_iter()
+        .iter()
         .find(|c| c.id == card_id)
+        .cloned()
         .ok_or_else(|| "Transform card not found".to_string())?;
     run_transform(
-        &prefs.llm_provider,
+        prefs.effective_general_provider(),
         &card.prompt,
         &card.writing_samples,
         &input_text,
@@ -562,9 +571,14 @@ async fn run_custom_prompt_on_text(
     input_text: String,
 ) -> Result<String, String> {
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
-    run_transform(&prefs.llm_provider, &instruction, &[], &input_text)
-        .await
-        .map_err(|e| e.to_string())
+    run_transform(
+        prefs.effective_general_provider(),
+        &instruction,
+        &[],
+        &input_text,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -613,25 +627,32 @@ fn add_todo(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn start_meeting_recording(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
+    source: Option<NotetakerCaptureSource>,
+    folder_id: Option<String>,
+    title: Option<String>,
 ) -> Result<(), String> {
-    let device_id = ctrl
-        .shared
-        .lock()
-        .map_err(|e| e.to_string())?
-        .prefs
-        .override_audio_device_id
-        .clone();
-    let session = RecordingSession::start(device_id.as_deref()).map_err(|e| e.to_string())?;
+    let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    let device_id = prefs.override_audio_device_id.clone();
+    let capture_source = source.unwrap_or(prefs.notetaker_capture_source);
+    let session = RecordingSession::start_with_source(device_id.as_deref(), capture_source)
+        .map_err(|e| e.to_string())?;
     let meeting_id = Uuid::new_v4().to_string();
     let now = Utc::now();
+    let source_label = match capture_source {
+        NotetakerCaptureSource::MicAndSystem => "You + System/Video",
+        NotetakerCaptureSource::SystemOnly => "Video/System Audio",
+        NotetakerCaptureSource::MicOnly => "You (Mic)",
+    };
     ctrl.db
         .upsert_meeting(&MeetingItem {
             id: meeting_id.clone(),
-            title: format!("Meeting {}", now.format("%b %d, %H:%M")),
+            title: title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| format!("Note {}", now.format("%b %d, %H:%M"))),
             created_at: now,
             modified_at: now,
             ended_at: None,
@@ -639,9 +660,9 @@ fn start_meeting_recording(
             notes: String::new(),
             summary: String::new(),
             transcript: Vec::new(),
-            participant_names: vec!["You".into()],
+            participant_names: vec![source_label.into()],
             calendar_event_id: None,
-            folder_id: None,
+            folder_id,
             is_deleted: false,
         })
         .map_err(|e| e.to_string())?;
@@ -685,7 +706,7 @@ async fn stop_meeting_recording(
     ctrl.broadcast_state(&app);
 
     let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
-    let transcript_text = transcribe_audio(
+    let segments: Vec<TranscriptSegment> = match transcribe_long_audio_chunked(
         &prefs.asr_provider,
         &ctrl.models_dir,
         &samples,
@@ -693,21 +714,29 @@ async fn stop_meeting_recording(
         &dict_terms,
     )
     .await
-    .map(|o| o.text)
-    .unwrap_or_else(|e| format!("[Transcription skipped: {e}]"));
-
-    let segments = if transcript_text.trim().is_empty() {
-        Vec::new()
-    } else {
-        vec![TranscriptSegment {
+    {
+        Ok(chunks) if !chunks.is_empty() => chunks
+            .into_iter()
+            .map(|c| TranscriptSegment {
+                entry_id: Uuid::new_v4().to_string(),
+                speaker_id: "speaker_audio".into(),
+                speaker_name: "Captured Audio".into(),
+                speaker_color: "#054D3D".into(),
+                start_ms: c.start_ms,
+                end_ms: c.end_ms,
+                text: c.text,
+            })
+            .collect(),
+        Ok(_) => Vec::new(),
+        Err(e) => vec![TranscriptSegment {
             entry_id: Uuid::new_v4().to_string(),
-            speaker_id: "speaker_you".into(),
-            speaker_name: "You".into(),
-            speaker_color: "#054D3D".into(),
+            speaker_id: "speaker_err".into(),
+            speaker_name: "System".into(),
+            speaker_color: "#8B3A3A".into(),
             start_ms: 0,
             end_ms: recorded_ms.max(0) as u64,
-            text: transcript_text,
-        }]
+            text: format!("[Transcription skipped: {e}]"),
+        }],
     };
 
     if let Ok(mut meetings) = ctrl.db.list_meetings() {
@@ -716,10 +745,16 @@ async fn stop_meeting_recording(
             m.modified_at = Utc::now();
             m.recorded_ms = recorded_ms;
             m.transcript = segments.clone();
-            m.summary = summarize_meeting(&prefs.llm_provider, &m.title, &segments, &m.notes)
-                .await
-                .unwrap_or_default();
+            m.summary = summarize_meeting(
+                prefs.effective_summarizer_provider(),
+                &m.title,
+                &segments,
+                &m.notes,
+            )
+            .await
+            .unwrap_or_default();
             let _ = ctrl.db.upsert_meeting(m);
+            extract_todos_from_summary(&ctrl.db, Some(&m.id), &m.summary);
         }
     }
 
@@ -728,6 +763,187 @@ async fn stop_meeting_recording(
     }
     ctrl.broadcast_state(&app);
     Ok(())
+}
+
+async fn process_decoded_media_into_meeting(
+    ctrl: &Arc<AppController>,
+    app: &AppHandle,
+    samples_16k: Vec<f32>,
+    default_title: String,
+    title: Option<String>,
+    folder_id: Option<String>,
+) -> Result<MeetingItem, String> {
+    let meeting_id = Uuid::new_v4().to_string();
+    let now = Utc::now();
+    let recorded_ms = ((samples_16k.len() as f64 / 16_000.0) * 1000.0) as i64;
+    let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.meeting_phase = MeetingPhase::Summarizing {
+            meeting_id: meeting_id.clone(),
+        };
+    }
+    ctrl.broadcast_state(app);
+
+    let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
+    let segments: Vec<TranscriptSegment> = match transcribe_long_audio_chunked(
+        &prefs.asr_provider,
+        &ctrl.models_dir,
+        &samples_16k,
+        &prefs.selected_languages,
+        &dict_terms,
+    )
+    .await
+    {
+        Ok(chunks) => chunks
+            .into_iter()
+            .map(|c| TranscriptSegment {
+                entry_id: Uuid::new_v4().to_string(),
+                speaker_id: "speaker_video".into(),
+                speaker_name: "Video Audio".into(),
+                speaker_color: "#054D3D".into(),
+                start_ms: c.start_ms,
+                end_ms: c.end_ms,
+                text: c.text,
+            })
+            .collect(),
+        Err(e) => {
+            if let Ok(mut guard) = ctrl.shared.lock() {
+                guard.meeting_phase = MeetingPhase::Idle;
+            }
+            ctrl.broadcast_state(app);
+            return Err(format!("Video transcription failed: {e}"));
+        }
+    };
+
+    let final_title = title
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or(default_title);
+    let summary = summarize_meeting(
+        prefs.effective_summarizer_provider(),
+        &final_title,
+        &segments,
+        "",
+    )
+    .await
+    .unwrap_or_default();
+
+    let item = MeetingItem {
+        id: meeting_id,
+        title: final_title,
+        created_at: now,
+        modified_at: Utc::now(),
+        ended_at: Some(Utc::now()),
+        recorded_ms,
+        notes: String::new(),
+        summary: summary.clone(),
+        transcript: segments,
+        participant_names: vec!["Video Audio".into()],
+        calendar_event_id: None,
+        folder_id,
+        is_deleted: false,
+    };
+    ctrl.db.upsert_meeting(&item).map_err(|e| e.to_string())?;
+    extract_todos_from_summary(&ctrl.db, Some(&item.id), &summary);
+
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.meeting_phase = MeetingPhase::Idle;
+    }
+    ctrl.broadcast_state(app);
+    Ok(item)
+}
+
+fn extract_todos_from_summary(db: &Database, meeting_id: Option<&str>, summary: &str) {
+    let existing: Vec<String> = db
+        .list_todos(meeting_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| t.title.to_lowercase())
+        .collect();
+    for line in summary.lines() {
+        let trimmed = line.trim();
+        let rest = if let Some(r) = trimmed.strip_prefix("- [ ] ") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("* [ ] ") {
+            r
+        } else {
+            continue;
+        };
+        let clean = rest.trim();
+        if clean.len() >= 6 && !existing.contains(&clean.to_lowercase()) {
+            let now = Utc::now();
+            let _ = db.upsert_todo(&TodoItem {
+                id: Uuid::new_v4().to_string(),
+                meeting_id: meeting_id.map(str::to_string),
+                title: clean.chars().take(160).collect(),
+                status: "open".to_string(),
+                sort_order: 0,
+                created_at: now,
+                modified_at: now,
+            });
+        }
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn import_media_file_for_notetaker(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    path: String,
+    title: Option<String>,
+    folder_id: Option<String>,
+) -> Result<MeetingItem, String> {
+    let trimmed = path.trim().trim_matches('"').to_string();
+    let p = PathBuf::from(&trimmed);
+    let default_title = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| "Video Note".to_string());
+    let decoded = tokio::task::spawn_blocking(move || decode_media_to_mono_16k(&p))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    process_decoded_media_into_meeting(
+        &ctrl,
+        &app,
+        decoded.samples_16k,
+        default_title,
+        title,
+        folder_id,
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn import_media_bytes_for_notetaker(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    file_name: String,
+    bytes: Vec<u8>,
+    title: Option<String>,
+    folder_id: Option<String>,
+) -> Result<MeetingItem, String> {
+    let default_title = std::path::Path::new(&file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| "Video Note".to_string());
+    let fname_clone = file_name.clone();
+    let decoded =
+        tokio::task::spawn_blocking(move || decode_media_bytes_to_mono_16k(&fname_clone, &bytes))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+    process_decoded_media_into_meeting(
+        &ctrl,
+        &app,
+        decoded.samples_16k,
+        default_title,
+        title,
+        folder_id,
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -751,20 +967,55 @@ fn save_meeting_notes(
 async fn regenerate_meeting_summary(
     ctrl: State<'_, Arc<AppController>>,
     id: String,
+    profile_id: Option<String>,
 ) -> Result<String, String> {
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    let provider = profile_id
+        .as_deref()
+        .and_then(|pid| prefs.ai_profiles.iter().find(|p| p.id == pid))
+        .map(|p| p.provider.clone())
+        .unwrap_or_else(|| prefs.effective_summarizer_provider().clone());
     let mut meetings = ctrl.db.list_meetings().map_err(|e| e.to_string())?;
     let m = meetings
         .iter_mut()
         .find(|m| m.id == id)
         .ok_or_else(|| "Meeting not found".to_string())?;
-    let summary = summarize_meeting(&prefs.llm_provider, &m.title, &m.transcript, &m.notes)
+    let summary = summarize_meeting(&provider, &m.title, &m.transcript, &m.notes)
         .await
         .map_err(|e| e.to_string())?;
     m.summary = summary.clone();
     m.modified_at = Utc::now();
     ctrl.db.upsert_meeting(m).map_err(|e| e.to_string())?;
     Ok(summary)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn discover_ollama_models_cmd(endpoint: Option<String>) -> Result<Vec<String>, String> {
+    local_flow_llm::discover_ollama_models(endpoint.as_deref().unwrap_or("http://127.0.0.1:11434"))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn test_ai_provider(provider: LlmProviderConfig) -> Result<String, String> {
+    let started = std::time::Instant::now();
+    if matches!(provider, LlmProviderConfig::DeterministicOnly) {
+        return Ok(
+            "Offline Extractive Engine ready (0 ms latency, no external downloads needed).".into(),
+        );
+    }
+    let reply = run_llm_prompt(
+        &provider,
+        "Reply briefly with OK and your model name.",
+        "Health check ping.",
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let ms = started.elapsed().as_millis();
+    Ok(format!(
+        "Connected ({ms} ms): {}",
+        reply.lines().next().unwrap_or("OK")
+    ))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -794,11 +1045,49 @@ async fn ask_notetaker(
         .collect::<Vec<_>>()
         .join("\n\n---\n\n");
 
-    let sys = "You are Local Flow Ask Anything. Answer the user's question concisely using ONLY the provided meeting records.";
-    let user_msg = format!("Question: {question}\n\nMeetings:\n{context_blob}");
-    let answer = run_llm_prompt(&prefs.llm_provider, sys, &user_msg)
-        .await
-        .unwrap_or_else(|_| format!("Matched meetings context:\n\n{context_blob}"));
+    let provider = prefs.effective_summarizer_provider();
+    let answer = if matches!(provider, LlmProviderConfig::DeterministicOnly) {
+        let q_words: Vec<String> = question
+            .split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            })
+            .filter(|w| w.len() >= 3)
+            .collect();
+        let mut hits: Vec<String> = Vec::new();
+        for m in meetings
+            .iter()
+            .filter(|m| meeting_id.as_ref().is_none_or(|id| id == &m.id))
+            .take(5)
+        {
+            for seg in &m.transcript {
+                let low = seg.text.to_lowercase();
+                if q_words.is_empty() || q_words.iter().any(|w| low.contains(w)) {
+                    let mins = seg.start_ms / 60_000;
+                    let secs = (seg.start_ms % 60_000) / 1000;
+                    hits.push(format!(
+                        "- **{}** [{mins:02}:{secs:02}]: {}",
+                        m.title, seg.text
+                    ));
+                    if hits.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+        }
+        if hits.is_empty() {
+            "No exact keyword matches found in your recorded transcripts. Download a Local GGUF or configure Ollama/BYOK in Settings -> AI Engines for conversational Q&A.".into()
+        } else {
+            format!("Matching transcript excerpts:\n\n{}", hits.join("\n"))
+        }
+    } else {
+        let sys = "You are Local Flow Ask Anything. Answer the user's question concisely using ONLY the provided meeting/video records.";
+        let user_msg = format!("Question: {question}\n\nRecords:\n{context_blob}");
+        run_llm_prompt(provider, sys, &user_msg)
+            .await
+            .unwrap_or_else(|e| format!("AI Q&A fallback ({e}):\n\n{context_blob}"))
+    };
 
     let chat_id = meeting_id.clone().unwrap_or_else(|| "global".into());
     let _ = ctrl.db.append_notetaker_chat(
@@ -1288,6 +1577,7 @@ pub fn run() {
             let db_path = data_dir.join("local_flow.sqlite");
             let config_path = data_dir.join("config.json");
             let models_dir = data_dir.join("models");
+            local_flow_llm::set_models_dir(models_dir.clone());
 
             let db = Database::open(&db_path).unwrap_or_else(|err| {
                 tracing::error!("failed to initialize local_flow.sqlite ({err}); falling back");
@@ -1538,11 +1828,12 @@ pub fn run() {
                                                 .unwrap_or_default();
                                             if let Some(card) = prefs
                                                 .transform_cards
-                                                .into_iter()
+                                                .iter()
                                                 .find(|card| card.id == card_id && card.enabled)
+                                                .cloned()
                                             {
                                                 if let Ok(transformed) = run_transform(
-                                                    &prefs.llm_provider,
+                                                    prefs.effective_general_provider(),
                                                     &card.prompt,
                                                     &card.writing_samples,
                                                     &selected,
@@ -1643,9 +1934,13 @@ pub fn run() {
             add_todo,
             start_meeting_recording,
             stop_meeting_recording,
+            import_media_file_for_notetaker,
+            import_media_bytes_for_notetaker,
             save_meeting_notes,
             regenerate_meeting_summary,
             ask_notetaker,
+            discover_ollama_models_cmd,
+            test_ai_provider,
             list_models,
             download_model,
             cancel_model_download,

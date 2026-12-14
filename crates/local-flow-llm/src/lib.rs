@@ -5,7 +5,111 @@ use local_flow_core::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
+
+static DEFAULT_MODELS_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+
+/// Register the application models directory once at startup so `LocalLlamaCpp` can locate
+/// downloaded `.gguf` weights and auto-bootstrap `llama-cli` on desktop.
+pub fn set_models_dir(dir: PathBuf) {
+    let lock = DEFAULT_MODELS_DIR.get_or_init(|| RwLock::new(None));
+    if let Ok(mut g) = lock.write() {
+        *g = Some(dir);
+    }
+}
+
+pub fn get_models_dir() -> Option<PathBuf> {
+    if let Some(lock) = DEFAULT_MODELS_DIR.get() {
+        if let Ok(g) = lock.read() {
+            if let Some(p) = g.clone() {
+                return Some(p);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let p = PathBuf::from(appdata)
+            .join("com.localflow.app")
+            .join("models");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("com.localflow.app")
+            .join("models");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Resolve a catalog `model_id` (or `.gguf` filename) to a local GGUF file on disk.
+pub fn resolve_gguf_model_path(models_dir: &Path, model_id: &str) -> Option<PathBuf> {
+    let mapped = match model_id {
+        "qwen2.5-0.5b-instruct-q4" => Some("qwen2.5-0.5b-instruct-q4_k_m.gguf"),
+        "qwen2.5-1.5b-instruct-q4" => Some("qwen2.5-1.5b-instruct-q4_k_m.gguf"),
+        "qwen2.5-3b-instruct-q4" => Some("qwen2.5-3b-instruct-q4_k_m.gguf"),
+        "llama3.2-1b-instruct-q4" => Some("Llama-3.2-1B-Instruct-Q4_K_M.gguf"),
+        "llama3.2-3b-instruct-q4" => Some("Llama-3.2-3B-Instruct-Q4_K_M.gguf"),
+        _ => None,
+    };
+    if let Some(fname) = mapped {
+        let candidate = models_dir.join(fname);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    let direct = models_dir.join(model_id);
+    if direct.exists() {
+        return Some(direct);
+    }
+    let with_ext = models_dir.join(format!("{model_id}.gguf"));
+    if with_ext.exists() {
+        return Some(with_ext);
+    }
+    if let Ok(entries) = std::fs::read_dir(models_dir) {
+        let needle = model_id.to_lowercase();
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.to_lowercase().ends_with(".gguf")
+                && (name.to_lowercase().contains(&needle) || needle.is_empty())
+            {
+                return Some(e.path());
+            }
+        }
+    }
+    None
+}
+
+/// Check if the desktop `llama-cli` runtime binary is installed or available on PATH.
+pub fn is_llama_cli_available(models_dir: &Path) -> bool {
+    let exe_name = if cfg!(target_os = "windows") {
+        "llama-cli.exe"
+    } else {
+        "llama-cli"
+    };
+    if models_dir.join("bin").join(exe_name).exists() {
+        return true;
+    }
+    #[cfg(not(target_os = "android"))]
+    if let Ok(st) = std::process::Command::new(exe_name)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        return st.success();
+    }
+    false
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FormattingOutcome {
@@ -401,49 +505,283 @@ pub async fn run_transform(
     Ok(out.trim().to_string())
 }
 
-/// Generate a structured Meeting Notetaker summary (*Decisions Made* & *Next Steps*).
+/// Generate a structured Video/Meeting Notetaker summary (*Overview*, *Key Takeaways*, *Action Items*).
+///
+/// Uses the active AI engine (`LocalLlamaCpp`, `LocalOllama`, `OpenAI`, `Gemini`, `Anthropic`, `Groq`)
+/// and falls back cleanly to a keyword/salience-weighted pure-Rust extractive summarizer whenever
+/// running offline or without a downloaded GGUF / API key.
 pub async fn summarize_meeting(
     llm_provider: &LlmProviderConfig,
     title: &str,
     transcript: &[TranscriptSegment],
     user_notes: &str,
 ) -> Result<String> {
-    let joined = transcript
-        .iter()
-        .map(|s| format!("[{}] {}", s.speaker_name, s.text))
-        .collect::<Vec<_>>()
-        .join("\n");
-
     if matches!(llm_provider, LlmProviderConfig::DeterministicOnly) {
-        let word_count: usize = transcript
-            .iter()
-            .map(|s| s.text.split_whitespace().count())
-            .sum();
-        return Ok(format!(
-            "## Summary: {title}\n\n### Key Notes\n{}\n\n### Decisions Made\n- Recorded {word_count} words across {} speaker segments.\n\n### Next Steps\n- Review transcript and assign follow-up tasks.",
-            if user_notes.trim().is_empty() { "No manual thoughts recorded." } else { user_notes.trim() },
-            transcript.len()
+        return Ok(generate_extractive_summary(
+            title, transcript, user_notes, None,
         ));
     }
 
-    let sys = "Summarize the meeting transcript and user thoughts in Markdown with exact sections: '### Overview', '### Decisions Made', and '### Next Steps' (as bullet tasks).";
-    let user_msg =
-        format!("Meeting: {title}\n\nMy Thoughts:\n{user_notes}\n\nTranscript:\n{joined}");
-    run_llm_prompt(llm_provider, sys, &user_msg).await
+    let joined = transcript
+        .iter()
+        .map(|s| {
+            let mins = s.start_ms / 60_000;
+            let secs = (s.start_ms % 60_000) / 1000;
+            format!("[{mins:02}:{secs:02}] [{}] {}", s.speaker_name, s.text)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let trimmed_transcript = if joined.len() > 14_000 {
+        format!(
+            "{}\n\n[Transcript trimmed at ~14k chars for local model context...]",
+            &joined[..14_000]
+        )
+    } else {
+        joined
+    };
+
+    let sys = "You create clear, structured notes from meeting or video audio transcripts. Output Markdown with exact sections: '## Overview', '### Key Takeaways', '### Decisions & Important Points', and '### Action Items' (as bullet checkboxes). Only use facts from the transcript and notes.";
+    let user_msg = format!(
+        "Title: {title}\n\nMy Notes:\n{user_notes}\n\nTimestamped Transcript:\n{trimmed_transcript}"
+    );
+    match run_llm_prompt(llm_provider, sys, &user_msg).await {
+        Ok(out) if !out.trim().is_empty() => Ok(out.trim().to_string()),
+        Ok(_) => Ok(generate_extractive_summary(
+            title,
+            transcript,
+            user_notes,
+            Some("AI model returned empty output; generated offline extractive summary instead."),
+        )),
+        Err(err) => {
+            tracing::warn!(
+                "LLM summarize failed ({err}); falling back to offline extractive summary"
+            );
+            Ok(generate_extractive_summary(
+                title,
+                transcript,
+                user_notes,
+                Some(&err.to_string()),
+            ))
+        }
+    }
 }
 
-/// Low-level multi-provider LLM invocation (Ollama, OpenAI/Groq/OpenRouter, Gemini, Anthropic).
+/// Pure-Rust TF/cue-weighted extractive summarizer producing structured notes 100% offline.
+pub fn generate_extractive_summary(
+    title: &str,
+    transcript: &[TranscriptSegment],
+    user_notes: &str,
+    fallback_notice: Option<&str>,
+) -> String {
+    let raw_text = transcript
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let word_count = raw_text.split_whitespace().count();
+    let total_ms = transcript.last().map(|s| s.end_ms).unwrap_or(0);
+    let dur_mins = total_ms / 60_000;
+    let dur_secs = (total_ms % 60_000) / 1000;
+
+    if word_count == 0 && user_notes.trim().is_empty() {
+        return format!("## Summary: {title}\n\nNo spoken transcript or notes recorded yet.");
+    }
+
+    const STOP: &[&str] = &[
+        "the", "and", "for", "that", "this", "with", "you", "are", "was", "were", "from", "have",
+        "has", "had", "not", "but", "what", "when", "where", "which", "who", "will", "would",
+        "could", "should", "can", "just", "like", "know", "about", "into", "over", "then", "than",
+        "them", "they", "their", "there", "here", "been", "being", "your", "our", "out", "all",
+        "some", "any", "more", "very", "also", "okay", "yeah", "well", "actually",
+    ];
+    let mut freq: HashMap<String, usize> = HashMap::new();
+    for tok in raw_text.split(|c: char| !c.is_alphanumeric()) {
+        let low = tok.to_lowercase();
+        if low.len() >= 3 && !STOP.contains(&low.as_str()) {
+            *freq.entry(low).or_insert(0) += 1;
+        }
+    }
+
+    let action_cues = [
+        "will ",
+        "need to",
+        "must ",
+        "should ",
+        "action",
+        "todo",
+        "to-do",
+        "decide",
+        "decided",
+        "agreed",
+        "follow up",
+        "deadline",
+        "next step",
+        "remember",
+        "important",
+        "make sure",
+    ];
+    let mut candidates: Vec<(usize, String, f64, bool)> = Vec::new();
+    for (seg_idx, seg) in transcript.iter().enumerate() {
+        let mins = seg.start_ms / 60_000;
+        let secs = (seg.start_ms % 60_000) / 1000;
+        for raw_sent in seg.text.split(['.', '!', '?']) {
+            let trimmed = raw_sent.trim();
+            let words: Vec<&str> = trimmed.split_whitespace().collect();
+            if words.len() < 4 {
+                continue;
+            }
+            let score_sum: usize = words
+                .iter()
+                .map(|w| {
+                    let k = w
+                        .trim_matches(|c: char| !c.is_alphanumeric())
+                        .to_lowercase();
+                    freq.get(&k).copied().unwrap_or(0)
+                })
+                .sum();
+            let norm_score = score_sum as f64 / (words.len() as f64).sqrt();
+            let low = trimmed.to_lowercase();
+            let is_action = action_cues.iter().any(|c| low.contains(c));
+            let boost = if is_action { 1.35 } else { 1.0 }
+                * if seg_idx == 0 || seg_idx + 1 == transcript.len() {
+                    1.15
+                } else {
+                    1.0
+                };
+            let formatted = format!("[{mins:02}:{secs:02}] {}: {}", seg.speaker_name, trimmed);
+            candidates.push((candidates.len(), formatted, norm_score * boost, is_action));
+        }
+    }
+
+    if candidates.is_empty() {
+        for (i, seg) in transcript.iter().take(6).enumerate() {
+            let mins = seg.start_ms / 60_000;
+            let secs = (seg.start_ms % 60_000) / 1000;
+            candidates.push((
+                i,
+                format!(
+                    "[{mins:02}:{secs:02}] {}: {}",
+                    seg.speaker_name,
+                    seg.text.trim()
+                ),
+                1.0,
+                false,
+            ));
+        }
+    }
+
+    let mut ranked = candidates.clone();
+    ranked.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.truncate(6);
+    ranked.sort_by_key(|item| item.0);
+
+    let takeaways = if ranked.is_empty() {
+        "- Audio captured; add transcript or notes to summarize.".to_string()
+    } else {
+        ranked
+            .iter()
+            .map(|item| format!("- {}", item.1))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let actions: Vec<String> = candidates
+        .iter()
+        .filter(|c| c.3)
+        .take(5)
+        .map(|c| format!("- [ ] {}", c.1))
+        .collect();
+    let actions_md = if actions.is_empty() {
+        "- Review key takeaways above and assign follow-up steps.".to_string()
+    } else {
+        actions.join("\n")
+    };
+
+    let mut top_words: Vec<(String, usize)> = freq.into_iter().collect();
+    top_words.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let topics: Vec<String> = top_words
+        .into_iter()
+        .take(6)
+        .map(|(w, c)| format!("`{w}` ({c})"))
+        .collect();
+
+    let notes_section = if user_notes.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n\n### Your Notes\n{}", user_notes.trim())
+    };
+    let notice_line = fallback_notice
+        .map(|n| format!("\n\n> **Offline Summarizer Note:** {n}\n> Download a Local GGUF model or configure Ollama / BYOK in **Settings -> AI Engines** for full AI rewrites."))
+        .unwrap_or_default();
+
+    format!(
+        "## Overview: {title}\n\nCaptured **{word_count} words** across **{} segments** ({dur_mins:02}:{dur_secs:02}). Key topics: {}.\n\n### Key Takeaways\n{takeaways}\n\n### Decisions & Action Items\n{actions_md}{notes_section}{notice_line}",
+        transcript.len(),
+        if topics.is_empty() {
+            "General conversation".to_string()
+        } else {
+            topics.join(", ")
+        }
+    )
+}
+
+/// Discover locally installed models exposed by Ollama (`GET /api/tags`).
+pub async fn discover_ollama_models(endpoint: &str) -> Result<Vec<String>> {
+    let base = if endpoint.trim().is_empty() {
+        "http://127.0.0.1:11434"
+    } else {
+        endpoint.trim().trim_end_matches('/')
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .build()
+        .map_err(|e| LocalFlowError::Network(e.to_string()))?;
+    let resp = client
+        .get(format!("{base}/api/tags"))
+        .send()
+        .await
+        .map_err(|e| {
+            LocalFlowError::Network(format!("Could not connect to Ollama at {base}: {e}"))
+        })?;
+    if !resp.status().is_success() {
+        return Err(LocalFlowError::Network(format!(
+            "Ollama returned HTTP {}",
+            resp.status()
+        )));
+    }
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| LocalFlowError::Llm(e.to_string()))?;
+    let mut names: Vec<String> = json["models"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Low-level multi-provider LLM invocation (Local GGUF/llama.cpp, Ollama, OpenAI/Groq/OpenRouter, Gemini, Anthropic).
 pub async fn run_llm_prompt(
     provider: &LlmProviderConfig,
     system_prompt: &str,
     user_prompt: &str,
 ) -> Result<String> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(45))
+        .build()
+        .map_err(|e| LocalFlowError::Network(e.to_string()))?;
     match provider {
         LlmProviderConfig::DeterministicOnly => Ok(user_prompt.to_string()),
-        LlmProviderConfig::LocalLlamaCpp { model_id } => Err(LocalFlowError::Llm(format!(
-            "Local llama.cpp backend for '{model_id}' is not running; select Ollama or BYOK in Settings -> AI Engines."
-        ))),
+        LlmProviderConfig::LocalLlamaCpp { model_id } => {
+            run_local_llama_cpp(model_id, system_prompt, user_prompt).await
+        }
         LlmProviderConfig::LocalOllama { endpoint, model } => {
             let url = format!("{}/api/chat", endpoint.trim_end_matches('/'));
             let body = serde_json::json!({
@@ -594,6 +932,234 @@ fn urlencoding_simple(s: &str) -> String {
         .collect()
 }
 
+async fn run_local_llama_cpp(
+    model_id: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (model_id, system_prompt, user_prompt);
+        return Err(LocalFlowError::Llm(
+            "Local GGUF llama-cli execution on Android requires desktop PC, Ollama, or BYOK cloud API.".into(),
+        ));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let models_dir = get_models_dir().ok_or_else(|| {
+            LocalFlowError::Config("Models directory is not initialized yet.".into())
+        })?;
+        let model_path = resolve_gguf_model_path(&models_dir, model_id).ok_or_else(|| {
+            LocalFlowError::Config(format!(
+                "Local GGUF model '{model_id}' is not downloaded yet. Download it in Settings -> Models."
+            ))
+        })?;
+
+        let bin = resolve_or_bootstrap_llama_cli(&models_dir)
+            .await
+            .ok_or_else(|| {
+                LocalFlowError::Llm(
+                    "Could not locate or auto-download local llama-cli runtime. Check network once or configure Ollama/BYOK.".into(),
+                )
+            })?;
+
+        let tmp_prompt =
+            std::env::temp_dir().join(format!("local_flow_prompt_{}.txt", uuid::Uuid::new_v4()));
+        tokio::fs::write(&tmp_prompt, user_prompt)
+            .await
+            .map_err(|e| LocalFlowError::Llm(e.to_string()))?;
+
+        let sys_arg = system_prompt.trim().to_string();
+        let prompt_file_arg = tmp_prompt.clone();
+        let model_arg = model_path.clone();
+
+        let output = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(&bin);
+            if let Some(parent) = bin.parent() {
+                cmd.current_dir(parent);
+            }
+            cmd.arg("-m").arg(&model_arg).args([
+                "--single-turn",
+                "--simple-io",
+                "--no-display-prompt",
+                "-n",
+                "768",
+                "--temp",
+                "0.25",
+                "-c",
+                "4096",
+            ]);
+            if !sys_arg.is_empty() {
+                cmd.arg("-sys").arg(&sys_arg);
+            }
+            cmd.arg("-f").arg(&prompt_file_arg);
+
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            cmd.output()
+        })
+        .await
+        .map_err(|e| LocalFlowError::Llm(e.to_string()))?
+        .map_err(|e| LocalFlowError::Llm(format!("Failed to launch llama-cli: {e}")))?;
+
+        let _ = tokio::fs::remove_file(&tmp_prompt).await;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if !output.status.success() && stdout.trim().is_empty() {
+            return Err(LocalFlowError::Llm(format!(
+                "llama-cli failed ({}): {}",
+                output.status,
+                stderr.lines().take(6).collect::<Vec<_>>().join(" | ")
+            )));
+        }
+
+        let cleaned = clean_llama_cli_output(&stdout);
+        if cleaned.is_empty() {
+            return Err(LocalFlowError::Llm(format!(
+                "llama-cli produced empty response ({})",
+                stderr.lines().take(4).collect::<Vec<_>>().join(" ")
+            )));
+        }
+        Ok(cleaned)
+    }
+}
+
+fn clean_llama_cli_output(raw: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t == "> EOF by user" || t == "[end of text]" || t == "<|im_end|>" || t == "<|eot_id|>" {
+            continue;
+        }
+        lines.push(line.trim_end());
+    }
+    lines
+        .join("\n")
+        .trim()
+        .trim_end_matches("<|im_end|>")
+        .trim_end_matches("<|eot_id|>")
+        .trim_end_matches("> ")
+        .trim()
+        .to_string()
+}
+
+#[cfg(not(target_os = "android"))]
+async fn resolve_or_bootstrap_llama_cli(models_dir: &Path) -> Option<PathBuf> {
+    let exe_name = if cfg!(target_os = "windows") {
+        "llama-cli.exe"
+    } else {
+        "llama-cli"
+    };
+    let bin_dir = models_dir.join("bin");
+    let local_bin = bin_dir.join(exe_name);
+    if local_bin.exists() {
+        return Some(local_bin);
+    }
+
+    if let Ok(st) = std::process::Command::new(exe_name)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        if st.success() {
+            return Some(PathBuf::from(exe_name));
+        }
+    }
+
+    static LLAMA_BOOT_LOCK: tokio::sync::OnceCell<tokio::sync::Mutex<()>> =
+        tokio::sync::OnceCell::const_new();
+    let mutex = LLAMA_BOOT_LOCK
+        .get_or_init(|| async { tokio::sync::Mutex::new(()) })
+        .await;
+    let _guard = mutex.lock().await;
+    if local_bin.exists() {
+        return Some(local_bin);
+    }
+
+    tokio::fs::create_dir_all(&bin_dir).await.ok()?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .ok()?;
+
+    #[cfg(target_os = "windows")]
+    {
+        let url = if cfg!(target_arch = "aarch64") {
+            "https://github.com/ggml-org/llama.cpp/releases/download/b13265/llama-b13265-bin-win-cpu-arm64.zip"
+        } else {
+            "https://github.com/ggml-org/llama.cpp/releases/download/b13265/llama-b13265-bin-win-cpu-x64.zip"
+        };
+        let resp = client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        let bin_dir_clone = bin_dir.clone();
+        let ok = tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+            let reader = std::io::Cursor::new(bytes);
+            let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
+            for i in 0..archive.len() {
+                let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+                if file.is_dir() {
+                    continue;
+                }
+                let Some(name) = file.name().rsplit('/').next() else {
+                    continue;
+                };
+                if name.ends_with(".dll") || name == "llama-cli.exe" {
+                    let dst = bin_dir_clone.join(name);
+                    let mut out = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
+                    std::io::copy(&mut file, &mut out).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .ok()?
+        .is_ok();
+
+        if ok && local_bin.exists() {
+            return Some(local_bin);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let url = if cfg!(target_arch = "aarch64") {
+            "https://github.com/ggml-org/llama.cpp/releases/download/b13265/llama-b13265-bin-ubuntu-arm64.tar.gz"
+        } else {
+            "https://github.com/ggml-org/llama.cpp/releases/download/b13265/llama-b13265-bin-ubuntu-x64.tar.gz"
+        };
+        let resp = client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        let tgz = std::env::temp_dir().join(format!("llama_cli_{}.tar.gz", uuid::Uuid::new_v4()));
+        tokio::fs::write(&tgz, &bytes).await.ok()?;
+        let status = std::process::Command::new("tar")
+            .args(["-xzf"])
+            .arg(&tgz)
+            .args(["-C"])
+            .arg(&bin_dir)
+            .arg("--strip-components=1")
+            .status()
+            .ok()?;
+        let _ = tokio::fs::remove_file(&tgz).await;
+        if status.success() && local_bin.exists() {
+            return Some(local_bin);
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,5 +1212,35 @@ mod tests {
         let tagged =
             apply_ide_file_tagging("check main dot rs for bugs", &["src/main.rs".to_string()]);
         assert_eq!(tagged, "check @main.rs for bugs");
+    }
+
+    #[test]
+    fn extractive_summarizer_builds_structured_notes() {
+        let segs = vec![
+            TranscriptSegment {
+                entry_id: "1".into(),
+                speaker_id: "s1".into(),
+                speaker_name: "Video".into(),
+                speaker_color: "#054d3d".into(),
+                start_ms: 0,
+                end_ms: 15_000,
+                text: "We decided to rewrite the audio capture engine in pure Rust for lower latency.".into(),
+            },
+            TranscriptSegment {
+                entry_id: "2".into(),
+                speaker_id: "s1".into(),
+                speaker_name: "Video".into(),
+                speaker_color: "#054d3d".into(),
+                start_ms: 15_000,
+                end_ms: 35_000,
+                text: "Next step is to make sure every unit test passes before releasing version zero point two point three.".into(),
+            },
+        ];
+        let summary = generate_extractive_summary("Rust Audio Talk", &segs, "Check latency", None);
+        assert!(summary.contains("## Overview: Rust Audio Talk"));
+        assert!(summary.contains("### Key Takeaways"));
+        assert!(summary.contains("### Decisions & Action Items"));
+        assert!(summary.contains("latency"));
+        assert!(summary.contains("Check latency"));
     }
 }

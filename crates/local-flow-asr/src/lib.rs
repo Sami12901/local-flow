@@ -85,17 +85,69 @@ pub fn builtin_model_catalog(models_dir: &Path) -> Vec<ModelCatalogEntry> {
             recommended: true,
         },
         ModelCatalogEntry {
+            id: "qwen2.5-0.5b-instruct-q4".into(),
+            name: "Qwen 2.5 0.5B Instruct (GGUF · Ultra-Fast)".into(),
+            kind: ModelKind::LlmGguf,
+            size_mb: 469,
+            description: "Compact local AI model (~469 MB) for fast offline summaries and dictation formatting on any PC or Android.".into(),
+            download_url: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf".into(),
+            sha256: None,
+            filename: "qwen2.5-0.5b-instruct-q4_k_m.gguf".into(),
+            installed: false,
+            partial_bytes: 0,
+            recommended: false,
+        },
+        ModelCatalogEntry {
             id: "qwen2.5-1.5b-instruct-q4".into(),
             name: "Qwen 2.5 1.5B Instruct (GGUF)".into(),
             kind: ModelKind::LlmGguf,
             size_mb: 986,
-            description: "Optional local AI model for Command Mode, Polish Transforms, and Meeting Summaries.".into(),
+            description: "Balanced local AI model for Command Mode, Polish Transforms, and Meeting/Video Summaries.".into(),
             download_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf".into(),
             sha256: None,
             filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf".into(),
             installed: false,
             partial_bytes: 0,
             recommended: true,
+        },
+        ModelCatalogEntry {
+            id: "llama3.2-1b-instruct-q4".into(),
+            name: "Llama 3.2 1B Instruct (GGUF)".into(),
+            kind: ModelKind::LlmGguf,
+            size_mb: 770,
+            description: "Meta Llama 3.2 lightweight local GGUF engine for fast PC summarization and note extraction.".into(),
+            download_url: "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf".into(),
+            sha256: None,
+            filename: "Llama-3.2-1B-Instruct-Q4_K_M.gguf".into(),
+            installed: false,
+            partial_bytes: 0,
+            recommended: false,
+        },
+        ModelCatalogEntry {
+            id: "qwen2.5-3b-instruct-q4".into(),
+            name: "Qwen 2.5 3B Instruct (GGUF · Pro)".into(),
+            kind: ModelKind::LlmGguf,
+            size_mb: 2007,
+            description: "High-accuracy local summarizer and writer for long lectures, videos, and multi-speaker notes (8GB+ RAM PCs).".into(),
+            download_url: "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf".into(),
+            sha256: None,
+            filename: "qwen2.5-3b-instruct-q4_k_m.gguf".into(),
+            installed: false,
+            partial_bytes: 0,
+            recommended: false,
+        },
+        ModelCatalogEntry {
+            id: "llama3.2-3b-instruct-q4".into(),
+            name: "Llama 3.2 3B Instruct (GGUF · Pro)".into(),
+            kind: ModelKind::LlmGguf,
+            size_mb: 1926,
+            description: "Meta Llama 3.2 3B local model for multi-AI PC comparison, rich video notes, and structured summaries.".into(),
+            download_url: "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf".into(),
+            sha256: None,
+            filename: "Llama-3.2-3B-Instruct-Q4_K_M.gguf".into(),
+            installed: false,
+            partial_bytes: 0,
+            recommended: false,
         },
     ];
 
@@ -880,6 +932,67 @@ async fn run_local_whisper(
     Err(LocalFlowError::Asr(
         "Local Whisper engine could not be initialized. Check internet access once to fetch whisper-cli or configure a BYOK provider.".to_string(),
     ))
+}
+
+/// Timed transcription window for Video-to-Note / long Meeting chunked ASR.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimedTranscriptChunk {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+    pub detected_language: Option<String>,
+}
+
+/// Transcribe long audio (e.g., an imported video or multi-minute recording) in 45-second windows,
+/// yielding timestamped chunks suitable for Video-to-Note Transcript & AI Summarization.
+pub async fn transcribe_long_audio_chunked(
+    provider: &AsrProviderConfig,
+    models_dir: &Path,
+    samples_16k: &[f32],
+    languages: &[String],
+    dictionary_terms: &[String],
+) -> Result<Vec<TimedTranscriptChunk>> {
+    if samples_16k.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let chunk_samples = 16_000 * 45; // 45s windows keep Whisper fast & prevent OOM/timeouts
+    let mut chunks = Vec::new();
+    let total_chunks = samples_16k.len().div_ceil(chunk_samples);
+
+    for idx in 0..total_chunks {
+        let start = idx * chunk_samples;
+        let end = ((idx + 1) * chunk_samples).min(samples_16k.len());
+        let slice = &samples_16k[start..end];
+        // Skip purely silent chunks
+        let rms = (slice.iter().map(|s| s * s).sum::<f32>() / slice.len().max(1) as f32).sqrt();
+        if rms < 0.0015 {
+            continue;
+        }
+        let start_ms = (start as u64 * 1000) / 16_000;
+        let end_ms = (end as u64 * 1000) / 16_000;
+        match transcribe_audio(provider, models_dir, slice, languages, dictionary_terms).await {
+            Ok(out) => {
+                let txt = out.text.trim().to_string();
+                if !txt.is_empty() {
+                    chunks.push(TimedTranscriptChunk {
+                        start_ms,
+                        end_ms,
+                        text: txt,
+                        detected_language: out.detected_language,
+                    });
+                }
+            }
+            Err(e) => {
+                if chunks.is_empty() && idx == total_chunks - 1 {
+                    return Err(e);
+                }
+                tracing::warn!("chunk {idx} transcription skipped: {e}");
+            }
+        }
+    }
+
+    Ok(chunks)
 }
 
 #[cfg(test)]

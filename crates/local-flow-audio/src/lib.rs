@@ -1,4 +1,7 @@
-use local_flow_core::{LocalFlowError, Result};
+pub mod media_decode;
+pub use media_decode::*;
+
+use local_flow_core::{LocalFlowError, NotetakerCaptureSource, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +71,14 @@ impl Drop for RecordingSession {
 impl RecordingSession {
     /// Start capturing microphone audio (resampled to 16 kHz mono f32).
     pub fn start(device_id: Option<&str>) -> Result<Self> {
+        Self::start_with_source(device_id, NotetakerCaptureSource::MicOnly)
+    }
+
+    /// Start capturing audio according to the selected source (`MicOnly`, `SystemOnly`, or `MicAndSystem`).
+    pub fn start_with_source(
+        device_id: Option<&str>,
+        source: NotetakerCaptureSource,
+    ) -> Result<Self> {
         let samples_16k = Arc::new(Mutex::new(Vec::<f32>::with_capacity(16_000 * 30)));
         let latest_levels = Arc::new(Mutex::new(vec![0.05_f32; 16]));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -83,66 +94,135 @@ impl RecordingSession {
             .spawn(move || {
                 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
                 let host = cpal::default_host();
-                let device = match dev_opt.as_deref() {
-                    Some(id) if !id.is_empty() && id != "default" => host
-                        .input_devices()
-                        .ok()
-                        .and_then(|mut ds| ds.find(|d| d.name().ok().as_deref() == Some(id)))
-                        .or_else(|| host.default_input_device()),
-                    _ => host.default_input_device(),
-                };
-                let Some(device) = device else {
-                    let _ = init_tx.send(Err(LocalFlowError::Audio(
-                        "No microphone input device found".to_string(),
-                    )));
-                    return;
-                };
 
-                let supported = match device.default_input_config() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(LocalFlowError::Audio(e.to_string())));
-                        return;
-                    }
-                };
-                let src_rate = supported.sample_rate().0;
-                let channels = supported.channels() as usize;
-                let config: cpal::StreamConfig = supported.into();
+                let mic_q = Arc::new(Mutex::new(Vec::<f32>::with_capacity(8192)));
+                let sys_q = Arc::new(Mutex::new(Vec::<f32>::with_capacity(8192)));
+                let mut _mic_stream: Option<cpal::Stream> = None;
+                let mut _sys_stream: Option<cpal::Stream> = None;
 
-                let stream = match device.build_input_stream(
-                    &config,
-                    move |data: &[f32], _| {
-                        let mono = downmix_and_resample_16k(data, channels, src_rate);
-                        if !mono.is_empty() {
-                            let bands = compute_waveform_bands(&mono, 16);
-                            if let Ok(mut lv) = lvl_clone.lock() {
-                                *lv = bands;
+                if matches!(
+                    source,
+                    NotetakerCaptureSource::MicOnly | NotetakerCaptureSource::MicAndSystem
+                ) {
+                    let device = match dev_opt.as_deref() {
+                        Some(id) if !id.is_empty() && id != "default" => host
+                            .input_devices()
+                            .ok()
+                            .and_then(|mut ds| ds.find(|d| d.name().ok().as_deref() == Some(id)))
+                            .or_else(|| host.default_input_device()),
+                        _ => host.default_input_device(),
+                    };
+
+                    if let Some(device) = device {
+                        match open_converted_input_stream(&device, Arc::clone(&mic_q), false) {
+                            Ok(s) => {
+                                if let Err(e) = s.play() {
+                                    if matches!(source, NotetakerCaptureSource::MicOnly) {
+                                        let _ =
+                                            init_tx.send(Err(LocalFlowError::Audio(e.to_string())));
+                                        return;
+                                    }
+                                    tracing::warn!("mic stream play error: {e}");
+                                } else {
+                                    _mic_stream = Some(s);
+                                }
                             }
-                            if let Ok(mut buf) = buf_clone.lock() {
-                                buf.extend_from_slice(&mono);
+                            Err(e) => {
+                                if matches!(source, NotetakerCaptureSource::MicOnly) {
+                                    let _ = init_tx.send(Err(e));
+                                    return;
+                                }
+                                tracing::warn!("mic stream open error: {e}");
                             }
                         }
-                    },
-                    move |err| {
-                        tracing::warn!("cpal input stream error: {err}");
-                    },
-                    None,
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(LocalFlowError::Audio(e.to_string())));
+                    } else if matches!(source, NotetakerCaptureSource::MicOnly) {
+                        let _ = init_tx.send(Err(LocalFlowError::Audio(
+                            "No microphone input device found".to_string(),
+                        )));
                         return;
                     }
-                };
+                }
 
-                if let Err(e) = stream.play() {
-                    let _ = init_tx.send(Err(LocalFlowError::Audio(e.to_string())));
+                if matches!(
+                    source,
+                    NotetakerCaptureSource::SystemOnly | NotetakerCaptureSource::MicAndSystem
+                ) {
+                    match open_system_loopback_stream(&host, Arc::clone(&sys_q)) {
+                        Ok(s) => {
+                            if let Err(e) = s.play() {
+                                tracing::warn!("system loopback play error: {e}");
+                                if matches!(source, NotetakerCaptureSource::SystemOnly) {
+                                    let _ = init_tx.send(Err(LocalFlowError::Audio(format!(
+                                        "Failed to start system audio loopback: {e}"
+                                    ))));
+                                    return;
+                                }
+                            } else {
+                                _sys_stream = Some(s);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("system loopback unavailable: {e}");
+                            if matches!(source, NotetakerCaptureSource::SystemOnly) {
+                                let _ = init_tx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                if _mic_stream.is_none() && _sys_stream.is_none() {
+                    let _ = init_tx.send(Err(LocalFlowError::Audio(
+                        "Neither microphone nor system loopback stream could be opened."
+                            .to_string(),
+                    )));
                     return;
                 }
+
                 let _ = init_tx.send(Ok(()));
+
+                let started = std::time::Instant::now();
+                let mut total_written: usize = 0;
 
                 while !stop_clone.load(Ordering::Relaxed) {
                     std::thread::sleep(std::time::Duration::from_millis(25));
+
+                    let mic_chunk = mic_q
+                        .lock()
+                        .map(|mut g| std::mem::take(&mut *g))
+                        .unwrap_or_default();
+                    let sys_chunk = sys_q
+                        .lock()
+                        .map(|mut g| std::mem::take(&mut *g))
+                        .unwrap_or_default();
+
+                    let mut mixed = match source {
+                        NotetakerCaptureSource::MicOnly => mic_chunk,
+                        NotetakerCaptureSource::SystemOnly => {
+                            if !sys_chunk.is_empty() {
+                                sys_chunk
+                            } else {
+                                // Keep timeline continuous when output audio pauses
+                                let target = (started.elapsed().as_secs_f64() * 16_000.0) as usize;
+                                let gap = target.saturating_sub(total_written).min(480);
+                                vec![0.0_f32; gap]
+                            }
+                        }
+                        NotetakerCaptureSource::MicAndSystem => {
+                            mix_mic_and_system(&mic_chunk, &sys_chunk)
+                        }
+                    };
+
+                    if !mixed.is_empty() {
+                        total_written += mixed.len();
+                        let bands = compute_waveform_bands(&mixed, 16);
+                        if let Ok(mut lv) = lvl_clone.lock() {
+                            *lv = bands;
+                        }
+                        if let Ok(mut buf) = buf_clone.lock() {
+                            buf.append(&mut mixed);
+                        }
+                    }
                 }
             })
             .map_err(|e| LocalFlowError::Audio(e.to_string()))?;
@@ -379,6 +459,144 @@ pub fn play_chime_async(kind: ChimeKind) {
     });
 }
 
+/// Mix microphone and system loopback 16 kHz mono slices with soft-knee limiting.
+pub fn mix_mic_and_system(mic: &[f32], sys: &[f32]) -> Vec<f32> {
+    if mic.is_empty() {
+        return sys.to_vec();
+    }
+    if sys.is_empty() {
+        return mic.to_vec();
+    }
+    let len = mic.len().max(sys.len());
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let m = mic.get(i).copied().unwrap_or(0.0);
+        let s = sys.get(i).copied().unwrap_or(0.0);
+        let sum = m + s;
+        // Soft limiter preserves dynamic speech without hard digital clipping
+        let limited = if sum.abs() > 0.92 { sum.tanh() } else { sum };
+        out.push(limited.clamp(-0.99, 0.99));
+    }
+    out
+}
+
+fn open_system_loopback_stream(
+    host: &cpal::Host,
+    sink: Arc<Mutex<Vec<f32>>>,
+) -> Result<cpal::Stream> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+
+    #[cfg(target_os = "android")]
+    {
+        let _ = (host, sink);
+        return Err(LocalFlowError::Audio(
+            "Live Android system audio capture requires MediaProjection; use Import Video/Audio to transcribe videos on Android.".into(),
+        ));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Some(out_dev) = host.default_output_device() {
+            if let Ok(stream) = open_converted_input_stream(&out_dev, Arc::clone(&sink), true) {
+                return Ok(stream);
+            }
+        }
+
+        // Fallback on Linux/Windows: look for PulseAudio/PipeWire `.monitor` or Stereo Mix input devices.
+        if let Ok(devs) = host.input_devices() {
+            for dev in devs {
+                if let Ok(name) = dev.name() {
+                    let low = name.to_lowercase();
+                    if low.contains("monitor")
+                        || low.contains("stereo mix")
+                        || low.contains("loopback")
+                        || low.contains("what u hear")
+                    {
+                        if let Ok(stream) =
+                            open_converted_input_stream(&dev, Arc::clone(&sink), false)
+                        {
+                            return Ok(stream);
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(LocalFlowError::Audio(
+            "No system audio loopback device found. Try playing audio first or switch source to Mic Only.".into(),
+        ))
+    }
+}
+
+fn open_converted_input_stream(
+    device: &cpal::Device,
+    sink: Arc<Mutex<Vec<f32>>>,
+    is_output_loopback: bool,
+) -> Result<cpal::Stream> {
+    use cpal::traits::DeviceTrait;
+
+    let supported = if is_output_loopback {
+        device
+            .default_output_config()
+            .or_else(|_| device.default_input_config())
+    } else {
+        device.default_input_config()
+    }
+    .map_err(|e| LocalFlowError::Audio(e.to_string()))?;
+
+    let src_rate = supported.sample_rate().0;
+    let channels = supported.channels() as usize;
+    let sample_format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+
+    let push_f32 = move |f32_data: &[f32]| {
+        let mono = downmix_and_resample_16k(f32_data, channels, src_rate);
+        if !mono.is_empty() {
+            if let Ok(mut buf) = sink.lock() {
+                buf.extend_from_slice(&mono);
+            }
+        }
+    };
+
+    let err_fn = |err| {
+        tracing::warn!("cpal capture callback error: {err}");
+    };
+
+    let stream = match sample_format {
+        cpal::SampleFormat::F32 => {
+            device.build_input_stream(&config, move |data: &[f32], _| push_f32(data), err_fn, None)
+        }
+        cpal::SampleFormat::I16 => device.build_input_stream(
+            &config,
+            move |data: &[i16], _| {
+                let converted: Vec<f32> =
+                    data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
+                push_f32(&converted);
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::U16 => device.build_input_stream(
+            &config,
+            move |data: &[u16], _| {
+                let converted: Vec<f32> =
+                    data.iter().map(|&s| (s as f32 / 32768.0) - 1.0).collect();
+                push_f32(&converted);
+            },
+            err_fn,
+            None,
+        ),
+        other => {
+            return Err(LocalFlowError::Audio(format!(
+                "Unsupported audio sample format: {other:?}"
+            )));
+        }
+    }
+    .map_err(|e| LocalFlowError::Audio(e.to_string()))?;
+
+    Ok(stream)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +622,24 @@ mod tests {
             let wav = synthesize_chime_wav(kind).unwrap();
             assert!(wav.len() > 1000);
         }
+    }
+
+    #[test]
+    fn mixes_mic_and_system_with_soft_limit() {
+        let mic = vec![0.6_f32; 8];
+        let sys = vec![0.6_f32; 4];
+        let mixed = mix_mic_and_system(&mic, &sys);
+        assert_eq!(mixed.len(), 8);
+        assert!(mixed[0] < 0.99 && mixed[0] > 0.7);
+        assert!((mixed[6] - 0.6).abs() < 1e-5);
+    }
+
+    #[test]
+    fn decodes_wav_bytes_via_symphonia() {
+        let src = vec![0.25_f32; 16_000];
+        let wav = encode_wav_16k(&src).unwrap();
+        let decoded = decode_media_bytes_to_mono_16k("clip.wav", &wav).unwrap();
+        assert_eq!(decoded.backend, "symphonia-rust");
+        assert!(decoded.samples_16k.len() >= 15_900);
     }
 }

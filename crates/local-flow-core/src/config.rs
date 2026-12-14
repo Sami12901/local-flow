@@ -178,6 +178,36 @@ pub struct NotificationPrefs {
     pub updates: bool,
 }
 
+/// Audio source captured during live Video/Meeting Notetaker recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NotetakerCaptureSource {
+    #[default]
+    MicAndSystem,
+    SystemOnly,
+    MicOnly,
+}
+
+/// Intended workflow role when routing among saved Multi-AI profiles on PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProfileRole {
+    #[default]
+    General,
+    Summarizer,
+    FastTransform,
+}
+
+/// Named AI engine/model configuration saved in the PC Multi-AI Hub.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AiModelProfile {
+    pub id: String,
+    pub name: String,
+    pub provider: LlmProviderConfig,
+    #[serde(default)]
+    pub role: AiProfileRole,
+}
+
 impl Default for NotificationPrefs {
     fn default() -> Self {
         Self {
@@ -257,15 +287,23 @@ pub struct UserPrefs {
     pub auto_open_summary: bool,
     pub triple_tap_notetaker: bool,
     pub calendar_ics_urls: Vec<String>,
+    #[serde(default)]
+    pub notetaker_capture_source: NotetakerCaptureSource,
 
     // Android-specific
     pub android_bubble_enabled: bool,
     pub android_ime_fallback_enabled: bool,
     pub android_shake_to_wake: bool,
 
-    // AI Engines (100% Free Local Default + Optional BYOK)
+    // AI Engines (100% Free Local Default + Multi-AI Profiles + Optional BYOK)
     pub asr_provider: AsrProviderConfig,
     pub llm_provider: LlmProviderConfig,
+    #[serde(default)]
+    pub ai_profiles: Vec<AiModelProfile>,
+    #[serde(default)]
+    pub active_ai_profile_id: Option<String>,
+    #[serde(default)]
+    pub summarizer_ai_profile_id: Option<String>,
 }
 
 impl Default for UserPrefs {
@@ -325,6 +363,7 @@ impl Default for UserPrefs {
             auto_open_summary: true,
             triple_tap_notetaker: true,
             calendar_ics_urls: Vec::new(),
+            notetaker_capture_source: NotetakerCaptureSource::MicAndSystem,
 
             android_bubble_enabled: true,
             android_ime_fallback_enabled: true,
@@ -332,8 +371,68 @@ impl Default for UserPrefs {
 
             asr_provider: AsrProviderConfig::default(),
             llm_provider: LlmProviderConfig::default(),
+            ai_profiles: default_ai_profiles(),
+            active_ai_profile_id: None,
+            summarizer_ai_profile_id: None,
         }
     }
+}
+
+impl UserPrefs {
+    /// Returns the primary AI engine chosen for Dictation polish, Transforms & Command Mode.
+    pub fn effective_general_provider(&self) -> &LlmProviderConfig {
+        if let Some(id) = self.active_ai_profile_id.as_deref() {
+            if let Some(p) = self.ai_profiles.iter().find(|p| p.id == id) {
+                return &p.provider;
+            }
+        }
+        &self.llm_provider
+    }
+
+    /// Returns the preferred AI engine for Notetaker video/meeting summarization.
+    pub fn effective_summarizer_provider(&self) -> &LlmProviderConfig {
+        if let Some(id) = self.summarizer_ai_profile_id.as_deref() {
+            if let Some(p) = self.ai_profiles.iter().find(|p| p.id == id) {
+                return &p.provider;
+            }
+        }
+        if let Some(id) = self.active_ai_profile_id.as_deref() {
+            if let Some(p) = self.ai_profiles.iter().find(|p| p.id == id) {
+                return &p.provider;
+            }
+        }
+        &self.llm_provider
+    }
+}
+
+pub fn default_ai_profiles() -> Vec<AiModelProfile> {
+    vec![
+        AiModelProfile {
+            id: "local-qwen-1.5b".to_string(),
+            name: "Local Qwen 2.5 1.5B (GGUF Offline)".to_string(),
+            provider: LlmProviderConfig::LocalLlamaCpp {
+                model_id: "qwen2.5-1.5b-instruct-q4".to_string(),
+            },
+            role: AiProfileRole::General,
+        },
+        AiModelProfile {
+            id: "local-qwen-3b".to_string(),
+            name: "Local Qwen 2.5 3B (Pro Summarizer GGUF)".to_string(),
+            provider: LlmProviderConfig::LocalLlamaCpp {
+                model_id: "qwen2.5-3b-instruct-q4".to_string(),
+            },
+            role: AiProfileRole::Summarizer,
+        },
+        AiModelProfile {
+            id: "local-ollama-qwen".to_string(),
+            name: "Ollama Local (qwen2.5:3b)".to_string(),
+            provider: LlmProviderConfig::LocalOllama {
+                endpoint: "http://127.0.0.1:11434".to_string(),
+                model: "qwen2.5:3b".to_string(),
+            },
+            role: AiProfileRole::Summarizer,
+        },
+    ]
 }
 
 pub fn default_transform_cards() -> Vec<TransformCard> {

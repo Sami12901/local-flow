@@ -11,6 +11,8 @@ local-flow-core.workspace = true
 cpal = "0.15"
 hound = "3.5"
 rodio = { version = "0.20", default-features = false, features = ["wav"] }
+symphonia.workspace = true
+uuid.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

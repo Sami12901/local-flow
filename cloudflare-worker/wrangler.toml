@@ -5,7 +5,7 @@ compatibility_date = "2026-06-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "local-flow-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "5401986e-9489-4dd6-9b50-e3ab17015112"
 
 [vars]
 ALLOWED_ORIGIN = "https://sami12901.github.io"

@@ -43,9 +43,11 @@
 
         <nav class="site-nav" aria-label="Main navigation">
           <a href="#features">Features</a>
-          <a href="#demo">Interactive Demo</a>
+          <a href="#demo">Demo</a>
           <a href="#download">Download</a>
-          <a href="#updates">Updates &amp; Fixes</a>
+          <a href="#reviews">Reviews</a>
+          <a href="#support">Support</a>
+          <a href="#updates">Updates</a>
         </nav>
 
         <div class="header-cta">
@@ -372,6 +374,178 @@
         </div>
       </section>
 
+      <!-- Community Reviews Section (Encrypted Cloudflare D1 Backend, Non-GitHub) -->
+      <section class="section" id="reviews">
+        <div class="container">
+          <div class="section-head" data-reveal>
+            <span class="eyebrow">Verified Community Feedback</span>
+            <h2 class="section-title">User <em>Reviews</em> &amp; Screenshots</h2>
+            <p class="section-desc">Real feedback from Local Flow users. Emails are strictly private (hashed locally &amp; encrypted off-GitHub) — limited to 1 review per email &amp; per device.</p>
+          </div>
+
+          <div class="reviews-layout" data-reveal>
+            <!-- Review Form -->
+            <div class="card review-form-card">
+              <div class="review-form-head">
+                <h3>Share Your Review</h3>
+                <span class="privacy-lock-chip">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <rect x="3" y="11" width="18" height="11" rx="2" />
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                  </svg>
+                  <span>Email Hidden &amp; Encrypted</span>
+                </span>
+              </div>
+
+              <div id="review-device-locked" class="locked-notice" hidden>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
+                  <polyline points="22 4 12 14.01 9 11.01" />
+                </svg>
+                <div>
+                  <strong>Review already submitted on this device</strong>
+                  <p>To prevent spam, each email and each device may only publish one review.</p>
+                </div>
+              </div>
+
+              <form id="review-form" class="lf-form" novalidate>
+                <input type="text" name="website_hp" id="review-hp" tabindex="-1" autocomplete="off" class="hp-field" aria-hidden="true" />
+
+                <div class="form-field">
+                  <label>Your Rating</label>
+                  <div class="star-picker" id="review-star-picker" role="radiogroup" aria-label="Star rating">
+                    <button type="button" class="star-btn active" data-star="1" aria-label="1 star">★</button>
+                    <button type="button" class="star-btn active" data-star="2" aria-label="2 stars">★</button>
+                    <button type="button" class="star-btn active" data-star="3" aria-label="3 stars">★</button>
+                    <button type="button" class="star-btn active" data-star="4" aria-label="4 stars">★</button>
+                    <button type="button" class="star-btn active" data-star="5" aria-label="5 stars">★</button>
+                  </div>
+                </div>
+
+                <div class="form-row-2">
+                  <div class="form-field">
+                    <label for="rev-name">Display Name</label>
+                    <input id="rev-name" type="text" class="lf-input" maxlength="60" placeholder="e.g. Tariq Hasan" required />
+                  </div>
+                  <div class="form-field">
+                    <label for="rev-email">Email (Verification Only — Hidden)</label>
+                    <input id="rev-email" type="email" class="lf-input" maxlength="254" placeholder="you@example.com" required />
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <label for="rev-comment">Your Review</label>
+                  <textarea id="rev-comment" class="lf-textarea" rows="3" maxlength="1200" placeholder="How has Local Flow worked for your voice dictation, meetings, or videos?" required></textarea>
+                </div>
+
+                <div class="form-field">
+                  <label>Optional Screenshot / Photo</label>
+                  <div class="upload-row">
+                    <label class="btn btn-outline btn-sm upload-label">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <rect x="3" y="3" width="18" height="18" rx="2" />
+                        <circle cx="8.5" cy="8.5" r="1.5" />
+                        <polyline points="21 15 16 10 5 21" />
+                      </svg>
+                      <span>Upload Image</span>
+                      <input type="file" id="rev-image-input" accept="image/png,image/jpeg,image/webp" hidden />
+                    </label>
+                    <button type="button" id="rev-image-clear" class="btn btn-ghost btn-sm" hidden>Remove Image</button>
+                  </div>
+                  <div id="rev-image-preview-wrap" class="rev-preview-wrap" hidden>
+                    <img id="rev-image-preview" alt="Selected review attachment preview" />
+                  </div>
+                </div>
+
+                <button type="submit" id="rev-submit-btn" class="btn btn-teal">
+                  <span>Verify Email &amp; Post Review</span>
+                </button>
+                <div id="review-form-status" class="form-status" role="status" aria-live="polite"></div>
+              </form>
+            </div>
+
+            <!-- Live Public Reviews Feed -->
+            <div class="reviews-feed-col">
+              <div class="reviews-summary-bar">
+                <div class="reviews-avg">
+                  <span class="avg-score" id="reviews-avg-score">0.0</span>
+                  <div>
+                    <div class="avg-stars" aria-hidden="true">★★★★★</div>
+                    <div class="avg-count" id="reviews-total-count">0 verified reviews</div>
+                  </div>
+                </div>
+                <span class="privacy-note">Stored outside GitHub</span>
+              </div>
+              <div id="reviews-list" class="reviews-list">
+                <div class="release-skeleton">Loading community reviews&hellip;</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Direct Support Mail Section (Encrypted Off-GitHub Dispatch) -->
+      <section class="section section-tinted" id="support">
+        <div class="container">
+          <div class="section-head" data-reveal>
+            <span class="eyebrow">Direct Help &amp; Bug Reports</span>
+            <h2 class="section-title">Need <em>Support?</em> Message Directly</h2>
+            <p class="section-desc">Facing an issue installing or running Local Flow? Send a direct email straight from here — encrypted in transit and never stored on GitHub.</p>
+          </div>
+
+          <div class="card support-card" data-reveal>
+            <form id="support-form" class="lf-form" novalidate>
+              <input type="text" name="website_hp" id="support-hp" tabindex="-1" autocomplete="off" class="hp-field" aria-hidden="true" />
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label for="sup-name">Your Name</label>
+                  <input id="sup-name" type="text" class="lf-input" maxlength="80" placeholder="Your name" required />
+                </div>
+                <div class="form-field">
+                  <label for="sup-email">Your Email (for reply)</label>
+                  <input id="sup-email" type="email" class="lf-input" maxlength="254" placeholder="you@example.com" required />
+                </div>
+              </div>
+              <div class="form-row-2">
+                <div class="form-field">
+                  <label for="sup-platform">Platform</label>
+                  <select id="sup-platform" class="lf-input">
+                    <option value="Android">Android Phone</option>
+                    <option value="Windows">Windows PC</option>
+                    <option value="Linux">Linux Desktop</option>
+                    <option value="Website">Website / Other</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label for="sup-category">Issue Type</label>
+                  <select id="sup-category" class="lf-input">
+                    <option value="Installation / Crash">Installation or Startup Issue</option>
+                    <option value="Bug Report">Bug Report</option>
+                    <option value="Feature Request">Feature Request</option>
+                    <option value="General Question">General Question</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-field">
+                <label for="sup-message">Describe Your Problem</label>
+                <textarea id="sup-message" class="lf-textarea" rows="4" maxlength="4000" placeholder="Tell us your phone/PC model, app version (e.g. v0.2.4), and what happened…" required></textarea>
+              </div>
+              <div class="support-actions">
+                <button type="submit" id="sup-submit-btn" class="btn btn-lilac">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <line x1="22" y1="2" x2="11" y2="13" />
+                    <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                  </svg>
+                  <span>Send Support Mail Directly</span>
+                </button>
+                <span class="support-privacy-hint">Encrypted relay &middot; Direct reply to your email &middot; Never saved in GitHub</span>
+              </div>
+              <div id="support-form-status" class="form-status" role="status" aria-live="polite"></div>
+            </form>
+          </div>
+        </div>
+      </section>
+
       <!-- Latest Updates, Features & Bug Fixes Timeline (Dynamic from GitHub Releases) -->
       <section class="section" id="updates">
         <div class="container">
@@ -410,6 +584,10 @@
     </footer>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <div id="image-lightbox" class="lightbox" hidden aria-modal="true" role="dialog">
+      <button type="button" id="lightbox-close" class="btn btn-sm lightbox-close" aria-label="Close image">Close</button>
+      <img id="lightbox-img" alt="Expanded review attachment" />
+    </div>
     <script src="app.js" defer></script>
   </body>
 </html>

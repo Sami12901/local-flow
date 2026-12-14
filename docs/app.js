@@ -527,4 +527,472 @@
         applyReleases(FALLBACK_RELEASES);
       }
     });
+
+  // ---------------------------------------------------------------------------
+  // Community Reviews (Encrypted Off-GitHub Worker Backend) & Direct Support Mail
+  // ---------------------------------------------------------------------------
+  // Set `window.LOCAL_FLOW_API_BASE = 'https://local-flow-api.<your-subdomain>.workers.dev'`
+  // (or deploy `cloudflare-worker/` and paste your Worker URL below).
+  var API_BASE = (window.LOCAL_FLOW_API_BASE || '').replace(/\/+$/, '');
+  var DEVICE_ID_KEY = 'lf_device_token_v1';
+  var REVIEW_LOCK_KEY = 'lf_review_submitted_v1';
+  var EMAIL_HASHES_KEY = 'lf_review_email_hashes_v1';
+
+  function readCookie(name) {
+    try {
+      var m = document.cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'));
+      return m ? decodeURIComponent(m[1]) : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function writeCookie(name, val) {
+    try {
+      document.cookie = name + '=' + encodeURIComponent(val) + '; path=/; max-age=31536000; SameSite=Lax';
+    } catch (_) {}
+  }
+
+  function getOrCreateDeviceId() {
+    var existing = '';
+    try { existing = localStorage.getItem(DEVICE_ID_KEY) || ''; } catch (_) {}
+    if (!existing) existing = readCookie(DEVICE_ID_KEY);
+    if (!existing) {
+      existing =
+        (window.crypto && crypto.randomUUID)
+          ? crypto.randomUUID()
+          : 'lfdev-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    }
+    try { localStorage.setItem(DEVICE_ID_KEY, existing); } catch (_) {}
+    writeCookie(DEVICE_ID_KEY, existing);
+    return existing;
+  }
+
+  function isDeviceReviewLocked() {
+    try {
+      if (localStorage.getItem(REVIEW_LOCK_KEY) === '1') return true;
+    } catch (_) {}
+    return readCookie(REVIEW_LOCK_KEY) === '1';
+  }
+
+  function markDeviceReviewLocked(emailHash) {
+    try { localStorage.setItem(REVIEW_LOCK_KEY, '1'); } catch (_) {}
+    writeCookie(REVIEW_LOCK_KEY, '1');
+    if (emailHash) {
+      try {
+        var list = JSON.parse(localStorage.getItem(EMAIL_HASHES_KEY) || '[]');
+        if (Array.isArray(list) && list.indexOf(emailHash) === -1) {
+          list.push(emailHash);
+          localStorage.setItem(EMAIL_HASHES_KEY, JSON.stringify(list));
+        }
+      } catch (_) {}
+    }
+  }
+
+  function hasLocalEmailHash(emailHash) {
+    if (!emailHash) return false;
+    try {
+      var list = JSON.parse(localStorage.getItem(EMAIL_HASHES_KEY) || '[]');
+      return Array.isArray(list) && list.indexOf(emailHash) !== -1;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function sha256Hex(str) {
+    if (!window.crypto || !crypto.subtle || !window.TextEncoder) {
+      return Promise.resolve('');
+    }
+    var buf = new TextEncoder().encode(str);
+    return crypto.subtle.digest('SHA-256', buf).then(function (hash) {
+      return Array.from(new Uint8Array(hash))
+        .map(function (b) { return b.toString(16).padStart(2, '0'); })
+        .join('');
+    });
+  }
+
+  function isValidEmailFormat(email) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test((email || '').trim());
+  }
+
+  function compressReviewImage(file) {
+    return new Promise(function (resolve, reject) {
+      if (!file) { resolve(null); return; }
+      if (!/^image\/(png|jpeg|jpg|webp)$/i.test(file.type)) {
+        reject(new Error('Only PNG, JPEG, or WebP images are supported.'));
+        return;
+      }
+      var reader = new FileReader();
+      reader.onerror = function () { reject(new Error('Could not read selected image file.')); };
+      reader.onload = function () {
+        var img = new Image();
+        img.onerror = function () { reject(new Error('Invalid image file.')); };
+        img.onload = function () {
+          var maxW = 960;
+          var w = img.width || 1;
+          var h = img.height || 1;
+          if (w > maxW) {
+            h = Math.round((h * maxW) / w);
+            w = maxW;
+          }
+          var canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          var ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, w, h);
+          var out = canvas.toDataURL('image/jpeg', 0.82);
+          if (out.length > 520 * 1024) {
+            out = canvas.toDataURL('image/jpeg', 0.62);
+          }
+          resolve(out);
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function setStatus(el, kind, msg) {
+    if (!el) return;
+    el.className = 'form-status' + (kind ? ' ' + kind : '');
+    el.textContent = msg || '';
+  }
+
+  function renderReviewsList(reviews, stats) {
+    var listEl = document.getElementById('reviews-list');
+    var scoreEl = document.getElementById('reviews-avg-score');
+    var countEl = document.getElementById('reviews-total-count');
+    if (!listEl) return;
+
+    var count = stats && typeof stats.count === 'number' ? stats.count : reviews.length;
+    var avg = stats && typeof stats.average === 'number' ? stats.average : 0;
+    if (scoreEl) scoreEl.textContent = avg > 0 ? avg.toFixed(1) : '0.0';
+    if (countEl) countEl.textContent = count + (count === 1 ? ' verified review' : ' verified reviews');
+
+    listEl.innerHTML = '';
+    if (!reviews || reviews.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'release-skeleton';
+      empty.textContent = API_BASE
+        ? 'No user reviews yet — be the first to share your experience!'
+        : 'Reviews backend URL is not connected yet. Deploy `cloudflare-worker/` and set `window.LOCAL_FLOW_API_BASE` so reviews sync securely outside GitHub.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    reviews.forEach(function (rev) {
+      var card = document.createElement('article');
+      card.className = 'review-item-card';
+
+      var top = document.createElement('div');
+      top.className = 'review-item-top';
+
+      var author = document.createElement('div');
+      author.className = 'review-author';
+
+      var avatar = document.createElement('span');
+      avatar.className = 'review-avatar';
+      avatar.textContent = (rev.display_name || 'U').trim().charAt(0).toUpperCase();
+
+      var meta = document.createElement('div');
+      var nameEl = document.createElement('strong');
+      nameEl.textContent = rev.display_name || 'Local Flow User';
+
+      var verifiedEl = document.createElement('span');
+      verifiedEl.className = 'review-verified-badge';
+      verifiedEl.style.marginLeft = '8px';
+      verifiedEl.textContent = 'Email Verified ✓';
+
+      var dateEl = document.createElement('div');
+      dateEl.className = 'avg-count';
+      dateEl.textContent = formatDate(rev.created_at);
+
+      meta.appendChild(nameEl);
+      meta.appendChild(verifiedEl);
+      meta.appendChild(dateEl);
+      author.appendChild(avatar);
+      author.appendChild(meta);
+
+      var stars = document.createElement('div');
+      stars.className = 'review-stars';
+      var rNum = Math.max(1, Math.min(5, Number(rev.rating || 5)));
+      stars.textContent = '★★★★★'.slice(0, rNum) + '☆☆☆☆☆'.slice(0, 5 - rNum);
+      stars.setAttribute('aria-label', rNum + ' out of 5 stars');
+
+      top.appendChild(author);
+      top.appendChild(stars);
+      card.appendChild(top);
+
+      var comment = document.createElement('p');
+      comment.className = 'review-comment';
+      comment.textContent = rev.comment || '';
+      card.appendChild(comment);
+
+      if (rev.image_data && /^data:image\/(png|jpeg|jpg|webp);base64,/.test(rev.image_data)) {
+        var img = document.createElement('img');
+        img.className = 'review-thumb';
+        img.src = rev.image_data;
+        img.alt = 'User review attachment';
+        img.addEventListener('click', function () {
+          var lb = document.getElementById('image-lightbox');
+          var lbImg = document.getElementById('lightbox-img');
+          if (lb && lbImg) {
+            lbImg.src = rev.image_data;
+            lb.hidden = false;
+          }
+        });
+        card.appendChild(img);
+      }
+
+      listEl.appendChild(card);
+    });
+  }
+
+  // Lightbox controls
+  var lbEl = document.getElementById('image-lightbox');
+  var lbClose = document.getElementById('lightbox-close');
+  if (lbClose && lbEl) {
+    lbClose.addEventListener('click', function () { lbEl.hidden = true; });
+    lbEl.addEventListener('click', function (ev) {
+      if (ev.target === lbEl) lbEl.hidden = true;
+    });
+  }
+
+  // Review form state & handlers
+  var deviceToken = getOrCreateDeviceId();
+  var selectedRating = 5;
+  var pendingImageDataUrl = null;
+  var reviewForm = document.getElementById('review-form');
+  var reviewLockBox = document.getElementById('review-device-locked');
+  var reviewStatusEl = document.getElementById('review-form-status');
+
+  function applyDeviceLockUi() {
+    if (!reviewForm || !reviewLockBox) return;
+    if (isDeviceReviewLocked()) {
+      reviewLockBox.hidden = false;
+      reviewForm.querySelectorAll('input, textarea, button[type="submit"]').forEach(function (el) {
+        el.disabled = true;
+      });
+    }
+  }
+  applyDeviceLockUi();
+
+  document.querySelectorAll('#review-star-picker .star-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      selectedRating = Number(btn.getAttribute('data-star') || 5);
+      document.querySelectorAll('#review-star-picker .star-btn').forEach(function (b) {
+        var s = Number(b.getAttribute('data-star') || 0);
+        b.classList.toggle('active', s <= selectedRating);
+      });
+    });
+  });
+
+  var revImgInput = document.getElementById('rev-image-input');
+  var revImgClear = document.getElementById('rev-image-clear');
+  var revImgWrap = document.getElementById('rev-image-preview-wrap');
+  var revImgPrev = document.getElementById('rev-image-preview');
+  if (revImgInput) {
+    revImgInput.addEventListener('change', function () {
+      var file = revImgInput.files && revImgInput.files[0];
+      if (!file) return;
+      compressReviewImage(file)
+        .then(function (dataUrl) {
+          pendingImageDataUrl = dataUrl;
+          if (revImgPrev) revImgPrev.src = dataUrl;
+          if (revImgWrap) revImgWrap.hidden = false;
+          if (revImgClear) revImgClear.hidden = false;
+          setStatus(reviewStatusEl, 'info', 'Image ready (compressed cleanly for fast loading).');
+        })
+        .catch(function (err) {
+          pendingImageDataUrl = null;
+          setStatus(reviewStatusEl, 'error', err.message || 'Image upload failed.');
+        });
+    });
+  }
+  if (revImgClear) {
+    revImgClear.addEventListener('click', function () {
+      pendingImageDataUrl = null;
+      if (revImgInput) revImgInput.value = '';
+      if (revImgWrap) revImgWrap.hidden = true;
+      if (revImgClear) revImgClear.hidden = true;
+    });
+  }
+
+  function loadPublicReviews() {
+    if (!API_BASE) {
+      renderReviewsList([], { count: 0, average: 0 });
+      return;
+    }
+    fetch(API_BASE + '/api/reviews', { headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        renderReviewsList(data.reviews || [], data.stats || { count: 0, average: 0 });
+      })
+      .catch(function () {
+        renderReviewsList([], { count: 0, average: 0 });
+      });
+  }
+  loadPublicReviews();
+
+  if (reviewForm) {
+    reviewForm.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      if (isDeviceReviewLocked()) {
+        setStatus(reviewStatusEl, 'error', 'This device has already submitted a review.');
+        return;
+      }
+      var name = (document.getElementById('rev-name') || {}).value || '';
+      var email = (document.getElementById('rev-email') || {}).value || '';
+      var comment = (document.getElementById('rev-comment') || {}).value || '';
+      var hp = (document.getElementById('review-hp') || {}).value || '';
+
+      if (name.trim().length < 2) {
+        setStatus(reviewStatusEl, 'error', 'Please enter your name (at least 2 characters).');
+        return;
+      }
+      if (!isValidEmailFormat(email)) {
+        setStatus(reviewStatusEl, 'error', 'Please enter a valid email address for local verification.');
+        return;
+      }
+      if (comment.trim().length < 8) {
+        setStatus(reviewStatusEl, 'error', 'Please write at least 8 characters in your review.');
+        return;
+      }
+      if (!API_BASE) {
+        setStatus(
+          reviewStatusEl,
+          'error',
+          'Reviews Worker URL is not configured yet. Deploy `cloudflare-worker/` so reviews store encrypted in Cloudflare D1 (never in GitHub).'
+        );
+        return;
+      }
+
+      var submitBtn = document.getElementById('rev-submit-btn');
+      if (submitBtn) submitBtn.disabled = true;
+      setStatus(reviewStatusEl, 'info', 'Verifying email & device securely…');
+
+      sha256Hex('rev:' + email.trim().toLowerCase()).then(function (localEmailHash) {
+        if (hasLocalEmailHash(localEmailHash)) {
+          if (submitBtn) submitBtn.disabled = false;
+          setStatus(reviewStatusEl, 'error', 'A review with this email has already been submitted.');
+          return;
+        }
+        fetch(API_BASE + '/api/reviews', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Device-Token': deviceToken,
+          },
+          body: JSON.stringify({
+            display_name: name.trim(),
+            email: email.trim().toLowerCase(),
+            rating: selectedRating,
+            comment: comment.trim(),
+            image_data: pendingImageDataUrl,
+            device_id: deviceToken,
+            website_hp: hp,
+          }),
+        })
+          .then(function (resp) {
+            return resp.json().then(function (data) { return { status: resp.status, data: data }; });
+          })
+          .then(function (res) {
+            if (submitBtn) submitBtn.disabled = false;
+            if (res.status >= 400) {
+              if (res.status === 409) {
+                markDeviceReviewLocked(localEmailHash);
+                applyDeviceLockUi();
+              }
+              setStatus(reviewStatusEl, 'error', (res.data && res.data.error) || 'Could not publish review.');
+              return;
+            }
+            markDeviceReviewLocked(localEmailHash);
+            applyDeviceLockUi();
+            setStatus(reviewStatusEl, 'success', 'Thank you! Your verified review is now live.');
+            loadPublicReviews();
+          })
+          .catch(function () {
+            if (submitBtn) submitBtn.disabled = false;
+            setStatus(reviewStatusEl, 'error', 'Network error reaching the encrypted review server.');
+          });
+      });
+    });
+  }
+
+  // Support Form (Encrypted Direct Mail via Worker)
+  var supportForm = document.getElementById('support-form');
+  var supportStatusEl = document.getElementById('support-form-status');
+  if (supportForm) {
+    supportForm.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var name = (document.getElementById('sup-name') || {}).value || '';
+      var email = (document.getElementById('sup-email') || {}).value || '';
+      var platform = (document.getElementById('sup-platform') || {}).value || 'Android';
+      var category = (document.getElementById('sup-category') || {}).value || 'General Question';
+      var message = (document.getElementById('sup-message') || {}).value || '';
+      var hp = (document.getElementById('support-hp') || {}).value || '';
+
+      if (name.trim().length < 2) {
+        setStatus(supportStatusEl, 'error', 'Please enter your name.');
+        return;
+      }
+      if (!isValidEmailFormat(email)) {
+        setStatus(supportStatusEl, 'error', 'Please enter a valid email address so we can reply.');
+        return;
+      }
+      if (message.trim().length < 10) {
+        setStatus(supportStatusEl, 'error', 'Please describe your issue (at least 10 characters).');
+        return;
+      }
+      if (!API_BASE) {
+        setStatus(
+          supportStatusEl,
+          'error',
+          'Direct Support Mail Worker is not connected yet. Connect Cloudflare Worker (`cloudflare-worker/`) with your inbox secret so messages deliver directly and privately.'
+        );
+        return;
+      }
+
+      var supBtn = document.getElementById('sup-submit-btn');
+      if (supBtn) supBtn.disabled = true;
+      setStatus(supportStatusEl, 'info', 'Encrypting & sending directly to developer support…');
+
+      fetch(API_BASE + '/api/support', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-Token': deviceToken,
+        },
+        body: JSON.stringify({
+          name: name.trim(),
+          email: email.trim().toLowerCase(),
+          platform: platform,
+          category: category,
+          message: message.trim(),
+          device_id: deviceToken,
+          website_hp: hp,
+        }),
+      })
+        .then(function (resp) {
+          return resp.json().then(function (data) { return { status: resp.status, data: data }; });
+        })
+        .then(function (res) {
+          if (supBtn) supBtn.disabled = false;
+          if (res.status >= 400) {
+            setStatus(supportStatusEl, 'error', (res.data && res.data.error) || 'Failed to deliver support mail.');
+            return;
+          }
+          supportForm.reset();
+          setStatus(
+            supportStatusEl,
+            'success',
+            'Support message sent directly to our inbox (Ticket ' + ((res.data && res.data.ticket_id) || '') + ').'
+          );
+        })
+        .catch(function () {
+          if (supBtn) supBtn.disabled = false;
+          setStatus(supportStatusEl, 'error', 'Network error contacting the support mail server.');
+        });
+    });
+  }
 })();

@@ -1,0 +1,19 @@
+name = "local-flow-api"
+main = "src/index.js"
+compatibility_date = "2026-06-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "local-flow-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[vars]
+ALLOWED_ORIGIN = "https://sami12901.github.io"
+SUPPORT_FROM_EMAIL = "Local Flow Support <onboarding@resend.dev>"
+
+# Required Cloudflare Worker secrets (set with `npx wrangler secret put <NAME>`):
+#   HMAC_SECRET          - Random 32+ char string used for keyed HMAC-SHA256 email & device hashing
+#   DATA_ENCRYPTION_KEY  - Base64-encoded 32-byte key (256-bit) for AES-256-GCM encryption
+#   SUPPORT_TO_EMAIL     - Your private email inbox where support tickets will arrive
+#   RESEND_API_KEY       - (Option A) Free Resend.com API key for sending email directly
+#   WEB3FORMS_ACCESS_KEY - (Option B) Free Web3Forms key if using Web3Forms relay

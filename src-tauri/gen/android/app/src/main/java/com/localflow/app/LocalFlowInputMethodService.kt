@@ -19,7 +19,7 @@ class LocalFlowInputMethodService : InputMethodService() {
         }
 
         val micBtn = Button(this).apply {
-            text = "🎙 Speak with Local Flow"
+            text = "Speak with Local Flow"
             setTextColor(android.graphics.Color.parseColor("#1A1A1A"))
             setBackgroundColor(android.graphics.Color.parseColor("#E8D5FF"))
             setOnClickListener {

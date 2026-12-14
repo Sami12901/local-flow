@@ -1,4 +1,5 @@
-use crate::components::brand::SparkleMark;
+use crate::components::brand::{MicMark, SparkleMark};
+use crate::components::icons::{IconAlert, IconCheck, IconDownload};
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{DictationPhase, HistoryItem, SharedAppState};
@@ -89,13 +90,35 @@ pub fn HubHomeView(
                     <span class="mono-badge">"Hold Ctrl+Win"</span>
                     <button class="btn btn-lilac" on:click=toggle_dictation>
                         {move || if matches!(state.get().dictation_phase, DictationPhase::Idle) {
-                            "🎙 Start Dictating"
+                            view! {
+                                <span class="btn-icon"><MicMark size=15 /></span>
+                                <span>"Start Dictating"</span>
+                            }.into_any()
                         } else {
-                            "✓ Stop & Paste"
+                            view! {
+                                <span class="btn-icon"><IconCheck size=14 /></span>
+                                <span>"Stop & Paste"</span>
+                            }.into_any()
                         }}
                     </button>
                 </div>
             </div>
+
+            <Show when=move || !state.get().active_model_ready>
+                <div class="card model-alert-banner">
+                    <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+                        <span class="btn-icon" style="color:#f59e0b;"><IconAlert size=18 /></span>
+                        <div>
+                            <div style="font-weight:600;font-size:0.94rem;">"Speech model not downloaded yet"</div>
+                            <div style="font-size:0.84rem;color:var(--ink-muted);">"Download a lightweight 32–60 MB offline Whisper model once (or add a BYOK API key) to enable voice dictation."</div>
+                        </div>
+                    </div>
+                    <button class="btn btn-lilac" on:click=move |_| on_navigate.run("settings")>
+                        <span class="btn-icon"><IconDownload size=14 /></span>
+                        <span>"Download Model"</span>
+                    </button>
+                </div>
+            </Show>
 
             <div class="grid-3">
                 <div class="card">

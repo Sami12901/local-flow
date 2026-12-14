@@ -270,4 +270,6 @@ pub struct SharedAppState {
     pub stats: UsageStats,
     #[serde(default)]
     pub active_download: Option<ModelDownloadProgress>,
+    #[serde(default)]
+    pub active_model_ready: bool,
 }

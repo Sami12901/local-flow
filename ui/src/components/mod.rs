@@ -7,5 +7,6 @@ pub mod hub_notetaker;
 pub mod hub_scratchpad;
 pub mod hub_settings;
 pub mod hub_style_transforms;
+pub mod icons;
 pub mod onboarding;
 pub mod overlay;

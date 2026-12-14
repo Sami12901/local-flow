@@ -62,6 +62,17 @@ impl AppController {
         }
     }
 
+    fn is_configured_asr_ready(&self, prefs: &UserPrefs) -> bool {
+        match &prefs.asr_provider {
+            AsrProviderConfig::LocalWhisper { model_id, .. } => {
+                local_flow_asr::resolve_model_path(&self.models_dir, model_id).is_some()
+            }
+            AsrProviderConfig::LocalOnnx { .. } => false,
+            AsrProviderConfig::ByokOpenAiCompatible { api_key, .. }
+            | AsrProviderConfig::ByokDeepgram { api_key, .. } => !api_key.trim().is_empty(),
+        }
+    }
+
     fn refresh_stats(&self) {
         if let Ok(stats) = self.db.compute_usage_stats(Utc::now()) {
             let unread = self
@@ -72,6 +83,8 @@ impl AppController {
             if let Ok(mut guard) = self.shared.lock() {
                 guard.stats = stats;
                 guard.unread_notifications = unread;
+                let ready = self.is_configured_asr_ready(&guard.prefs);
+                guard.active_model_ready = ready;
             }
         }
     }
@@ -105,13 +118,32 @@ async fn start_dictation_internal(
         }
     }
 
-    let (device_id, sounds_on) = {
+    let (device_id, sounds_on, asr_missing) = {
         let guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
+        let missing = match &guard.prefs.asr_provider {
+            AsrProviderConfig::LocalWhisper { model_id, .. }
+                if local_flow_asr::resolve_model_path(&ctrl.models_dir, model_id).is_none() =>
+            {
+                Some(model_id.clone())
+            }
+            _ => None,
+        };
         (
             guard.prefs.override_audio_device_id.clone(),
             guard.prefs.enable_sounds,
+            missing,
         )
     };
+    if let Some(model_id) = asr_missing {
+        let msg =
+            format!("Download speech model '{model_id}' first in Settings -> Offline Models.");
+        if let Ok(mut guard) = ctrl.shared.lock() {
+            guard.dictation_phase = DictationPhase::Error(msg.clone());
+            guard.active_model_ready = false;
+        }
+        ctrl.broadcast_state(app);
+        return Err(msg);
+    }
 
     let ctx = ctrl.platform.detect_active_context();
     let session = RecordingSession::start(device_id.as_deref()).map_err(|e| e.to_string())?;
@@ -316,7 +348,7 @@ fn get_shared_state(ctrl: State<'_, Arc<AppController>>) -> Result<SharedAppStat
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn update_prefs(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
@@ -326,14 +358,16 @@ fn update_prefs(
     if let Ok(mut sm) = ctrl.shortcut_sm.lock() {
         sm.update_bindings(&prefs.shortcuts, prefs.triple_tap_notetaker);
     }
+    let ready = ctrl.is_configured_asr_ready(&prefs);
     if let Ok(mut guard) = ctrl.shared.lock() {
         guard.prefs = prefs;
+        guard.active_model_ready = ready;
     }
     ctrl.broadcast_state(&app);
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn start_dictation(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
@@ -367,7 +401,7 @@ fn list_history(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<HistoryItem>,
     ctrl.db.list_history(200, 0).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn toggle_revert_ai(
     ctrl: State<'_, Arc<AppController>>,
     id: String,
@@ -378,7 +412,7 @@ fn toggle_revert_ai(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn delete_history_item(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
@@ -392,7 +426,7 @@ fn delete_history_item(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn retry_history_audio(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
@@ -425,14 +459,14 @@ async fn retry_history_audio(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn copy_text(ctrl: State<'_, Arc<AppController>>, text: String) -> Result<(), String> {
     ctrl.platform
         .copy_text_to_clipboard(&text)
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn list_dictionary(
     ctrl: State<'_, Arc<AppController>>,
     is_snippet: Option<bool>,
@@ -442,7 +476,7 @@ fn list_dictionary(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn upsert_dictionary_entry(
     ctrl: State<'_, Arc<AppController>>,
     phrase: String,
@@ -454,14 +488,14 @@ fn upsert_dictionary_entry(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn delete_dictionary_entry(ctrl: State<'_, Arc<AppController>>, id: String) -> Result<(), String> {
     ctrl.db
         .delete_dictionary_entry(&id)
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn import_dictionary_csv(
     ctrl: State<'_, Arc<AppController>>,
     csv_text: String,
@@ -476,7 +510,7 @@ fn list_notes(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<NoteItem>, Stri
     ctrl.db.list_notes().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn upsert_note(
     ctrl: State<'_, Arc<AppController>>,
     note: NoteItem,
@@ -487,7 +521,7 @@ fn upsert_note(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn list_note_versions(
     ctrl: State<'_, Arc<AppController>>,
     note_id: String,
@@ -497,7 +531,7 @@ fn list_note_versions(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn run_transform_card(
     ctrl: State<'_, Arc<AppController>>,
     card_id: String,
@@ -519,7 +553,7 @@ async fn run_transform_card(
     .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn run_custom_prompt_on_text(
     ctrl: State<'_, Arc<AppController>>,
     instruction: String,
@@ -541,7 +575,7 @@ fn list_folders(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<FolderItem>, 
     ctrl.db.list_folders().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn create_folder(
     ctrl: State<'_, Arc<AppController>>,
     name: String,
@@ -557,7 +591,7 @@ fn list_todos(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<TodoItem>, Stri
     ctrl.db.list_todos(None).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn add_todo(
     ctrl: State<'_, Arc<AppController>>,
     meeting_id: Option<String>,
@@ -694,7 +728,7 @@ async fn stop_meeting_recording(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn save_meeting_notes(
     ctrl: State<'_, Arc<AppController>>,
     id: String,
@@ -711,7 +745,7 @@ fn save_meeting_notes(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn regenerate_meeting_summary(
     ctrl: State<'_, Arc<AppController>>,
     id: String,
@@ -731,7 +765,7 @@ async fn regenerate_meeting_summary(
     Ok(summary)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn ask_notetaker(
     ctrl: State<'_, Arc<AppController>>,
     meeting_id: Option<String>,
@@ -787,7 +821,7 @@ fn list_models(ctrl: State<'_, Arc<AppController>>) -> Vec<ModelCatalogEntry> {
     builtin_model_catalog(&ctrl.models_dir)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn download_model(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
@@ -907,6 +941,8 @@ async fn download_model(
             }
 
             set_dl_state("completed", final_size, final_size, None);
+            ctrl.refresh_stats();
+            ctrl.broadcast_state(&app);
             let _ = app.emit(
                 "local-flow://model-progress",
                 serde_json::json!({
@@ -933,7 +969,7 @@ async fn download_model(
 }
 
 /// Stop an in-flight download. The partial `.part` file is kept and resumes later.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn cancel_model_download(
     ctrl: State<'_, Arc<AppController>>,
     model_id: String,
@@ -947,8 +983,12 @@ fn cancel_model_download(
 }
 
 /// Delete a downloaded model (or its partial file) so it can be fetched again.
-#[tauri::command]
-async fn remove_model(ctrl: State<'_, Arc<AppController>>, model_id: String) -> Result<(), String> {
+#[tauri::command(rename_all = "snake_case")]
+async fn remove_model(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    model_id: String,
+) -> Result<(), String> {
     if let Ok(map) = ctrl.downloads.lock() {
         if let Some(flag) = map.get(&model_id) {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -956,7 +996,10 @@ async fn remove_model(ctrl: State<'_, Arc<AppController>>, model_id: String) -> 
     }
     delete_model(&ctrl.models_dir, &model_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    ctrl.refresh_stats();
+    ctrl.broadcast_state(&app);
+    Ok(())
 }
 
 /// Where models are stored, so the UI can show a real folder path.
@@ -994,7 +1037,7 @@ fn open_models_folder(ctrl: State<'_, Arc<AppController>>) -> Result<(), String>
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn export_backup_zip(ctrl: State<'_, Arc<AppController>>, path: String) -> Result<(), String> {
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
     ctrl.db
@@ -1002,7 +1045,7 @@ fn export_backup_zip(ctrl: State<'_, Arc<AppController>>, path: String) -> Resul
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn import_backup_zip(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
@@ -1112,7 +1155,7 @@ fn close_context_menu(app: AppHandle) -> Result<(), String> {
 /// Shrink/grow the transparent overlay window to exactly fit its pill.
 /// Without this the overlay keeps a fixed 250×58 window and the leftover
 /// transparent pixels read as a stray rectangle floating on the desktop.
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 fn resize_overlay(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
     let Some(win) = app.get_webview_window("overlay") else {
         return Ok(());
@@ -1233,13 +1276,27 @@ pub fn run() {
             let config_path = data_dir.join("config.json");
             let models_dir = data_dir.join("models");
 
-            let db = Database::open(&db_path).expect("failed to initialize local_flow.sqlite");
+            let db = Database::open(&db_path).unwrap_or_else(|err| {
+                tracing::error!("failed to initialize local_flow.sqlite ({err}); falling back");
+                let fallback = std::env::temp_dir().join("local_flow_fallback.sqlite");
+                Database::open(&fallback).unwrap_or_else(|_| {
+                    Database::open_in_memory().expect("in-memory sqlite failed")
+                })
+            });
             let prefs = load_prefs_from_disk(&config_path);
             let shortcut_sm = Arc::new(Mutex::new(ShortcutStateMachine::new(
                 &prefs.shortcuts,
                 prefs.triple_tap_notetaker,
             )));
             let stats = db.compute_usage_stats(Utc::now()).unwrap_or_default();
+            let active_model_ready = match &prefs.asr_provider {
+                AsrProviderConfig::LocalWhisper { model_id, .. } => {
+                    local_flow_asr::resolve_model_path(&models_dir, model_id).is_some()
+                }
+                AsrProviderConfig::LocalOnnx { .. } => false,
+                AsrProviderConfig::ByokOpenAiCompatible { api_key, .. }
+                | AsrProviderConfig::ByokDeepgram { api_key, .. } => !api_key.trim().is_empty(),
+            };
 
             let shared = Arc::new(Mutex::new(SharedAppState {
                 dictation_phase: DictationPhase::Idle,
@@ -1252,6 +1309,7 @@ pub fn run() {
                 prefs: prefs.clone(),
                 stats,
                 active_download: None,
+                active_model_ready,
             }));
 
             let ctrl = Arc::new(AppController {

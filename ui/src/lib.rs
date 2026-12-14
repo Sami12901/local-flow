@@ -9,6 +9,9 @@ use crate::components::hub_notetaker::HubNotetakerView;
 use crate::components::hub_scratchpad::HubScratchpadView;
 use crate::components::hub_settings::HubSettingsView;
 use crate::components::hub_style_transforms::{HubStyleView, HubTransformsView};
+use crate::components::icons::{
+    IconBell, IconClose, IconMonitor, IconMoon, IconPanelLeft, IconSun, NavIcon,
+};
 use crate::components::onboarding::OnboardingView;
 use crate::components::overlay::{ContextMenuView, OverlayView};
 use leptos::prelude::*;
@@ -154,17 +157,17 @@ fn HubShell(state: ReadSignal<SharedAppState>) -> impl IntoView {
     };
 
     let nav_items = [
-        ("home", "🏠", "Home"),
-        ("notetaker", "🎙", "Notetaker"),
-        ("dictionary", "📖", "Dictionary"),
-        ("snippets", "⚡", "Snippets"),
-        ("style", "✒️", "Style"),
-        ("transforms", "✨", "Transforms"),
-        ("scratchpad", "📝", "Scratchpad"),
-        ("insights", "📊", "Insights"),
+        ("home", "Home"),
+        ("notetaker", "Notetaker"),
+        ("dictionary", "Dictionary"),
+        ("snippets", "Snippets"),
+        ("style", "Style"),
+        ("transforms", "Transforms"),
+        ("scratchpad", "Scratchpad"),
+        ("insights", "Insights"),
     ];
 
-    let bottom_items = [("settings", "⚙️", "Settings"), ("help", "❓", "Help")];
+    let bottom_items = [("settings", "Settings"), ("help", "Help")];
 
     view! {
         <Show
@@ -186,12 +189,12 @@ fn HubShell(state: ReadSignal<SharedAppState>) -> impl IntoView {
                     </div>
 
                     <div class="nav-group">
-                        {nav_items.into_iter().map(|(id, icon, label)| view! {
+                        {nav_items.into_iter().map(|(id, label)| view! {
                             <button
                                 class=move || if active_page.get() == id { "nav-item active" } else { "nav-item" }
                                 on:click=move |_| set_active_page.set(id)
                             >
-                                <span>{icon}</span>
+                                <span class="nav-icon"><NavIcon kind=id size=16 /></span>
                                 <Show when=move || !sidebar_collapsed.get()>
                                     <span>{label}</span>
                                 </Show>
@@ -200,12 +203,12 @@ fn HubShell(state: ReadSignal<SharedAppState>) -> impl IntoView {
                     </div>
 
                     <div class="nav-bottom">
-                        {bottom_items.into_iter().map(|(id, icon, label)| view! {
+                        {bottom_items.into_iter().map(|(id, label)| view! {
                             <button
                                 class=move || if active_page.get() == id { "nav-item active" } else { "nav-item" }
                                 on:click=move |_| set_active_page.set(id)
                             >
-                                <span>{icon}</span>
+                                <span class="nav-icon"><NavIcon kind=id size=16 /></span>
                                 <Show when=move || !sidebar_collapsed.get()>
                                     <span>{label}</span>
                                 </Show>
@@ -222,17 +225,28 @@ fn HubShell(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                 title="Toggle Sidebar (Ctrl+E)"
                                 on:click=move |_| set_sidebar_collapsed.update(|v| *v = !*v)
                             >
-                                "☰"
+                                <IconPanelLeft size=16 />
                             </button>
                             <button
                                 class="mono-badge"
                                 style="cursor:pointer;"
+                                title="Click to manage offline speech models & API engines"
                                 on:click=move |_| set_active_page.set("settings")
                             >
-                                {move || match &state.get().prefs.asr_provider {
-                                    local_flow_core::AsrProviderConfig::LocalWhisper { model_id, .. } => format!("Local: {model_id}"),
-                                    local_flow_core::AsrProviderConfig::ByokOpenAiCompatible { provider_name, .. } => format!("BYOK: {provider_name}"),
-                                    _ => "ASR Ready".into(),
+                                <span class=move || if state.get().active_model_ready { "status-dot ready" } else { "status-dot missing" }></span>
+                                {move || {
+                                    let s = state.get();
+                                    match &s.prefs.asr_provider {
+                                        local_flow_core::AsrProviderConfig::LocalWhisper { model_id, .. } => {
+                                            if s.active_model_ready {
+                                                format!("Local: {model_id}")
+                                            } else {
+                                                format!("Setup model: {model_id}")
+                                            }
+                                        }
+                                        local_flow_core::AsrProviderConfig::ByokOpenAiCompatible { provider_name, .. } => format!("BYOK: {provider_name}"),
+                                        _ => "ASR Engine".into(),
+                                    }
                                 }}
                             </button>
                         </div>
@@ -246,6 +260,7 @@ fn HubShell(state: ReadSignal<SharedAppState>) -> impl IntoView {
                             </button>
                             <button
                                 class="btn btn-sm"
+                                title="Notifications"
                                 on:click=move |_| {
                                     set_notif_open.update(|v| *v = !*v);
                                     wasm_bindgen_futures::spawn_local(async move {
@@ -256,16 +271,17 @@ fn HubShell(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                     });
                                 }
                             >
+                                <span class="btn-icon"><IconBell size=14 /></span>
                                 {move || {
                                     let unread = state.get().unread_notifications;
-                                    if unread > 0 { format!("🔔 {unread}") } else { "🔔".into() }
+                                    if unread > 0 { format!("{unread}") } else { String::new() }
                                 }}
                             </button>
                             <button class="btn btn-sm" on:click=toggle_theme title="Cycle Theme (Light / Dark / System)">
                                 {move || match state.get().prefs.theme {
-                                    ThemeMode::Light => "☀️ Light",
-                                    ThemeMode::Dark => "🌙 Dark",
-                                    ThemeMode::System => "💻 System",
+                                    ThemeMode::Light => view! { <span class="btn-icon"><IconSun size=14 /></span><span>"Light"</span> }.into_any(),
+                                    ThemeMode::Dark => view! { <span class="btn-icon"><IconMoon size=14 /></span><span>"Dark"</span> }.into_any(),
+                                    ThemeMode::System => view! { <span class="btn-icon"><IconMonitor size=14 /></span><span>"System"</span> }.into_any(),
                                 }}
                             </button>
                         </div>
@@ -275,7 +291,7 @@ fn HubShell(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         <div style="position:fixed;top:64px;right:24px;width:320px;z-index:50;" class="card">
                             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
                                 <span style="font-weight:600;">"Notifications"</span>
-                                <button class="btn btn-sm btn-ghost" on:click=move |_| set_notif_open.set(false)>"✕"</button>
+                                <button class="btn btn-sm btn-ghost" on:click=move |_| set_notif_open.set(false)><IconClose size=13 /></button>
                             </div>
                             <Show
                                 when=move || !notifs.get().is_empty()
@@ -329,11 +345,19 @@ fn HubShell(state: ReadSignal<SharedAppState>) -> impl IntoView {
 
                 // Android / Compact Bottom Tab Bar
                 <nav class="mobile-nav">
-                    <button class="btn btn-sm btn-ghost" on:click=move |_| set_active_page.set("home")>"Home"</button>
-                    <button class="btn btn-sm btn-ghost" on:click=move |_| set_active_page.set("dictionary")>"Dict"</button>
-                    <button class="btn btn-sm btn-ghost" on:click=move |_| set_active_page.set("snippets")>"Snippets"</button>
-                    <button class="btn btn-sm btn-ghost" on:click=move |_| set_active_page.set("notetaker")>"Notes"</button>
-                    <button class="btn btn-sm btn-ghost" on:click=move |_| set_active_page.set("settings")>"Settings"</button>
+                    { [("home", "Home"), ("dictionary", "Dict"), ("snippets", "Snippets"), ("notetaker", "Notes"), ("settings", "Settings")]
+                        .into_iter()
+                        .map(|(id, label)| view! {
+                            <button
+                                class=move || if active_page.get() == id { "mobile-tab active" } else { "mobile-tab" }
+                                on:click=move |_| set_active_page.set(id)
+                            >
+                                <NavIcon kind=id size=18 />
+                                <span>{label}</span>
+                            </button>
+                        })
+                        .collect_view()
+                    }
                 </nav>
             </div>
         </Show>

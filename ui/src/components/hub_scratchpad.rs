@@ -1,4 +1,5 @@
 use crate::components::brand::SparkleMark;
+use crate::components::icons::{IconClock, IconClose, IconPanelLeft, IconPin};
 use crate::tauri_bridge;
 use chrono::Utc;
 use leptos::prelude::*;
@@ -119,8 +120,8 @@ pub fn HubScratchpadView(
         <div style=if standalone_window { "display:flex;flex-direction:column;height:100vh;background:var(--bg-ivory);" } else { "display:flex;flex-direction:column;height:calc(100vh - 96px);" }>
             // Tab strip (up to 5 tabs like Wispr Flow Scratchpad)
             <div class="tab-strip">
-                <button class="btn btn-sm btn-ghost" on:click=move |_| set_sidebar_open.update(|v| *v = !*v)>
-                    "☰"
+                <button class="btn btn-sm btn-ghost" title="Toggle Notes Sidebar" on:click=move |_| set_sidebar_open.update(|v| *v = !*v)>
+                    <IconPanelLeft size=15 />
                 </button>
                 <For
                     each=move || open_tabs.get()
@@ -143,7 +144,7 @@ pub fn HubScratchpadView(
                             >
                                 <span style="max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{title}</span>
                                 <span
-                                    style="opacity:0.6;font-size:0.75rem;"
+                                    style="opacity:0.65;display:inline-flex;align-items:center;"
                                     on:click=move |ev: web_sys::MouseEvent| {
                                         ev.stop_propagation();
                                         set_open_tabs.update(|t| t.retain(|x| x != &tid_close));
@@ -152,7 +153,7 @@ pub fn HubScratchpadView(
                                         }
                                     }
                                 >
-                                    "✕"
+                                    <IconClose size=11 />
                                 </span>
                             </div>
                         }
@@ -198,8 +199,9 @@ pub fn HubScratchpadView(
                                         }
                                     >
                                         <div style="min-width:0;">
-                                            <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                                                {if n.pinned { "📌 " } else { "" }}{n.title.clone()}
+                                            <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:center;gap:5px;">
+                                                {if n.pinned { view! { <span style="display:inline-flex;opacity:0.8;"><IconPin size=12 /></span> }.into_any() } else { view! { <span></span> }.into_any() }}
+                                                <span>{n.title.clone()}</span>
                                             </div>
                                             <div style="font-size:0.75rem;color:var(--ink-muted);font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                                                 {n.content_preview.clone()}
@@ -268,7 +270,8 @@ pub fn HubScratchpadView(
                                                     });
                                                 }
                                             >
-                                                "🕒 Versions"
+                                                <span class="btn-icon"><IconClock size=13 /></span>
+                                                "Versions"
                                             </button>
                                             <button
                                                 class="btn btn-sm btn-teal"
@@ -295,8 +298,8 @@ pub fn HubScratchpadView(
                                         <button class="btn btn-sm" on:click=move |_| wrap_selection_snippet("*italic* ")>"I"</button>
                                         <button class="btn btn-sm" on:click=move |_| wrap_selection_snippet("~~strike~~ ")>"S"</button>
                                         <button class="btn btn-sm" on:click=move |_| wrap_selection_snippet("`code` ")>"</>"</button>
-                                        <button class="btn btn-sm" on:click=move |_| wrap_selection_snippet("\n- ")>"• List"</button>
-                                        <button class="btn btn-sm" on:click=move |_| wrap_selection_snippet("\n> ")>"❝ Quote"</button>
+                                        <button class="btn btn-sm" on:click=move |_| wrap_selection_snippet("\n- ")>"List"</button>
+                                        <button class="btn btn-sm" on:click=move |_| wrap_selection_snippet("\n> ")>"Quote"</button>
                                         <button class="btn btn-sm" on:click=move |_| wrap_selection_snippet("\n::: Toggle\n\n:::\n")>"::: Toggle"</button>
                                     </div>
 

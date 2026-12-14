@@ -46,13 +46,13 @@ val keystoreKeyPassword = (project.findProperty("localFlowKeyPassword")
     ?: keystorePassword) as String
 
 android {
-    compileSdk = 37
+    compileSdk = 36
     namespace = "com.localflow.app"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "com.localflow.app"
         minSdk = 24
-        targetSdk = 37
+        targetSdk = 35
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
         ndk {
@@ -61,7 +61,7 @@ android {
         }
         externalNativeBuild {
             cmake {
-                arguments += listOf("-DANDROID_STL=c++_shared")
+                arguments += listOf("-DANDROID_STL=c++_static")
             }
         }
     }
@@ -123,10 +123,10 @@ android {
     }
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            useLegacyPackaging = true
         }
         resources {
-            excludes += setOf("META-INF/*.kotlin_module", "**/kotlin/**")
+            excludes += setOf("META-INF/*.kotlin_module")
         }
     }
     splits {

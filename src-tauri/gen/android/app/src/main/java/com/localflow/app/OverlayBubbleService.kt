@@ -92,17 +92,21 @@ class OverlayBubbleService : Service(), SensorEventListener {
         val notification = builder
             .setContentTitle("Local Flow Ready")
             .setContentText("Tap floating orb to dictate offline")
-            .setSmallIcon(R.drawable.flow_mark_light)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentIntent(launchIntent)
             .setOngoing(true)
             .build()
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             } else {
                 startForeground(101, notification)
             }
         } catch (_: Throwable) {
+            try {
+                startForeground(101, notification)
+            } catch (_: Throwable) {
+            }
         }
     }
 

@@ -1,3 +1,4 @@
+use crate::components::icons::{IconRecordDot, IconStop};
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{FolderItem, MeetingItem, MeetingPhase, SharedAppState, TodoItem};
@@ -121,7 +122,8 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                     });
                                 }
                             >
-                                {format!("■ Stop ({:02}:{:02})", elapsed_secs / 60, elapsed_secs % 60)}
+                                <span class="btn-icon"><IconStop size=12 /></span>
+                                {format!("Stop ({:02}:{:02})", elapsed_secs / 60, elapsed_secs % 60)}
                             </button>
                         }.into_any(),
                         _ => view! {
@@ -134,7 +136,8 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                     });
                                 }
                             >
-                                "● Start Recording"
+                                <span class="btn-icon"><IconRecordDot size=12 /></span>
+                                "Start Recording"
                             </button>
                         }.into_any(),
                     }}

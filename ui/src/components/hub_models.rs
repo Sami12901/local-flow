@@ -1,3 +1,4 @@
+use crate::components::icons::IconFolder;
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{AsrProviderConfig, ModelCatalogEntry, SharedAppState, UserPrefs};
@@ -149,7 +150,8 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                             });
                         }
                     >
-                        "Open folder"
+                        <span class="btn-icon"><IconFolder size=14 /></span>
+                        <span>"Open folder"</span>
                     </button>
                 </div>
             </div>

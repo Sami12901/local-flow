@@ -1,4 +1,5 @@
 use crate::components::brand::{FlowMark, SparkleMark};
+use crate::components::icons::{IconCheck, IconClose, IconGrip};
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{DictationPhase, MeetingPhase, SharedAppState};
@@ -38,7 +39,7 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 if matches!(meeting(), MeetingPhase::Recording { .. }) {
                     (214.0, 44.0)
                 } else if show_always() {
-                    (148.0, 44.0)
+                    (138.0, 42.0)
                 } else {
                     (46.0, 46.0)
                 }
@@ -114,7 +115,7 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         view! {
                             <div
                                 class="flow-bar is-idle"
-                                title="Click to dictate. Drag grip to move. Right-click for options."
+                                title="Click to dictate (Ctrl+Win). Drag grip to move. Right-click for options."
                                 on:click=start_hands_free
                             >
                                 <span
@@ -129,11 +130,13 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                         });
                                     }
                                 >
-                                    "⋮"
+                                    <IconGrip size=11 />
                                 </span>
                                 <span class="flow-bar-mic"><FlowMark size=16 tone="light" /></span>
                                 <span class="flow-bar-label">"Dictate"</span>
-                                <span class="flow-bar-hint">"⌃⌘"</span>
+                                <span class="idle-bars" aria-hidden="true">
+                                    <span></span><span></span><span></span>
+                                </span>
                             </div>
                         }.into_any()
                     } else {
@@ -156,7 +159,7 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                 title="Cancel (Esc)"
                                 on:click=cancel_dictation
                             >
-                                "✕"
+                                <IconClose size=12 />
                             </button>
                             {if is_cmd {
                                 view! {
@@ -182,7 +185,7 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                 title="Confirm & paste (Enter)"
                                 on:click=confirm_dictation
                             >
-                                "✓"
+                                <IconCheck size=12 />
                             </button>
                         </div>
                     }.into_any()
@@ -196,7 +199,7 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 DictationPhase::Error(msg) => view! {
                     <div class="flow-bar is-error">
                         <span class="flow-bar-error-text" title=msg.clone()>{msg.clone()}</span>
-                        <button class="bar-btn bar-btn-ghost" on:click=cancel_dictation>"✕"</button>
+                        <button class="bar-btn bar-btn-ghost" on:click=cancel_dictation><IconClose size=12 /></button>
                     </div>
                 }.into_any(),
             }}

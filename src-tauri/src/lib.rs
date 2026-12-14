@@ -248,9 +248,11 @@ async fn stop_and_transcribe_internal(app: &AppHandle, ctrl: &AppController) -> 
         .await
         {
             Ok(CommandOutcome::OpenWebSearchUrl(url)) => {
-                #[allow(deprecated)]
-                {
-                    let _ = tauri_plugin_shell::ShellExt::shell(app).open(&url, None);
+                if url.starts_with("https://") {
+                    #[allow(deprecated)]
+                    {
+                        let _ = tauri_plugin_shell::ShellExt::shell(app).open(&url, None);
+                    }
                 }
                 final_text = output.text.clone();
             }
@@ -1392,7 +1394,9 @@ fn import_backup_zip(
     ctrl: State<'_, Arc<AppController>>,
     path: String,
 ) -> Result<(), String> {
-    let prefs = ctrl.db.import_backup_zip(path).map_err(|e| e.to_string())?;
+    let existing = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    let mut prefs = ctrl.db.import_backup_zip(path).map_err(|e| e.to_string())?;
+    prefs.restore_empty_secrets_from(&existing);
     ctrl.save_prefs_to_disk(&prefs);
     if let Ok(mut guard) = ctrl.shared.lock() {
         guard.prefs = prefs;

@@ -227,10 +227,31 @@
     };
   }
 
+  function sanitizeGitHubUrl(rawUrl) {
+    var fallback = 'https://github.com/' + REPO + '/releases';
+    if (typeof rawUrl !== 'string' || !rawUrl) return fallback;
+    try {
+      var u = new URL(rawUrl);
+      if (u.protocol !== 'https:') return fallback;
+      var host = u.hostname.toLowerCase();
+      if (
+        host === 'github.com' ||
+        host === 'objects.githubusercontent.com' ||
+        host === 'release-assets.githubusercontent.com' ||
+        host === 'github-releases.githubusercontent.com' ||
+        host === 'codeload.github.com'
+      ) {
+        return u.toString();
+      }
+    } catch (_) {}
+    return fallback;
+  }
+
   function makeButton(href, text, cls, sizeBytes, count) {
     var wrap = document.createElement('div');
     var a = document.createElement('a');
-    a.href = href;
+    a.href = sanitizeGitHubUrl(href);
+    a.rel = 'noopener noreferrer';
     a.className = 'btn ' + cls;
     a.textContent = text;
     wrap.appendChild(a);
@@ -272,26 +293,27 @@
     var smartLbl = document.getElementById('smart-download-label');
     if (smartBtn && smartLbl) {
       if (os === 'android' && picked.apk) {
-        smartBtn.href = picked.apk.browser_download_url;
+        smartBtn.href = sanitizeGitHubUrl(picked.apk.browser_download_url);
         smartLbl.textContent = 'Download APK (' + tag + ')';
       } else if (os === 'linux' && (picked.appimage || picked.deb)) {
         var lx = picked.appimage || picked.deb;
-        smartBtn.href = lx.browser_download_url;
+        smartBtn.href = sanitizeGitHubUrl(lx.browser_download_url);
         smartLbl.textContent = 'Download for Linux (' + tag + ')';
       } else if (picked.exe || picked.msi) {
         var win = picked.exe || picked.msi;
-        smartBtn.href = win.browser_download_url;
+        smartBtn.href = sanitizeGitHubUrl(win.browser_download_url);
         smartLbl.textContent = 'Download for Windows (' + tag + ')';
       } else {
-        smartBtn.href = latest.html_url || ('https://github.com/' + REPO + '/releases/latest');
+        smartBtn.href = sanitizeGitHubUrl(latest.html_url || ('https://github.com/' + REPO + '/releases/latest'));
         smartLbl.textContent = 'Download ' + tag;
       }
+      smartBtn.rel = 'noopener noreferrer';
     }
 
     // Windows container
     var winBox = document.getElementById('dl-windows');
     if (winBox) {
-      winBox.innerHTML = '';
+      winBox.replaceChildren();
       if (picked.exe) {
         winBox.appendChild(makeButton(picked.exe.browser_download_url, 'Download Setup (.exe)', 'btn-lilac', picked.exe.size, picked.exe.download_count));
       }
@@ -306,7 +328,7 @@
     // Android container
     var andBox = document.getElementById('dl-android');
     if (andBox) {
-      andBox.innerHTML = '';
+      andBox.replaceChildren();
       if (picked.apk) {
         andBox.appendChild(makeButton(picked.apk.browser_download_url, 'Download Signed APK', 'btn-teal', picked.apk.size, picked.apk.download_count));
       } else {
@@ -317,7 +339,7 @@
     // Linux container
     var linBox = document.getElementById('dl-linux');
     if (linBox) {
-      linBox.innerHTML = '';
+      linBox.replaceChildren();
       if (picked.appimage) {
         linBox.appendChild(makeButton(picked.appimage.browser_download_url, 'Download AppImage', 'btn-outline', picked.appimage.size, picked.appimage.download_count));
       }
@@ -403,7 +425,7 @@
   function renderReleaseFeed(releases) {
     var feed = document.getElementById('releases-feed');
     if (!feed) return;
-    feed.innerHTML = '';
+    feed.replaceChildren();
 
     releases.forEach(function (rel, idx) {
       var parsed = parseReleaseBullets(rel.body);
@@ -469,7 +491,8 @@
         rel.assets.forEach(function (a) {
           var aEl = document.createElement('a');
           aEl.className = 'asset-mini-link';
-          aEl.href = a.browser_download_url;
+          aEl.href = sanitizeGitHubUrl(a.browser_download_url);
+          aEl.rel = 'noopener noreferrer';
           aEl.textContent = a.name + (a.size ? ' (' + formatMb(a.size) + ')' : '');
           footer.appendChild(aEl);
         });
@@ -533,7 +556,8 @@
   // ---------------------------------------------------------------------------
   // Set `window.LOCAL_FLOW_API_BASE = 'https://local-flow-api.<your-subdomain>.workers.dev'`
   // (or deploy `cloudflare-worker/` and paste your Worker URL below).
-  var API_BASE = (window.LOCAL_FLOW_API_BASE || '').replace(/\/+$/, '');
+  var rawApiBase = (window.LOCAL_FLOW_API_BASE || '').replace(/\/+$/, '');
+  var API_BASE = /^https:\/\/[a-z0-9.-]+$/i.test(rawApiBase) ? rawApiBase : '';
   var DEVICE_ID_KEY = 'lf_device_token_v1';
   var REVIEW_LOCK_KEY = 'lf_review_submitted_v1';
   var EMAIL_HASHES_KEY = 'lf_review_email_hashes_v1';
@@ -549,7 +573,8 @@
 
   function writeCookie(name, val) {
     try {
-      document.cookie = name + '=' + encodeURIComponent(val) + '; path=/; max-age=31536000; SameSite=Lax';
+      var secureFlag = location.protocol === 'https:' ? '; Secure' : '';
+      document.cookie = name + '=' + encodeURIComponent(val) + '; path=/; max-age=31536000; SameSite=Lax' + secureFlag;
     } catch (_) {}
   }
 
@@ -669,7 +694,7 @@
     if (scoreEl) scoreEl.textContent = avg > 0 ? avg.toFixed(1) : '0.0';
     if (countEl) countEl.textContent = count + (count === 1 ? ' verified review' : ' verified reviews');
 
-    listEl.innerHTML = '';
+    listEl.replaceChildren();
     if (!reviews || reviews.length === 0) {
       var empty = document.createElement('div');
       empty.className = 'release-skeleton';
@@ -728,7 +753,7 @@
       comment.textContent = rev.comment || '';
       card.appendChild(comment);
 
-      if (rev.image_data && /^data:image\/(png|jpeg|jpg|webp);base64,/.test(rev.image_data)) {
+      if (rev.image_data && /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(rev.image_data)) {
         var img = document.createElement('img');
         img.className = 'review-thumb';
         img.src = rev.image_data;

@@ -839,11 +839,14 @@ pub async fn run_llm_prompt(
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| LocalFlowError::Network(e.to_string()))?;
+                .map_err(|e| {
+                    LocalFlowError::Network(redact_secret(&e.without_url().to_string(), api_key))
+                })?;
             if !resp.status().is_success() {
                 let txt = resp.text().await.unwrap_or_default();
                 return Err(LocalFlowError::Network(format!(
-                    "{provider_name} LLM error: {txt}"
+                    "{provider_name} LLM error: {}",
+                    redact_secret(&txt, api_key)
                 )));
             }
             let json: serde_json::Value = resp
@@ -860,8 +863,7 @@ pub async fn run_llm_prompt(
                 return Err(LocalFlowError::Config("Gemini API key is empty".into()));
             }
             let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={}",
-                api_key.trim()
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             );
             let body = serde_json::json!({
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -869,13 +871,19 @@ pub async fn run_llm_prompt(
             });
             let resp = client
                 .post(&url)
+                .header("x-goog-api-key", api_key.trim())
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| LocalFlowError::Network(e.to_string()))?;
+                .map_err(|e| {
+                    LocalFlowError::Network(redact_secret(&e.without_url().to_string(), api_key))
+                })?;
             if !resp.status().is_success() {
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(LocalFlowError::Network(format!("Gemini error: {txt}")));
+                return Err(LocalFlowError::Network(format!(
+                    "Gemini error: {}",
+                    redact_secret(&txt, api_key)
+                )));
             }
             let json: serde_json::Value = resp
                 .json()
@@ -903,10 +911,15 @@ pub async fn run_llm_prompt(
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| LocalFlowError::Network(e.to_string()))?;
+                .map_err(|e| {
+                    LocalFlowError::Network(redact_secret(&e.without_url().to_string(), api_key))
+                })?;
             if !resp.status().is_success() {
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(LocalFlowError::Network(format!("Anthropic error: {txt}")));
+                return Err(LocalFlowError::Network(format!(
+                    "Anthropic error: {}",
+                    redact_secret(&txt, api_key)
+                )));
             }
             let json: serde_json::Value = resp
                 .json()
@@ -918,6 +931,14 @@ pub async fn run_llm_prompt(
                 .to_string())
         }
     }
+}
+
+fn redact_secret(msg: &str, secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return msg.to_string();
+    }
+    msg.replace(trimmed, "[REDACTED]")
 }
 
 fn urlencoding_simple(s: &str) -> String {

@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import worker, { encryptAesGcm, decryptAesGcm } from '../src/index.js';
+import worker, { encryptAesGcm, decryptAesGcm, sanitizeImageDataUrl } from '../src/index.js';
 
 function createMockD1() {
   const reviews = [];
   const support = [];
+  const rateLimits = new Map();
   return {
     _reviews: reviews,
     _support: support,
+    _rateLimits: rateLimits,
     prepare(sql) {
       let bound = [];
       const stmt = {
@@ -19,6 +21,9 @@ function createMockD1() {
           if (sql.includes('FROM reviews WHERE email_hmac = ? OR device_hmac = ?')) {
             const [emailHmac, deviceHmac] = bound;
             return reviews.find((r) => r.email_hmac === emailHmac || r.device_hmac === deviceHmac) || null;
+          }
+          if (sql.includes('FROM rate_limits WHERE rate_key = ?')) {
+            return rateLimits.get(bound[0]) || null;
           }
           return null;
         },
@@ -40,6 +45,17 @@ function createMockD1() {
           return { results: [] };
         },
         async run() {
+          if (sql.startsWith('INSERT OR REPLACE INTO rate_limits')) {
+            const [rateKey, windowStart] = bound;
+            rateLimits.set(rateKey, { window_start: windowStart, hit_count: 1 });
+            return { success: true };
+          }
+          if (sql.startsWith('UPDATE rate_limits SET hit_count = ?')) {
+            const [hitCount, rateKey] = bound;
+            const prev = rateLimits.get(rateKey) || { window_start: 0 };
+            rateLimits.set(rateKey, { window_start: prev.window_start, hit_count: hitCount });
+            return { success: true };
+          }
           if (sql.startsWith('INSERT INTO reviews')) {
             const [id, display_name, rating, comment, image_data, email_hmac, device_hmac, encrypted_email, created_at] =
               bound;
@@ -73,36 +89,103 @@ function createMockD1() {
   };
 }
 
-function makeEnv(mockDb, sentEmails) {
+function makeEnv(mockDb, sentEmails, overrides = {}) {
   return {
     DB: mockDb,
     ALLOWED_ORIGIN: 'https://sami12901.github.io',
-    HMAC_SECRET: 'test-hmac-secret-key-2026',
-    DATA_ENCRYPTION_KEY: 'test-aes-256-encryption-secret-key',
+    HMAC_SECRET: 'test-hmac-secret-key-min-32-chars-2026!!',
+    DATA_ENCRYPTION_KEY: 'test-aes-256-encryption-secret-32c!!',
     SUPPORT_TO_EMAIL: 'owner@example.com',
     RESEND_API_KEY: 're_test_key',
     FETCH_IMPL: async (url, opts) => {
       sentEmails.push({ url, body: JSON.parse(opts.body) });
       return new Response(JSON.stringify({ id: 'email_123' }), { status: 200 });
     },
+    ...overrides,
   };
 }
 
-test('AES-256-GCM encrypts and decrypts user email & support payloads cleanly', async () => {
-  const cipher = await encryptAesGcm('secret-key-material', 'alice@example.com');
-  assert.ok(cipher.startsWith('v1:'));
+test('fail-closed rejects missing, weak, or identical Worker secrets with 503', async () => {
+  const db = createMockD1();
+  const baseBody = JSON.stringify({
+    display_name: 'Tester',
+    email: 'tester@example.com',
+    rating: 5,
+    comment: 'Trying missing secret validation check!',
+  });
+
+  for (const badEnv of [
+    makeEnv(db, [], { HMAC_SECRET: '', DATA_ENCRYPTION_KEY: '' }),
+    makeEnv(db, [], { HMAC_SECRET: 'short', DATA_ENCRYPTION_KEY: 'test-aes-256-encryption-secret-32c!!' }),
+    makeEnv(db, [], {
+      HMAC_SECRET: 'identical-32-character-secret-key!!',
+      DATA_ENCRYPTION_KEY: 'identical-32-character-secret-key!!',
+    }),
+  ]) {
+    const req = new Request('https://worker.test/api/reviews', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Device-Token': 'dev-1' },
+      body: baseBody,
+    });
+    const res = await worker.fetch(req, badEnv);
+    assert.equal(res.status, 503);
+  }
+});
+
+test('HKDF AES-256-GCM encrypts (v2:) and decrypts cleanly', async () => {
+  const secret = 'test-aes-256-encryption-secret-32c!!';
+  const cipher = await encryptAesGcm(secret, 'alice@example.com');
+  assert.ok(cipher.startsWith('v2:'));
   assert.ok(!cipher.includes('alice@example.com'));
-  const plain = await decryptAesGcm('secret-key-material', cipher);
+  const plain = await decryptAesGcm(secret, cipher);
   assert.equal(plain, 'alice@example.com');
 });
 
-test('reviews enforce 1 per email, 1 per device, hide emails, and support valid images', async () => {
+test('server strips PNG tEXt/eXIf metadata and JPEG EXIF APP1 while rejecting forged magic bytes', () => {
+  // Craft minimal JPEG with APP1 EXIF marker containing GPS marker string
+  const exifText = new TextEncoder().encode('Exif\0\0GPSLatLonSecret');
+  const app1Len = exifText.length + 2;
+  const fakeJpeg = new Uint8Array([
+    0xff, 0xd8, // SOI
+    0xff, 0xe1, (app1Len >> 8) & 0xff, app1Len & 0xff, ...exifText, // APP1 EXIF
+    0xff, 0xc0, 0x00, 0x05, 0x08, 0x00, 0x01, // minimal SOF0
+    0xff, 0xda, 0x00, 0x04, 0x01, 0x00, // SOS + data
+    0xff, 0xd9, // EOI
+  ]);
+  let bin = '';
+  for (const b of fakeJpeg) bin += String.fromCharCode(b);
+  const cleaned = sanitizeImageDataUrl('data:image/jpeg;base64,' + btoa(bin));
+  assert.ok(cleaned.startsWith('data:image/jpeg;base64,'));
+  const cleanedBytes = Buffer.from(cleaned.split(',')[1], 'base64');
+  assert.equal(cleanedBytes.includes(Buffer.from('GPSLatLonSecret')), false);
+
+  // Reject disguised text payload pretending to be PNG
+  assert.throws(
+    () => sanitizeImageDataUrl('data:image/png;base64,' + Buffer.from('<script>alert(1)</script>').toString('base64')),
+    /Unsupported or forged image binary signature/
+  );
+});
+
+test('strict CORS blocks unapproved localhost unless ALLOW_LOCALHOST=1', async () => {
+  const db = createMockD1();
+  const env = makeEnv(db, []);
+  const res = await worker.fetch(
+    new Request('https://worker.test/api/health', {
+      headers: { Origin: 'http://localhost:8080' },
+    }),
+    env
+  );
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://sami12901.github.io');
+  assert.equal(res.headers.get('X-Content-Type-Options'), 'nosniff');
+});
+
+test('reviews enforce 1 per email, 1 per device, hide emails, and strip PNG metadata', async () => {
   const db = createMockD1();
   const sent = [];
   const env = makeEnv(db, sent);
 
-  // Valid review with compressed PNG data URL
-  const pngTiny = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const pngTiny =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
   const req1 = new Request('https://worker.test/api/reviews', {
     method: 'POST',
     headers: {
@@ -126,12 +209,11 @@ test('reviews enforce 1 per email, 1 per device, hide emails, and support valid 
   assert.equal(body1.review.verified_email, true);
   assert.equal(body1.review.email, undefined);
 
-  // Confirm stored email is encrypted + hashed in D1 (never plaintext)
   assert.equal(db._reviews.length, 1);
-  assert.ok(db._reviews[0].encrypted_email.startsWith('v1:'));
+  assert.ok(db._reviews[0].encrypted_email.startsWith('v2:'));
   assert.ok(!JSON.stringify(db._reviews[0]).includes('rafi.ahmed@example.com'));
 
-  // Same email from DIFFERENT device must fail 409
+  // Same email from different device must fail 409
   const reqSameEmail = new Request('https://worker.test/api/reviews', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Device-Token': 'device-bbb-222' },
@@ -144,7 +226,7 @@ test('reviews enforce 1 per email, 1 per device, hide emails, and support valid 
   });
   assert.equal((await worker.fetch(reqSameEmail, env)).status, 409);
 
-  // DIFFERENT email from SAME device must fail 409
+  // Different email from same device must fail 409
   const reqSameDevice = new Request('https://worker.test/api/reviews', {
     method: 'POST',
     headers: {
@@ -161,64 +243,69 @@ test('reviews enforce 1 per email, 1 per device, hide emails, and support valid 
   });
   assert.equal((await worker.fetch(reqSameDevice, env)).status, 409);
 
-  // Reject unsafe SVG image XSS attempt
-  const reqSvg = new Request('https://worker.test/api/reviews', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Device-Token': 'device-ccc-333' },
-    body: JSON.stringify({
-      display_name: 'Tester',
-      email: 'tester@example.com',
-      rating: 5,
-      comment: 'Testing SVG upload blocking cleanly.',
-      image_data: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
-    }),
-  });
-  assert.equal((await worker.fetch(reqSvg, env)).status, 400);
-
-  // Public GET /api/reviews returns review + image without exposing email or hashes
+  // Public GET /api/reviews never exposes email or hashes
   const getRes = await worker.fetch(new Request('https://worker.test/api/reviews'), env);
   assert.equal(getRes.status, 200);
   const pubJson = await getRes.json();
   assert.equal(pubJson.stats.count, 1);
   assert.equal(pubJson.stats.average, 5);
-  assert.equal(pubJson.reviews[0].image_data, pngTiny);
+  assert.ok(pubJson.reviews[0].image_data.startsWith('data:image/png;base64,'));
   assert.equal(pubJson.reviews[0].email_hmac, undefined);
   assert.equal(pubJson.reviews[0].device_hmac, undefined);
 });
 
-test('support form encrypts record in D1 and delivers direct email with reply_to', async () => {
+test('support form encrypts record in D1, enforces rate limit, and delivers email', async () => {
   const db = createMockD1();
   const sent = [];
   const env = makeEnv(db, sent);
 
-  const req = new Request('https://worker.test/api/support', {
+  for (let i = 0; i < 3; i++) {
+    const req = new Request('https://worker.test/api/support', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '203.0.113.9',
+        'X-Device-Token': `device-xyz-${i}`,
+      },
+      body: JSON.stringify({
+        name: 'Nadia',
+        email: 'nadia@example.com',
+        platform: 'Android',
+        category: 'Installation',
+        message: 'APK setup worked well after uninstalling old build; testing support form.',
+      }),
+    });
+    assert.equal((await worker.fetch(req, env)).status, 200);
+  }
+
+  // 4th attempt within the same hour from same IP triggers 429 rate limit
+  const blockedReq = new Request('https://worker.test/api/support', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Device-Token': 'device-xyz-999',
+      'CF-Connecting-IP': '203.0.113.9',
+      'X-Device-Token': 'device-xyz-99',
     },
     body: JSON.stringify({
       name: 'Nadia',
       email: 'nadia@example.com',
       platform: 'Android',
       category: 'Installation',
-      message: 'APK setup worked well after uninstalling old build; testing support form.',
+      message: 'Fourth attempt testing sliding-window rate limit protection.',
     }),
   });
-  const res = await worker.fetch(req, env);
-  assert.equal(res.status, 200);
-  assert.equal(db._support.length, 1);
-  assert.ok(db._support[0].encrypted_payload.startsWith('v1:'));
+  const blockedRes = await worker.fetch(blockedReq, env);
+  assert.equal(blockedRes.status, 429);
+
+  assert.equal(db._support.length, 3);
+  assert.ok(db._support[0].encrypted_payload.startsWith('v2:'));
   assert.ok(!db._support[0].encrypted_payload.includes('nadia@example.com'));
 
-  // Decrypted payload matches original ticket
   const decrypted = JSON.parse(
     await decryptAesGcm(env.DATA_ENCRYPTION_KEY, db._support[0].encrypted_payload)
   );
   assert.equal(decrypted.email, 'nadia@example.com');
-
-  // Verify email dispatch sent directly to owner with user reply_to
-  assert.equal(sent.length, 1);
+  assert.equal(sent.length, 3);
   assert.equal(sent[0].body.to[0], 'owner@example.com');
   assert.equal(sent[0].body.reply_to, 'nadia@example.com');
 });

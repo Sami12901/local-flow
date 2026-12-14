@@ -27,3 +27,9 @@ CREATE TABLE IF NOT EXISTS support_requests (
 );
 
 CREATE INDEX IF NOT EXISTS idx_support_device_time ON support_requests(device_hmac, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+    rate_key TEXT PRIMARY KEY,
+    window_start INTEGER NOT NULL,
+    hit_count INTEGER NOT NULL
+);

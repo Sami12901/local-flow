@@ -23,8 +23,19 @@ Cargo.lock
 # Signing — never commit these
 *.keystore
 *.jks
-!src-tauri/gen/android/*.keystore
+*.pem
+*.key
+*.p12
+*.pfx
 keystore.properties
+
+# Environment secrets & personal backups
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+*backup*.zip
+*.db
 
 # Downloaded AI models & local runtime data
 *.gguf
@@ -44,4 +55,3 @@ desktop.ini
 .vscode/
 .idea/
 *.log
-.env

@@ -119,6 +119,39 @@ pub enum AsrProviderConfig {
     },
 }
 
+impl AsrProviderConfig {
+    /// Returns a copy with all BYOK API keys cleared (safe for export/display).
+    pub fn redact_secrets(&mut self) {
+        match self {
+            Self::ByokOpenAiCompatible { api_key, .. } | Self::ByokDeepgram { api_key, .. } => {
+                api_key.clear();
+            }
+            Self::LocalWhisper { .. } | Self::LocalOnnx { .. } => {}
+        }
+    }
+
+    /// Preserves an existing API key when importing a redacted configuration.
+    pub fn restore_empty_secrets_from(&mut self, existing: &Self) {
+        match (self, existing) {
+            (
+                Self::ByokOpenAiCompatible { api_key, .. },
+                Self::ByokOpenAiCompatible {
+                    api_key: prev_key, ..
+                },
+            )
+            | (
+                Self::ByokDeepgram { api_key, .. },
+                Self::ByokDeepgram {
+                    api_key: prev_key, ..
+                },
+            ) if api_key.trim().is_empty() && !prev_key.trim().is_empty() => {
+                *api_key = prev_key.clone();
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Default for AsrProviderConfig {
     fn default() -> Self {
         Self::LocalWhisper {
@@ -129,10 +162,11 @@ impl Default for AsrProviderConfig {
 }
 
 /// LLM formatting / Transform / Command Mode / Notetaker summary provider.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LlmProviderConfig {
     /// Fast zero-dependency deterministic cleanup (fillers, backtrack, styles, snippets).
+    #[default]
     DeterministicOnly,
     /// Local GGUF model via llama.cpp (Qwen2.5-1.5B/3B, Llama-3.2, etc.).
     LocalLlamaCpp { model_id: String },
@@ -151,9 +185,44 @@ pub enum LlmProviderConfig {
     ByokAnthropic { model: String, api_key: String },
 }
 
-impl Default for LlmProviderConfig {
-    fn default() -> Self {
-        Self::DeterministicOnly
+impl LlmProviderConfig {
+    /// Clears any embedded BYOK API key cleanly before exporting backups.
+    pub fn redact_secrets(&mut self) {
+        match self {
+            Self::ByokOpenAiCompatible { api_key, .. }
+            | Self::ByokGemini { api_key, .. }
+            | Self::ByokAnthropic { api_key, .. } => {
+                api_key.clear();
+            }
+            Self::DeterministicOnly | Self::LocalLlamaCpp { .. } | Self::LocalOllama { .. } => {}
+        }
+    }
+
+    /// Restores an existing local API key if an imported backup had empty redacted secrets.
+    pub fn restore_empty_secrets_from(&mut self, existing: &Self) {
+        match (self, existing) {
+            (
+                Self::ByokOpenAiCompatible { api_key, .. },
+                Self::ByokOpenAiCompatible {
+                    api_key: prev_key, ..
+                },
+            )
+            | (
+                Self::ByokGemini { api_key, .. },
+                Self::ByokGemini {
+                    api_key: prev_key, ..
+                },
+            )
+            | (
+                Self::ByokAnthropic { api_key, .. },
+                Self::ByokAnthropic {
+                    api_key: prev_key, ..
+                },
+            ) if api_key.trim().is_empty() && !prev_key.trim().is_empty() => {
+                *api_key = prev_key.clone();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -406,6 +475,30 @@ impl UserPrefs {
         }
         &self.llm_provider
     }
+
+    /// Returns a cloned copy with all BYOK API keys stripped so ZIP backups never leak secrets.
+    pub fn redacted_for_backup(&self) -> Self {
+        let mut copy = self.clone();
+        copy.asr_provider.redact_secrets();
+        copy.llm_provider.redact_secrets();
+        for profile in &mut copy.ai_profiles {
+            profile.provider.redact_secrets();
+        }
+        copy
+    }
+
+    /// Preserves local BYOK API keys when importing a redacted backup archive.
+    pub fn restore_empty_secrets_from(&mut self, existing: &Self) {
+        self.asr_provider
+            .restore_empty_secrets_from(&existing.asr_provider);
+        self.llm_provider
+            .restore_empty_secrets_from(&existing.llm_provider);
+        for profile in &mut self.ai_profiles {
+            if let Some(prev) = existing.ai_profiles.iter().find(|p| p.id == profile.id) {
+                profile.provider.restore_empty_secrets_from(&prev.provider);
+            }
+        }
+    }
 }
 
 pub fn default_ai_profiles() -> Vec<AiModelProfile> {
@@ -515,4 +608,43 @@ pub fn default_shortcuts() -> Vec<ShortcutEntry> {
             keys: vec!["Alt".into(), "KeyO".into()],
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacted_backup_strips_all_byok_keys_and_restore_preserves_existing() {
+        let mut prefs = UserPrefs::default();
+        prefs.asr_provider = AsrProviderConfig::ByokDeepgram {
+            api_key: "dg-secret-key".into(),
+            model: "nova-2".into(),
+        };
+        prefs.llm_provider = LlmProviderConfig::ByokGemini {
+            model: "gemini-2.5-flash".into(),
+            api_key: "gemini-secret-key".into(),
+        };
+        prefs.ai_profiles.push(AiModelProfile {
+            id: "custom-groq".into(),
+            name: "Groq".into(),
+            provider: LlmProviderConfig::ByokOpenAiCompatible {
+                provider_name: "Groq".into(),
+                endpoint: "https://api.groq.com/openai/v1".into(),
+                model: "llama-3.3-70b".into(),
+                api_key: "gsk-secret-key".into(),
+            },
+            role: AiProfileRole::General,
+        });
+
+        let mut redacted = prefs.redacted_for_backup();
+        let serialized = serde_json::to_string(&redacted).unwrap();
+        assert!(!serialized.contains("dg-secret-key"));
+        assert!(!serialized.contains("gemini-secret-key"));
+        assert!(!serialized.contains("gsk-secret-key"));
+
+        redacted.restore_empty_secrets_from(&prefs);
+        assert_eq!(redacted.asr_provider, prefs.asr_provider);
+        assert_eq!(redacted.llm_provider, prefs.llm_provider);
+    }
 }

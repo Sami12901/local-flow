@@ -1156,10 +1156,11 @@ impl Database {
             todos: Vec<TodoItem>,
         }
 
+        let sanitized_prefs = prefs.redacted_for_backup();
         let manifest = BackupManifest {
-            schema_version: 1,
+            schema_version: 2,
             exported_at: Utc::now(),
-            prefs,
+            prefs: &sanitized_prefs,
             history,
             dictionary,
             notes,
@@ -1192,13 +1193,20 @@ impl Database {
             std::fs::File::open(src_zip).map_err(|e| LocalFlowError::Storage(e.to_string()))?;
         let mut archive =
             zip::ZipArchive::new(file).map_err(|e| LocalFlowError::Storage(e.to_string()))?;
-        let mut entry = archive
+        const MAX_BACKUP_JSON_BYTES: u64 = 32 * 1024 * 1024;
+        let entry = archive
             .by_name("local_flow_backup.json")
             .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
         let mut buf = Vec::new();
         entry
+            .take(MAX_BACKUP_JSON_BYTES + 1)
             .read_to_end(&mut buf)
             .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        if buf.len() as u64 > MAX_BACKUP_JSON_BYTES {
+            return Err(LocalFlowError::Storage(
+                "Backup archive exceeds maximum allowed 32 MB JSON payload.".into(),
+            ));
+        }
 
         #[derive(serde::Deserialize)]
         struct BackupManifest {
@@ -1246,6 +1254,36 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_backup_zip_strips_byok_api_keys() {
+        let db = Database::open_in_memory().unwrap();
+        let mut prefs = UserPrefs::default();
+        prefs.asr_provider = local_flow_core::AsrProviderConfig::ByokOpenAiCompatible {
+            provider_name: "OpenAI".into(),
+            endpoint: "https://api.openai.com/v1".into(),
+            model: "whisper-1".into(),
+            api_key: "sk-live-secret-12345".into(),
+        };
+        prefs.llm_provider = local_flow_core::LlmProviderConfig::ByokGemini {
+            model: "gemini-2.5-flash".into(),
+            api_key: "AIza-secret-gemini-67890".into(),
+        };
+
+        let tmp_dir = std::env::temp_dir();
+        let zip_path = tmp_dir.join(format!("lf_sec_test_{}.zip", Uuid::new_v4()));
+        db.export_backup_zip(&zip_path, &prefs).unwrap();
+
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut entry = archive.by_name("local_flow_backup.json").unwrap();
+        let mut content = String::new();
+        entry.read_to_string(&mut content).unwrap();
+        let _ = std::fs::remove_file(&zip_path);
+
+        assert!(!content.contains("sk-live-secret-12345"));
+        assert!(!content.contains("AIza-secret-gemini-67890"));
+    }
 
     #[test]
     fn dictionary_csv_and_stats_roundtrip() {

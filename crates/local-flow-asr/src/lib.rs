@@ -568,13 +568,16 @@ pub async fn transcribe_audio(
                 .multipart(form)
                 .send()
                 .await
-                .map_err(|e| LocalFlowError::Network(e.to_string()))?;
+                .map_err(|e| {
+                    LocalFlowError::Network(redact_asr_secret(&e.without_url().to_string(), api_key))
+                })?;
 
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 return Err(LocalFlowError::Network(format!(
-                    "{provider_name} ASR error ({status}): {body}"
+                    "{provider_name} ASR error ({status}): {}",
+                    redact_asr_secret(&body, api_key)
                 )));
             }
 
@@ -617,10 +620,15 @@ pub async fn transcribe_audio(
                 .body(wav)
                 .send()
                 .await
-                .map_err(|e| LocalFlowError::Network(e.to_string()))?;
+                .map_err(|e| {
+                    LocalFlowError::Network(redact_asr_secret(&e.without_url().to_string(), api_key))
+                })?;
             if !resp.status().is_success() {
                 let body = resp.text().await.unwrap_or_default();
-                return Err(LocalFlowError::Network(format!("Deepgram error: {body}")));
+                return Err(LocalFlowError::Network(format!(
+                    "Deepgram error: {}",
+                    redact_asr_secret(&body, api_key)
+                )));
             }
             let json: serde_json::Value = resp
                 .json()
@@ -639,6 +647,14 @@ pub async fn transcribe_audio(
             })
         }
     }
+}
+
+fn redact_asr_secret(msg: &str, secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return msg.to_string();
+    }
+    msg.replace(trimmed, "[REDACTED]")
 }
 
 pub fn build_initial_prompt(dictionary_terms: &[String]) -> String {

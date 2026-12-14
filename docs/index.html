@@ -3,6 +3,11 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://api.github.com https://*.workers.dev; object-src 'none'; base-uri 'self'; form-action 'none';"
+    />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
     <title>Local Flow — 100% Local Open-Source Voice-to-Text in Rust</title>
     <meta
       name="description"
@@ -18,13 +23,7 @@
     <meta property="og:image" content="https://sami12901.github.io/local-flow/assets/png/flow-mark-light-512.png" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" type="image/svg+xml" href="assets/svg/local-flow-logo.svg" />
-    <script>
-      (function () {
-        var saved = localStorage.getItem('lf_web_theme');
-        var dark = saved ? saved === 'dark' : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-      })();
-    </script>
+    <script src="theme-init.js"></script>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -576,9 +575,9 @@
           <span>Local Flow &mdash; Still in Active Development &middot; MIT OR Apache-2.0</span>
         </div>
         <div class="footer-links">
-          <a href="https://github.com/Sami12901/local-flow" target="_blank" rel="noopener">GitHub Repository</a>
-          <a href="https://github.com/Sami12901/local-flow/releases" target="_blank" rel="noopener">All Releases</a>
-          <a href="https://github.com/Sami12901" target="_blank" rel="noopener">Built by Sami12901</a>
+          <a href="https://github.com/Sami12901/local-flow" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+          <a href="https://github.com/Sami12901/local-flow/releases" target="_blank" rel="noopener noreferrer">All Releases</a>
+          <a href="https://github.com/Sami12901" target="_blank" rel="noopener noreferrer">Built by Sami12901</a>
         </div>
       </div>
     </footer>

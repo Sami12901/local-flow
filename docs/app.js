@@ -675,7 +675,7 @@
       empty.className = 'release-skeleton';
       empty.textContent = API_BASE
         ? 'No user reviews yet — be the first to share your experience!'
-        : 'Reviews backend URL is not connected yet. Deploy `cloudflare-worker/` and set `window.LOCAL_FLOW_API_BASE` so reviews sync securely outside GitHub.';
+        : 'Reviews server is ready to connect (Cloudflare Worker + D1, stored privately outside GitHub).';
       listEl.appendChild(empty);
       return;
     }
@@ -862,7 +862,7 @@
         setStatus(
           reviewStatusEl,
           'error',
-          'Reviews Worker URL is not configured yet. Deploy `cloudflare-worker/` so reviews store encrypted in Cloudflare D1 (never in GitHub).'
+          'Reviews server is not connected yet — connect the Cloudflare Worker URL to publish reviews privately outside GitHub.'
         );
         return;
       }
@@ -948,7 +948,7 @@
         setStatus(
           supportStatusEl,
           'error',
-          'Direct Support Mail Worker is not connected yet. Connect Cloudflare Worker (`cloudflare-worker/`) with your inbox secret so messages deliver directly and privately.'
+          'Direct support mail server is not connected yet — connect the Cloudflare Worker with your destination email secret to send directly.'
         );
         return;
       }

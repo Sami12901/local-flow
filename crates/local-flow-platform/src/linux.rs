@@ -246,9 +246,10 @@ fn poll_x11_keymap(tx: Sender<GlobalInputEvent>) {
     let min_kc = setup.min_keycode;
     let max_kc = setup.max_keycode;
     let count = max_kc.saturating_sub(min_kc).saturating_add(1);
-    let Ok(reply) = conn
+    let Some(reply) = conn
         .get_keyboard_mapping(min_kc, count)
-        .and_then(|c| c.reply())
+        .ok()
+        .and_then(|c| c.reply().ok())
     else {
         return;
     };
@@ -293,7 +294,7 @@ fn poll_x11_keymap(tx: Sender<GlobalInputEvent>) {
     let mut prev_tokens: HashSet<&'static str> = HashSet::new();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(22));
-        let Ok(km) = conn.query_keymap().and_then(|c| c.reply()) else {
+        let Some(km) = conn.query_keymap().ok().and_then(|c| c.reply().ok()) else {
             break;
         };
         let mut curr_tokens: HashSet<&'static str> = HashSet::new();

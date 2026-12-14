@@ -85,14 +85,20 @@
       <section class="hero">
         <div class="container hero-grid">
           <div class="hero-copy" data-reveal>
-            <a href="#updates" class="release-pill" id="hero-release-pill">
-              <span class="pulse-dot"></span>
-              <span id="hero-release-text">Loading latest release…</span>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <line x1="5" y1="12" x2="19" y2="12" />
-                <polyline points="12 5 19 12 12 19" />
-              </svg>
-            </a>
+            <div class="hero-status-row">
+              <a href="#updates" class="release-pill" id="hero-release-pill">
+                <span class="pulse-dot"></span>
+                <span id="hero-release-text">Loading latest release…</span>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="5" y1="12" x2="19" y2="12" />
+                  <polyline points="12 5 19 12 12 19" />
+                </svg>
+              </a>
+              <span class="dev-status-pill">
+                <span class="dev-dot" aria-hidden="true"></span>
+                <span>Still in Active Development</span>
+              </span>
+            </div>
 
             <h1 class="hero-title">
               Speak 4&times; faster, <em>100% locally</em> in Rust.
@@ -314,7 +320,7 @@
                   <span class="dl-arch">Signed APK (arm64-v8a &amp; armv7)</span>
                 </div>
               </div>
-              <p class="dl-desc">Native CMake <code>whisper.cpp</code> offline engine baked in, 16KB page-aligned, Floating Orb &amp; Accessibility Paste.</p>
+              <p class="dl-desc">Native CMake <code>whisper.cpp</code> offline engine baked in, 16KB page-aligned, System Clipboard &amp; optional Voice Keyboard / Floating Bubble.</p>
               <div class="dl-buttons" id="dl-android">
                 <a class="btn btn-teal" href="https://github.com/Sami12901/local-flow/releases/latest">Download Signed APK</a>
               </div>
@@ -338,6 +344,18 @@
               <div class="dl-buttons" id="dl-linux">
                 <a class="btn btn-outline" href="https://github.com/Sami12901/local-flow/releases/latest">Check Linux Builds</a>
               </div>
+            </div>
+          </div>
+
+          <div class="dev-notice-banner" data-reveal>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10" />
+              <line x1="12" y1="8" x2="12" y2="12" />
+              <line x1="12" y1="16" x2="12.01" y2="16" />
+            </svg>
+            <div>
+              <strong>Still in Active Development (Early Public Beta):</strong>
+              <span>Features and Android stability are actively improving with frequent updates. When upgrading to <code>v0.2.4+</code> on Android, uninstall any older test-signed <code>v0.2.x</code> APK once before installing.</span>
             </div>
           </div>
 
@@ -381,7 +399,7 @@
       <div class="container footer-inner">
         <div class="footer-brand">
           <img src="assets/svg/local-flow-logo.svg" width="26" height="26" alt="Local Flow" />
-          <span>Local Flow &mdash; Open-source under MIT OR Apache-2.0</span>
+          <span>Local Flow &mdash; Still in Active Development &middot; MIT OR Apache-2.0</span>
         </div>
         <div class="footer-links">
           <a href="https://github.com/Sami12901/local-flow" target="_blank" rel="noopener">GitHub Repository</a>

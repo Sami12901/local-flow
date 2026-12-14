@@ -329,6 +329,14 @@ code {
   max-width: 100%;
 }
 
+.hero-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
 .release-pill {
   display: inline-flex;
   align-items: center;
@@ -341,9 +349,54 @@ code {
   text-decoration: none;
   font-size: 0.82rem;
   font-weight: 600;
-  margin-bottom: 18px;
   box-shadow: 0 4px 16px -8px rgba(0, 0, 0, 0.16);
   transition: transform 0.15s ease, border-color 0.15s ease;
+}
+
+.dev-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #f59e0b 14%, var(--bg-card));
+  border: 1px solid color-mix(in srgb, #f59e0b 40%, var(--border));
+  color: var(--ink);
+  font-size: 0.8rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.dev-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex-shrink: 0;
+}
+
+.dev-notice-banner {
+  margin-top: 22px;
+  background: color-mix(in srgb, #f59e0b 10%, var(--bg-card));
+  border: 1px solid color-mix(in srgb, #f59e0b 36%, var(--border));
+  border-radius: 16px;
+  padding: 14px 18px;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  font-size: 0.88rem;
+  color: var(--ink);
+  line-height: 1.5;
+}
+
+.dev-notice-banner svg {
+  color: #d97706;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.dev-notice-banner span {
+  color: var(--ink-muted);
 }
 
 .release-pill:hover {

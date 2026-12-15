@@ -138,7 +138,7 @@ async fn start_dictation_internal(
         }
     }
 
-    let (device_id, sounds_on, asr_missing) = {
+    let (_device_id, sounds_on, asr_missing) = {
         let guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
         let missing = match &guard.prefs.asr_provider {
             AsrProviderConfig::LocalWhisper { model_id, .. }
@@ -195,7 +195,7 @@ async fn start_dictation_internal(
     };
 
     #[cfg(not(target_os = "android"))]
-    let session = match RecordingSession::start(device_id.as_deref()) {
+    let session = match RecordingSession::start(_device_id.as_deref()) {
         Ok(s) => s,
         Err(e) => {
             let msg = e.to_string();
@@ -725,7 +725,7 @@ fn start_meeting_recording(
 ) -> Result<(), String> {
     ensure_android_mic_permission()?;
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
-    let device_id = prefs.override_audio_device_id.clone();
+    let _device_id = prefs.override_audio_device_id.clone();
     let capture_source = source.unwrap_or(prefs.notetaker_capture_source);
     #[cfg(target_os = "android")]
     let session = {
@@ -748,7 +748,7 @@ fn start_meeting_recording(
     };
 
     #[cfg(not(target_os = "android"))]
-    let session = RecordingSession::start_with_source(device_id.as_deref(), capture_source)
+    let session = RecordingSession::start_with_source(_device_id.as_deref(), capture_source)
         .map_err(|e| e.to_string())?;
     let meeting_id = Uuid::new_v4().to_string();
     let now = Utc::now();
@@ -1548,7 +1548,10 @@ fn mark_notifications_read(
 #[tauri::command]
 fn open_hub_window(app: AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("hub") {
-        let _ = w.unminimize();
+        #[cfg(desktop)]
+        {
+            let _ = w.unminimize();
+        }
         let _ = w.show();
         let _ = w.set_focus();
     }
@@ -1744,6 +1747,7 @@ fn resolve_data_dir(app: &tauri::App) -> PathBuf {
 pub fn run() {
     let _ = tracing_subscriber::fmt::try_init();
 
+    #[allow(unused_mut)]
     let mut builder = tauri::Builder::default().plugin(tauri_plugin_shell::init());
     #[cfg(desktop)]
     {

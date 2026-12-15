@@ -1076,4 +1076,106 @@
         });
     });
   }
+
+  // Interactive Motion-Graphics How-to-Use Guide (with Skip / Minimize persistence)
+  (function initHowToUseGuide() {
+    var bodyEl = document.getElementById('guide-body');
+    var collapsedEl = document.getElementById('guide-collapsed-banner');
+    var toggleBtn = document.getElementById('toggle-guide-btn');
+    var reopenBtn = document.getElementById('reopen-guide-btn');
+    var skipLink = document.getElementById('skip-guide-link');
+    var tabBtns = document.querySelectorAll('[data-guide-tab]');
+
+    var guides = {
+      desktop: {
+        pill: 'Listening… (EN + বাংলা)',
+        meta: 'Instant Cursor Paste · PC',
+        text: '"হ্যালো, let\'s ship Local Flow v0.2.7 today।"',
+        steps: [
+          ['Download 1 Free Model', 'Open Settings -> Models and grab Whisper Base (60 MB) or Whisper Small (190 MB for crisp বাংলা + English).'],
+          ['Pick EN / বাংলা / Auto', 'Click EN, বাংলা, or Auto right in the Hub top bar — no typing config codes required.'],
+          ['Hold Ctrl+Win & Speak', 'Hold Ctrl+Win in any app to dictate, or double-tap (or Ctrl+Win+Space) for Hands-Free mode.']
+        ]
+      },
+      android: {
+        pill: 'Android Bubble Listening…',
+        meta: 'One-Tap Speak Orb & Auto-Copy',
+        text: '"আজকের মিটিং নোটস ready, অটোমেটিক কপি হয়েছে।"',
+        steps: [
+          ['Install Signed APK', 'Download Local Flow APK below and allow Microphone permission on the quick in-app prompt.'],
+          ['Download Mobile Model', 'Fetch Whisper Tiny (32 MB) or Base (60 MB) once in Settings -> Models for 100% offline use.'],
+          ['Tap Glowing Orb or Bubble', 'Tap the center Flow Orb to speak Bangla or English naturally and paste anywhere on your phone.']
+        ]
+      },
+      video: {
+        pill: 'Extracting Video Audio & Summary…',
+        meta: 'Markdown Chapters & Action Items',
+        text: '## Overview · Key Takeaways · [02:14] Action Items',
+        steps: [
+          ['Drop Any Video or Audio', 'Open Notetaker and drag & drop MP4, MKV, WebM, MP3, or WAV files — or capture live system sound.'],
+          ['Pick Summary Style & AI', 'Choose Balanced, Video Chapters, Action Items, or TL;DR using Qwen GGUF, Ollama, or BYOK/Offline.'],
+          ['Export or Ask Anything', 'Click Action Item checkboxes, export Markdown (.md), or ask questions across your meetings.']
+        ]
+      }
+    };
+
+    function applyCollapsed(isHidden) {
+      if (!bodyEl || !collapsedEl) return;
+      bodyEl.hidden = !!isHidden;
+      collapsedEl.hidden = !isHidden;
+      try {
+        if (isHidden) localStorage.setItem('lf_skip_guide', '1');
+        else localStorage.removeItem('lf_skip_guide');
+      } catch (e) {}
+    }
+
+    try {
+      if (localStorage.getItem('lf_skip_guide') === '1') {
+        applyCollapsed(true);
+      }
+    } catch (e) {}
+
+    if (toggleBtn) {
+      toggleBtn.addEventListener('click', function () {
+        applyCollapsed(true);
+      });
+    }
+    if (reopenBtn) {
+      reopenBtn.addEventListener('click', function () {
+        applyCollapsed(false);
+      });
+    }
+    if (skipLink) {
+      skipLink.addEventListener('click', function () {
+        try { localStorage.setItem('lf_skip_guide', '1'); } catch (e) {}
+      });
+    }
+
+    function setGuideTab(key) {
+      var data = guides[key] || guides.desktop;
+      tabBtns.forEach(function (btn) {
+        var active = btn.getAttribute('data-guide-tab') === key;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+      var pill = document.getElementById('guide-pill-label');
+      var meta = document.getElementById('guide-output-meta');
+      var text = document.getElementById('guide-output-text');
+      if (pill) pill.textContent = data.pill;
+      if (meta) meta.textContent = data.meta;
+      if (text) text.textContent = data.text;
+      for (var i = 0; i < 3; i++) {
+        var tEl = document.getElementById('guide-s' + (i + 1) + '-title');
+        var dEl = document.getElementById('guide-s' + (i + 1) + '-desc');
+        if (tEl && data.steps[i]) tEl.textContent = data.steps[i][0];
+        if (dEl && data.steps[i]) dEl.textContent = data.steps[i][1];
+      }
+    }
+
+    tabBtns.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        setGuideTab(btn.getAttribute('data-guide-tab'));
+      });
+    });
+  })();
 })();

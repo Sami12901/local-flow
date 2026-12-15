@@ -749,6 +749,34 @@ impl Database {
         Ok(meetings)
     }
 
+    pub fn soft_delete_meeting(&self, id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        conn.execute(
+            "UPDATE meetings SET is_deleted = 1, modified_at = ?2 WHERE id = ?1",
+            params![id, now],
+        )
+        .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn assign_meeting_folder(&self, id: &str, folder_id: Option<&str>) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        conn.execute(
+            "UPDATE meetings SET folder_id = ?2, modified_at = ?3 WHERE id = ?1",
+            params![id, folder_id, now],
+        )
+        .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn upsert_folder(&self, id: &str, name: &str, description: &str) -> Result<FolderItem> {
         let now = Utc::now();
         let conn = self
@@ -884,6 +912,31 @@ impl Database {
             }
         }
         Ok(out)
+    }
+
+    pub fn toggle_todo_status(&self, id: &str, done: bool) -> Result<()> {
+        let status = if done { "done" } else { "open" };
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        conn.execute(
+            "UPDATE todos SET status = ?2, modified_at = ?3 WHERE id = ?1",
+            params![id, status, now],
+        )
+        .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_todo(&self, id: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        conn.execute("DELETE FROM todos WHERE id = ?1", params![id])
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     pub fn append_notetaker_chat(
@@ -1334,5 +1387,50 @@ mod tests {
         assert_eq!(stats.total_fixes_made, 2);
         assert_eq!(stats.day_streak, 1);
         assert_eq!(stats.heatmap_days.len(), 28);
+    }
+
+    #[test]
+    fn meeting_folder_delete_and_todo_toggle_work() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let folder = db.upsert_folder("f1", "Product", "").unwrap();
+        let m = MeetingItem {
+            id: "m1".into(),
+            title: "Architecture Review".into(),
+            created_at: now,
+            modified_at: now,
+            ended_at: Some(now),
+            recorded_ms: 120_000,
+            notes: "".into(),
+            summary: "## Overview\nDone".into(),
+            transcript: Vec::new(),
+            participant_names: Vec::new(),
+            calendar_event_id: None,
+            folder_id: None,
+            is_deleted: false,
+        };
+        db.upsert_meeting(&m).unwrap();
+        db.assign_meeting_folder("m1", Some(&folder.id)).unwrap();
+        let listed = db.list_meetings().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].folder_id.as_deref(), Some("f1"));
+
+        let t = TodoItem {
+            id: "t1".into(),
+            meeting_id: Some("m1".into()),
+            title: "Ship v0.2.7".into(),
+            status: "open".into(),
+            sort_order: 0,
+            created_at: now,
+            modified_at: now,
+        };
+        db.upsert_todo(&t).unwrap();
+        db.toggle_todo_status("t1", true).unwrap();
+        assert_eq!(db.list_todos(Some("m1")).unwrap()[0].status, "done");
+        db.delete_todo("t1").unwrap();
+        assert!(db.list_todos(Some("m1")).unwrap().is_empty());
+
+        db.soft_delete_meeting("m1").unwrap();
+        assert!(db.list_meetings().unwrap().is_empty());
     }
 }

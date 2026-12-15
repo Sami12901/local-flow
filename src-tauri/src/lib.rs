@@ -19,7 +19,7 @@ use local_flow_core::{DockEdge, ShortcutEvent};
 use local_flow_db::Database;
 use local_flow_llm::{
     execute_command_mode, process_dictation, run_llm_prompt, run_transform, summarize_meeting,
-    CommandOutcome,
+    summarize_meeting_with_style, CommandOutcome, SummaryStyle,
 };
 use local_flow_platform::{create_platform_bridge, prefers_shift_insert, PlatformBridge};
 use std::collections::HashMap;
@@ -674,6 +674,22 @@ fn list_meetings(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<MeetingItem>
     ctrl.db.list_meetings().map_err(|e| e.to_string())
 }
 
+#[tauri::command(rename_all = "snake_case")]
+fn delete_meeting(ctrl: State<'_, Arc<AppController>>, id: String) -> Result<(), String> {
+    ctrl.db.soft_delete_meeting(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn assign_meeting_folder(
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+    folder_id: Option<String>,
+) -> Result<(), String> {
+    ctrl.db
+        .assign_meeting_folder(&id, folder_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn list_folders(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<FolderItem>, String> {
     ctrl.db.list_folders().map_err(|e| e.to_string())
@@ -693,6 +709,18 @@ fn create_folder(
 #[tauri::command]
 fn list_todos(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<TodoItem>, String> {
     ctrl.db.list_todos(None).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn toggle_todo(ctrl: State<'_, Arc<AppController>>, id: String, done: bool) -> Result<(), String> {
+    ctrl.db
+        .toggle_todo_status(&id, done)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn delete_todo(ctrl: State<'_, Arc<AppController>>, id: String) -> Result<(), String> {
+    ctrl.db.delete_todo(&id).map_err(|e| e.to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1078,6 +1106,7 @@ async fn regenerate_meeting_summary(
     ctrl: State<'_, Arc<AppController>>,
     id: String,
     profile_id: Option<String>,
+    summary_style: Option<String>,
 ) -> Result<String, String> {
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
     let provider = profile_id
@@ -1085,17 +1114,19 @@ async fn regenerate_meeting_summary(
         .and_then(|pid| prefs.ai_profiles.iter().find(|p| p.id == pid))
         .map(|p| p.provider.clone())
         .unwrap_or_else(|| prefs.effective_summarizer_provider().clone());
+    let style = SummaryStyle::from_str_opt(summary_style.as_deref());
     let mut meetings = ctrl.db.list_meetings().map_err(|e| e.to_string())?;
     let m = meetings
         .iter_mut()
         .find(|m| m.id == id)
         .ok_or_else(|| "Meeting not found".to_string())?;
-    let summary = summarize_meeting(&provider, &m.title, &m.transcript, &m.notes)
+    let summary = summarize_meeting_with_style(&provider, &m.title, &m.transcript, &m.notes, style)
         .await
         .map_err(|e| e.to_string())?;
     m.summary = summary.clone();
     m.modified_at = Utc::now();
     ctrl.db.upsert_meeting(m).map_err(|e| e.to_string())?;
+    extract_todos_from_summary(&ctrl.db, Some(&m.id), &summary);
     Ok(summary)
 }
 
@@ -1192,7 +1223,7 @@ async fn ask_notetaker(
             format!("Matching transcript excerpts:\n\n{}", hits.join("\n"))
         }
     } else {
-        let sys = "You are Local Flow Ask Anything. Answer the user's question concisely using ONLY the provided meeting/video records.";
+        let sys = "You are Local Flow Ask Anything. Answer concisely using ONLY the provided meeting or video records, preserving the user's language (English or Bengali বাংলা).";
         let user_msg = format!("Question: {question}\n\nRecords:\n{context_blob}");
         run_llm_prompt(provider, sys, &user_msg)
             .await
@@ -2219,10 +2250,14 @@ pub fn run() {
             run_transform_card,
             run_custom_prompt_on_text,
             list_meetings,
+            delete_meeting,
+            assign_meeting_folder,
             list_folders,
             create_folder,
             list_todos,
             add_todo,
+            toggle_todo,
+            delete_todo,
             start_meeting_recording,
             stop_meeting_recording,
             import_media_file_for_notetaker,

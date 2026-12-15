@@ -328,10 +328,46 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         </div>
 
                         <div>
-                            <div class="stat-label">"Primary Languages (comma-separated ISO codes, e.g. en, bn, es)"</div>
+                            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                                <div class="stat-label">"Primary Languages (EN / বাংলা / Bilingual Auto)"</div>
+                                <div class="segmented">
+                                    <button
+                                        class=move || if state.get().prefs.selected_languages == vec!["en".to_string()] { "seg-btn active" } else { "seg-btn" }
+                                        on:click=move |_| {
+                                            let mut p = state.get().prefs;
+                                            p.selected_languages = vec!["en".to_string()];
+                                            save_prefs(p);
+                                        }
+                                    >"English"</button>
+                                    <button
+                                        class=move || if state.get().prefs.selected_languages == vec!["bn".to_string()] { "seg-btn active" } else { "seg-btn" }
+                                        on:click=move |_| {
+                                            let mut p = state.get().prefs;
+                                            p.selected_languages = vec!["bn".to_string()];
+                                            save_prefs(p);
+                                        }
+                                    >"বাংলা (Bengali)"</button>
+                                    <button
+                                        class=move || {
+                                            let l = &state.get().prefs.selected_languages;
+                                            if (l.iter().any(|x| x == "bn") && l.iter().any(|x| x == "en")) || l.iter().any(|x| x == "auto") {
+                                                "seg-btn active"
+                                            } else {
+                                                "seg-btn"
+                                            }
+                                        }
+                                        on:click=move |_| {
+                                            let mut p = state.get().prefs;
+                                            p.selected_languages = vec!["en".to_string(), "bn".to_string()];
+                                            save_prefs(p);
+                                        }
+                                    >"EN + বাংলা Auto"</button>
+                                </div>
+                            </div>
                             <input
                                 class="input"
-                                style="margin-top:6px;"
+                                style="margin-top:8px;"
+                                placeholder="Comma-separated ISO codes (e.g. en, bn, auto)"
                                 prop:value=move || state.get().prefs.selected_languages.join(", ")
                                 on:change=move |ev| {
                                     let mut p = state.get().prefs;
@@ -343,6 +379,9 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                     save_prefs(p);
                                 }
                             />
+                            <div style="font-size:0.77rem;color:var(--ink-muted);margin-top:5px;">
+                                "Tip: For clearest বাংলা + English mixed dictation, download Whisper Small (190 MB) or Large v3 Turbo in Models, or select 'বাংলা (Bengali)' when speaking pure Bangla."
+                            </div>
                         </div>
 
                         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">

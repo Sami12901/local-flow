@@ -180,7 +180,7 @@ pub async fn process_dictation(
     {
         if let Ok(refined) = run_llm_prompt(
             llm_provider,
-            "Clean up filler words, false starts, and grammar in this dictated transcript while preserving exact meaning and proper nouns. Return ONLY the cleaned text.",
+            "Clean up filler words, false starts, and punctuation in this dictated transcript while preserving exact meaning, proper nouns, and the original language (if Bengali, English, or mixed Banglish, keep each word in its natural script — do NOT translate Bengali to English). Return ONLY the cleaned text.",
             &text,
         )
         .await
@@ -212,17 +212,27 @@ pub async fn process_dictation(
     }
 }
 
-/// Spoken punctuation & structural formatting commands matching Wispr Flow docs.
+/// Spoken punctuation & structural formatting commands (English & Bengali).
 pub fn apply_spoken_punctuation(input: &str) -> String {
     let replacements = [
         (r"(?i)\s*\b(new paragraph)\b\s*", "\n\n"),
         (r"(?i)\s*\b(new line|line break)\b\s*", "\n"),
+        (r"\s*(?:নতুন প্যারাগ্রাফ|নতুন অনুচ্ছেদ)\s*", "\n\n"),
+        (r"\s*(?:নতুন লাইন)\s*", "\n"),
         (r"(?i)\s+\b(period|full stop)\b", "."),
-        (r"(?i)\s+\bcomma\b", ","),
-        (r"(?i)\s+\bquestion mark\b", "?"),
-        (r"(?i)\s+\bexclamation (point|mark)\b", "!"),
-        (r"(?i)\s+\bsemicolon\b", ";"),
-        (r"(?i)\s+\bcolon\b", ":"),
+        (r"(?i)\s+\b(dari)\b", "।"),
+        (r"\s+(?:দাঁড়ি|দাঁড়ি|দাড়ি)", "।"),
+        (r"(?i)\s+\bcomma\b|\s+কমা", ","),
+        (
+            r"(?i)\s+\bquestion mark\b|\s+(?:প্রশ্নবোধক চিহ্ন|প্রশ্নবোধক)",
+            "?",
+        ),
+        (
+            r"(?i)\s+\bexclamation (point|mark)\b|\s+(?:বিস্ময়চিহ্ন|বিস্ময়চিহ্ন)",
+            "!",
+        ),
+        (r"(?i)\s+\bsemicolon\b|\s+সেমিকোলন", ";"),
+        (r"(?i)\s+\bcolon\b|\s+কোলন", ":"),
         (r"(?i)\s*\bem dash\b\s*", " — "),
     ];
     let mut out = input.trim().to_string();
@@ -277,6 +287,10 @@ pub fn apply_deterministic_cleanup(input: &str, level: CleanupLevel) -> String {
             Regex::new(r"(?i)\b(?:you know|i mean|sort of|kind of)\b[,\s]*").unwrap()
         });
         out = re_med.replace_all(&out, " ").to_string();
+        for bn_filler in ["ইয়ে মানে ", "ইয়ে মানে ", "আসলে মানে "]
+        {
+            out = out.replace(bn_filler, "");
+        }
     }
 
     static RE_SPACES: OnceLock<Regex> = OnceLock::new();
@@ -286,7 +300,8 @@ pub fn apply_deterministic_cleanup(input: &str, level: CleanupLevel) -> String {
         .replace(" ,", ",")
         .replace(" .", ".")
         .replace(" ?", "?")
-        .replace(" !", "!");
+        .replace(" !", "!")
+        .replace(" ।", "।");
 
     capitalize_sentences(&out)
 }
@@ -302,7 +317,7 @@ fn capitalize_sentences(input: &str) -> String {
             cap_next = false;
         } else {
             out.push(ch);
-            if matches!(ch, '.' | '?' | '!' | '\n') {
+            if matches!(ch, '.' | '?' | '!' | '।' | '\n') {
                 cap_next = true;
             } else if !ch.is_whitespace() {
                 cap_next = false;
@@ -378,14 +393,22 @@ pub fn apply_flow_style(input: &str, style: FlowStyle) -> String {
     match style {
         FlowStyle::Formal => {
             let mut s = capitalize_sentences(trimmed);
-            if !s.ends_with(['.', '?', '!', ':', ';']) {
-                s.push('.');
+            if !s.ends_with(['.', '?', '!', ':', ';', '।']) {
+                if s.chars().any(|c| ('\u{0980}'..='\u{09FF}').contains(&c))
+                    && s.chars()
+                        .last()
+                        .is_some_and(|c| ('\u{0980}'..='\u{09FF}').contains(&c))
+                {
+                    s.push('।');
+                } else {
+                    s.push('.');
+                }
             }
             s
         }
         FlowStyle::Casual => {
             let mut s = capitalize_sentences(trimmed);
-            let sentence_count = s.matches(['.', '?', '!']).count();
+            let sentence_count = s.matches(['.', '?', '!', '।']).count();
             if sentence_count <= 10 && s.ends_with('.') && !s.ends_with("..") {
                 s.pop();
             }
@@ -505,16 +528,96 @@ pub async fn run_transform(
     Ok(out.trim().to_string())
 }
 
-/// Generate a structured Video/Meeting Notetaker summary (*Overview*, *Key Takeaways*, *Action Items*).
-///
-/// Uses the active AI engine (`LocalLlamaCpp`, `LocalOllama`, `OpenAI`, `Gemini`, `Anthropic`, `Groq`)
-/// and falls back cleanly to a keyword/salience-weighted pure-Rust extractive summarizer whenever
-/// running offline or without a downloaded GGUF / API key.
+/// Summary formatting preset selectable when generating or regenerating Meeting / Video notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SummaryStyle {
+    #[default]
+    Balanced,
+    Chapters,
+    ActionFocused,
+    Concise,
+}
+
+impl SummaryStyle {
+    pub fn from_str_opt(s: Option<&str>) -> Self {
+        match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("chapters") | Some("detailed") | Some("video") => Self::Chapters,
+            Some("actions") | Some("action_focused") | Some("todos") => Self::ActionFocused,
+            Some("concise") | Some("tldr") => Self::Concise,
+            _ => Self::Balanced,
+        }
+    }
+
+    fn system_instruction(self) -> &'static str {
+        match self {
+            Self::Balanced => "You create crisp, executive-grade notes from meeting or video transcripts. Output clean Markdown with exact sections:\n'## Overview'\n'### Key Takeaways'\n'### Timeline Highlights' (prefix bullets with `[MM:SS]`)\n'### Decisions & Important Points'\n'### Action Items' (use `- [ ] ` checkboxes).\nUse ONLY facts grounded in the transcript and user notes. Preserve the speaker's language (English, Bengali বাংলা, or bilingual Banglish) naturally.",
+            Self::Chapters => "You convert videos, lectures, and long meetings into structured chapter-by-chapter study notes. Output Markdown with exact sections:\n'## Overview'\n'### Chapter Breakdown' (chronological `[MM:SS]` timestamped topic headings & concise bullets)\n'### Core Concepts & Definitions'\n'### Action Items' (use `- [ ] ` checkboxes).\nOnly use facts from the transcript and notes. Preserve English/Bengali wording where natural.",
+            Self::ActionFocused => "You extract concrete commitments, owners, blockers, and decisions from meeting or video transcripts. Output Markdown with exact sections:\n'## Overview'\n'### Action Items' (every task as `- [ ] [Owner/Context] Task — timeline if stated`)\n'### Decisions Made'\n'### Open Questions & Follow-Ups'.\nOnly use facts from the transcript and notes.",
+            Self::Concise => "You produce a fast TL;DR briefing from meeting or video audio. Output Markdown with exact sections:\n'## Overview' (2-3 tight sentences)\n'### Top Takeaways' (max 5 high-signal bullets with `[MM:SS]` timestamps)\n'### Action Items' (only concrete `- [ ] ` tasks).\nOnly use facts from the transcript and notes.",
+        }
+    }
+}
+
+/// Format transcript segments with `[MM:SS] [Speaker] Text` lines and split safely across
+/// segment boundaries up to `max_chars` per chunk (zero risk of mid-UTF8 byte-index panics).
+pub fn chunk_formatted_transcript(
+    transcript: &[TranscriptSegment],
+    max_chars: usize,
+) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for s in transcript {
+        let mins = s.start_ms / 60_000;
+        let secs = (s.start_ms % 60_000) / 1000;
+        let line = format!(
+            "[{mins:02}:{secs:02}] [{}] {}\n",
+            s.speaker_name,
+            s.text.trim()
+        );
+        let line_chars = line.chars().count();
+        let cur_chars = cur.chars().count();
+        if !cur.is_empty() && cur_chars + line_chars > max_chars {
+            chunks.push(cur.trim_end().to_string());
+            cur.clear();
+        }
+        if line_chars > max_chars {
+            let truncated: String = line.chars().take(max_chars).collect();
+            cur.push_str(&truncated);
+            cur.push('\n');
+        } else {
+            cur.push_str(&line);
+        }
+    }
+    if !cur.trim().is_empty() {
+        chunks.push(cur.trim_end().to_string());
+    }
+    chunks
+}
+
+/// Generate a structured Video/Meeting Notetaker summary (*Overview*, *Key Takeaways*, *Timeline*, *Action Items*).
 pub async fn summarize_meeting(
     llm_provider: &LlmProviderConfig,
     title: &str,
     transcript: &[TranscriptSegment],
     user_notes: &str,
+) -> Result<String> {
+    summarize_meeting_with_style(
+        llm_provider,
+        title,
+        transcript,
+        user_notes,
+        SummaryStyle::Balanced,
+    )
+    .await
+}
+
+/// Generate a structured summary with a specific preset style and UTF-8-safe Map-Reduce chunking.
+pub async fn summarize_meeting_with_style(
+    llm_provider: &LlmProviderConfig,
+    title: &str,
+    transcript: &[TranscriptSegment],
+    user_notes: &str,
+    style: SummaryStyle,
 ) -> Result<String> {
     if matches!(llm_provider, LlmProviderConfig::DeterministicOnly) {
         return Ok(generate_extractive_summary(
@@ -522,30 +625,48 @@ pub async fn summarize_meeting(
         ));
     }
 
-    let joined = transcript
-        .iter()
-        .map(|s| {
-            let mins = s.start_ms / 60_000;
-            let secs = (s.start_ms % 60_000) / 1000;
-            format!("[{mins:02}:{secs:02}] [{}] {}", s.speaker_name, s.text)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let chunks = chunk_formatted_transcript(transcript, 8_500);
+    if chunks.is_empty() && user_notes.trim().is_empty() {
+        return Ok(generate_extractive_summary(
+            title, transcript, user_notes, None,
+        ));
+    }
 
-    let trimmed_transcript = if joined.len() > 14_000 {
-        format!(
-            "{}\n\n[Transcript trimmed at ~14k chars for local model context...]",
-            &joined[..14_000]
-        )
+    let sys = style.system_instruction();
+    let single_or_notes = if chunks.len() <= 1 {
+        chunks.first().cloned().unwrap_or_default()
     } else {
-        joined
+        let map_sys = "Extract key points, `[MM:SS]` timestamps, decisions, names, numbers, and action items (`- [ ] ...`) from this transcript section as concise bullets. Preserve facts & original English/Bengali terms.";
+        let mut part_notes = Vec::with_capacity(chunks.len());
+        for (idx, chunk) in chunks.iter().take(10).enumerate() {
+            let map_prompt = format!(
+                "Recording: {title} (Section {} of {})\n\n{}",
+                idx + 1,
+                chunks.len().min(10),
+                chunk
+            );
+            match run_llm_prompt(llm_provider, map_sys, &map_prompt).await {
+                Ok(out) if !out.trim().is_empty() => {
+                    part_notes.push(format!("### Section {} Digest\n{}", idx + 1, out.trim()));
+                }
+                Ok(_) | Err(_) => {
+                    let preview: String = chunk.chars().take(1_200).collect();
+                    part_notes.push(format!("### Section {} Excerpt\n{}", idx + 1, preview));
+                }
+            }
+        }
+        part_notes.join("\n\n")
     };
 
-    let sys = "You create clear, structured notes from meeting or video audio transcripts. Output Markdown with exact sections: '## Overview', '### Key Takeaways', '### Decisions & Important Points', and '### Action Items' (as bullet checkboxes). Only use facts from the transcript and notes.";
-    let user_msg = format!(
-        "Title: {title}\n\nMy Notes:\n{user_notes}\n\nTimestamped Transcript:\n{trimmed_transcript}"
+    let notes_block = if user_notes.trim().is_empty() {
+        "(none)".to_string()
+    } else {
+        user_notes.trim().to_string()
+    };
+    let reduce_prompt = format!(
+        "Title: {title}\n\nUser Notes:\n{notes_block}\n\nTranscript / Extracted Sections:\n{single_or_notes}"
     );
-    match run_llm_prompt(llm_provider, sys, &user_msg).await {
+    match run_llm_prompt(llm_provider, sys, &reduce_prompt).await {
         Ok(out) if !out.trim().is_empty() => Ok(out.trim().to_string()),
         Ok(_) => Ok(generate_extractive_summary(
             title,
@@ -567,7 +688,7 @@ pub async fn summarize_meeting(
     }
 }
 
-/// Pure-Rust TF/cue-weighted extractive summarizer producing structured notes 100% offline.
+/// Pure-Rust TF/cue-weighted bilingual extractive summarizer producing structured notes 100% offline.
 pub fn generate_extractive_summary(
     title: &str,
     transcript: &[TranscriptSegment],
@@ -585,20 +706,85 @@ pub fn generate_extractive_summary(
     let dur_secs = (total_ms % 60_000) / 1000;
 
     if word_count == 0 && user_notes.trim().is_empty() {
-        return format!("## Summary: {title}\n\nNo spoken transcript or notes recorded yet.");
+        return format!("## Overview: {title}\n\nNo spoken transcript or notes recorded yet.");
     }
 
     const STOP: &[&str] = &[
-        "the", "and", "for", "that", "this", "with", "you", "are", "was", "were", "from", "have",
-        "has", "had", "not", "but", "what", "when", "where", "which", "who", "will", "would",
-        "could", "should", "can", "just", "like", "know", "about", "into", "over", "then", "than",
-        "them", "they", "their", "there", "here", "been", "being", "your", "our", "out", "all",
-        "some", "any", "more", "very", "also", "okay", "yeah", "well", "actually",
+        "the",
+        "and",
+        "for",
+        "that",
+        "this",
+        "with",
+        "you",
+        "are",
+        "was",
+        "were",
+        "from",
+        "have",
+        "has",
+        "had",
+        "not",
+        "but",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "will",
+        "would",
+        "could",
+        "should",
+        "can",
+        "just",
+        "like",
+        "know",
+        "about",
+        "into",
+        "over",
+        "then",
+        "than",
+        "them",
+        "they",
+        "their",
+        "there",
+        "here",
+        "been",
+        "being",
+        "your",
+        "our",
+        "out",
+        "all",
+        "some",
+        "any",
+        "more",
+        "very",
+        "also",
+        "okay",
+        "yeah",
+        "well",
+        "actually",
+        "going",
+        "really",
+        "এবং",
+        "কিন্তু",
+        "যে",
+        "এই",
+        "করা",
+        "হবে",
+        "হয়",
+        "হয়েছে",
+        "আমি",
+        "আমরা",
+        "তুমি",
+        "আপনি",
+        "তার",
+        "থেকে",
     ];
     let mut freq: HashMap<String, usize> = HashMap::new();
     for tok in raw_text.split(|c: char| !c.is_alphanumeric()) {
         let low = tok.to_lowercase();
-        if low.len() >= 3 && !STOP.contains(&low.as_str()) {
+        if low.chars().count() >= 3 && !STOP.contains(&low.as_str()) {
             *freq.entry(low).or_insert(0) += 1;
         }
     }
@@ -620,12 +806,18 @@ pub fn generate_extractive_summary(
         "remember",
         "important",
         "make sure",
+        "করতে হবে",
+        "সিদ্ধান্ত",
+        "দরকার",
+        "ফলো আপ",
+        "ডেডলাইন",
+        "চেক করতে",
     ];
     let mut candidates: Vec<(usize, String, f64, bool)> = Vec::new();
     for (seg_idx, seg) in transcript.iter().enumerate() {
         let mins = seg.start_ms / 60_000;
         let secs = (seg.start_ms % 60_000) / 1000;
-        for raw_sent in seg.text.split(['.', '!', '?']) {
+        for raw_sent in seg.text.split(['.', '!', '?', '।']) {
             let trimmed = raw_sent.trim();
             let words: Vec<&str> = trimmed.split_whitespace().collect();
             if words.len() < 4 {
@@ -673,7 +865,7 @@ pub fn generate_extractive_summary(
 
     let mut ranked = candidates.clone();
     ranked.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-    ranked.truncate(6);
+    ranked.truncate(7);
     ranked.sort_by_key(|item| item.0);
 
     let takeaways = if ranked.is_empty() {
@@ -686,14 +878,35 @@ pub fn generate_extractive_summary(
             .join("\n")
     };
 
+    let timeline_md = if transcript.len() >= 4 {
+        let bucket_count = 5.min(transcript.len());
+        let step = (transcript.len() / bucket_count).max(1);
+        let mut lines = Vec::new();
+        for seg in transcript.iter().step_by(step).take(5) {
+            let mins = seg.start_ms / 60_000;
+            let secs = (seg.start_ms % 60_000) / 1000;
+            let snippet: String = seg.text.trim().chars().take(150).collect();
+            if !snippet.is_empty() {
+                lines.push(format!("- `[{mins:02}:{secs:02}]` {snippet}"));
+            }
+        }
+        if lines.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n### Timeline Highlights\n{}", lines.join("\n"))
+        }
+    } else {
+        String::new()
+    };
+
     let actions: Vec<String> = candidates
         .iter()
         .filter(|c| c.3)
-        .take(5)
+        .take(6)
         .map(|c| format!("- [ ] {}", c.1))
         .collect();
     let actions_md = if actions.is_empty() {
-        "- Review key takeaways above and assign follow-up steps.".to_string()
+        "- Review key takeaways above and capture any follow-up steps.".to_string()
     } else {
         actions.join("\n")
     };
@@ -712,11 +925,11 @@ pub fn generate_extractive_summary(
         format!("\n\n### Your Notes\n{}", user_notes.trim())
     };
     let notice_line = fallback_notice
-        .map(|n| format!("\n\n> **Offline Summarizer Note:** {n}\n> Download a Local GGUF model or configure Ollama / BYOK in **Settings -> AI Engines** for full AI rewrites."))
+        .map(|n| format!("\n\n> **Offline Summarizer Note:** {n}\n> Download a Local GGUF model or configure Ollama / BYOK in **Settings -> AI Engines** for full AI synthesis."))
         .unwrap_or_default();
 
     format!(
-        "## Overview: {title}\n\nCaptured **{word_count} words** across **{} segments** ({dur_mins:02}:{dur_secs:02}). Key topics: {}.\n\n### Key Takeaways\n{takeaways}\n\n### Decisions & Action Items\n{actions_md}{notes_section}{notice_line}",
+        "## Overview: {title}\n\nCaptured **{word_count} words** across **{} segments** (`{dur_mins:02}:{dur_secs:02}`). Key topics: {}.\n\n### Key Takeaways\n{takeaways}{timeline_md}\n\n### Decisions & Action Items\n{actions_md}{notes_section}{notice_line}",
         transcript.len(),
         if topics.is_empty() {
             "General conversation".to_string()
@@ -774,7 +987,7 @@ pub async fn run_llm_prompt(
     user_prompt: &str,
 ) -> Result<String> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(45))
+        .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| LocalFlowError::Network(e.to_string()))?;
     match provider {
@@ -1005,11 +1218,11 @@ async fn run_local_llama_cpp(
                 "--simple-io",
                 "--no-display-prompt",
                 "-n",
-                "768",
+                "1024",
                 "--temp",
                 "0.25",
                 "-c",
-                "4096",
+                "6144",
             ]);
             if !sys_arg.is_empty() {
                 cmd.arg("-sys").arg(&sys_arg);
@@ -1264,5 +1477,45 @@ mod tests {
         assert!(summary.contains("### Decisions & Action Items"));
         assert!(summary.contains("latency"));
         assert!(summary.contains("Check latency"));
+    }
+
+    #[test]
+    fn bengali_punctuation_style_and_utf8_chunking_work() {
+        let p = apply_spoken_punctuation("আজকে মিটিং আছে দাঁড়ি পরের পয়েন্ট কমা ঠিক আছে প্রশ্নবোধক");
+        assert_eq!(p, "আজকে মিটিং আছে। পরের পয়েন্ট, ঠিক আছে?");
+        assert_eq!(
+            apply_flow_style("আজকে কাজ শেষ।", FlowStyle::Formal),
+            "আজকে কাজ শেষ।"
+        );
+        assert_eq!(
+            apply_flow_style("আজকে কাজ শেষ", FlowStyle::Formal),
+            "আজকে কাজ শেষ।"
+        );
+
+        let bn_segs = vec![
+            TranscriptSegment {
+                entry_id: "b1".into(),
+                speaker_id: "s1".into(),
+                speaker_name: "বক্তা".into(),
+                speaker_color: "#054d3d".into(),
+                start_ms: 0,
+                end_ms: 10_000,
+                text: "আমাদের আগামীকালের প্রজেক্ট রিভিউ করতে হবে এবং টেস্ট চেক করতে হবে।".into(),
+            },
+            TranscriptSegment {
+                entry_id: "b2".into(),
+                speaker_id: "s1".into(),
+                speaker_name: "বক্তা".into(),
+                speaker_color: "#054d3d".into(),
+                start_ms: 12_000,
+                end_ms: 25_000,
+                text: "এই ভিডিওতে আমরা পুরো আর্কিটেকচার ধাপে ধাপে বুঝবো।".into(),
+            },
+        ];
+        let chunks = chunk_formatted_transcript(&bn_segs, 60);
+        assert_eq!(chunks.len(), 2);
+        let summary = generate_extractive_summary("বাংলা মিটিং", &bn_segs, "", None);
+        assert!(summary.contains("- [ ]"));
+        assert!(summary.contains("প্রজেক্ট"));
     }
 }

@@ -513,11 +513,23 @@ pub async fn transcribe_audio(
     }
 
     let agc_samples = normalize_whisper_agc(samples_16k);
-    let initial_prompt = build_initial_prompt(dictionary_terms);
-    let lang_hint = if selected_languages.len() == 1 {
-        Some(selected_languages[0].as_str())
+    let initial_prompt = build_initial_prompt_for_languages(dictionary_terms, selected_languages);
+    let normalized_langs: Vec<String> = selected_languages
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    // Cloud APIs (OpenAI/Groq/Deepgram) auto-detect when `language` is omitted;
+    // local whisper.cpp / whisper-cli MUST receive explicit `"auto"` or else it defaults to `"en"`.
+    let cloud_lang_hint = if normalized_langs.len() == 1 && normalized_langs[0] != "auto" {
+        Some(normalized_langs[0].as_str())
     } else {
         None
+    };
+    let local_whisper_lang = if normalized_langs.len() == 1 && normalized_langs[0] != "auto" {
+        Some(normalized_langs[0].as_str())
+    } else {
+        Some("auto")
     };
 
     match provider {
@@ -527,7 +539,14 @@ pub async fn transcribe_audio(
                     "Model '{model_id}' is not downloaded yet. Open Settings -> Models to download it."
                 ))
             })?;
-            run_local_whisper(&model_path, &agc_samples, lang_hint, &initial_prompt, *use_gpu).await
+            run_local_whisper(
+                &model_path,
+                &agc_samples,
+                local_whisper_lang,
+                &initial_prompt,
+                *use_gpu,
+            )
+            .await
         }
         AsrProviderConfig::LocalOnnx { model_id } => Err(LocalFlowError::Asr(format!(
             "ONNX model '{model_id}' requires selecting a downloaded Whisper GGML model or BYOK endpoint in this build."
@@ -554,7 +573,7 @@ pub async fn transcribe_audio(
                 .part("file", file_part)
                 .text("model", model.clone())
                 .text("response_format", "verbose_json");
-            if let Some(lang) = lang_hint {
+            if let Some(lang) = cloud_lang_hint {
                 form = form.text("language", lang.to_string());
             }
             if !initial_prompt.is_empty() {
@@ -607,7 +626,7 @@ pub async fn transcribe_audio(
             let mut url = format!(
                 "https://api.deepgram.com/v1/listen?model={model}&smart_format=true"
             );
-            if let Some(lang) = lang_hint {
+            if let Some(lang) = cloud_lang_hint {
                 url.push_str(&format!("&language={lang}"));
             } else {
                 url.push_str("&detect_language=true");
@@ -658,20 +677,44 @@ fn redact_asr_secret(msg: &str, secret: &str) -> String {
 }
 
 pub fn build_initial_prompt(dictionary_terms: &[String]) -> String {
+    build_initial_prompt_for_languages(dictionary_terms, &[])
+}
+
+/// Builds Whisper's conditioning prompt, anchoring native Bengali Unicode script & mixed
+/// Bengali-English ("Banglish") phrasing whenever Bengali (`bn`) or `auto` is enabled.
+pub fn build_initial_prompt_for_languages(
+    dictionary_terms: &[String],
+    selected_languages: &[String],
+) -> String {
+    let has_bn = selected_languages.iter().any(|l| {
+        matches!(
+            l.trim().to_ascii_lowercase().as_str(),
+            "bn" | "ben" | "auto"
+        )
+    });
+    let mut parts: Vec<String> = Vec::new();
+    if has_bn {
+        parts.push(
+            "বাংলা এবং English মিশ্র কথোপকথন। হ্যালো, ঠিক আছে, প্রজেক্ট, মিটিং, অডিও, ভিডিও সামারি।"
+                .to_string(),
+        );
+    }
     let terms: Vec<&str> = dictionary_terms
         .iter()
         .map(String::as_str)
         .filter(|s| !s.is_empty())
         .take(200)
         .collect();
-    if terms.is_empty() {
-        String::new()
-    } else {
-        format!("Custom vocabulary: {}.", terms.join(", "))
+    if !terms.is_empty() {
+        parts.push(format!("Custom vocabulary: {}.", terms.join(", ")));
     }
+    parts.join(" ")
 }
 
 pub fn detect_text_language(text: &str) -> Option<String> {
+    if text.chars().any(|c| ('\u{0980}'..='\u{09FF}').contains(&c)) {
+        return Some("bn".to_string());
+    }
     whatlang::detect(text).map(|info| info.lang().code().to_string())
 }
 
@@ -875,7 +918,10 @@ async fn run_local_whisper(
     _use_gpu: bool,
 ) -> Result<TranscriptionOutput> {
     let wav = encode_wav_16k(samples_16k)?;
-    let tmp_wav = std::env::temp_dir().join(format!("local_flow_{}.wav", uuid::Uuid::new_v4()));
+    let job_id = uuid::Uuid::new_v4();
+    let tmp_wav = std::env::temp_dir().join(format!("local_flow_{job_id}.wav"));
+    let out_base = std::env::temp_dir().join(format!("local_flow_{job_id}_out"));
+    let out_txt = PathBuf::from(format!("{}.txt", out_base.display()));
     tokio::fs::write(&tmp_wav, &wav)
         .await
         .map_err(|e| LocalFlowError::Asr(e.to_string()))?;
@@ -909,6 +955,9 @@ async fn run_local_whisper(
         tmp_wav.to_string_lossy().to_string(),
         "-nt".to_string(),
         "-np".to_string(),
+        "-otxt".to_string(),
+        "-of".to_string(),
+        out_base.to_string_lossy().to_string(),
     ];
     if let Some(l) = lang_hint {
         args.push("-l".to_string());
@@ -931,9 +980,14 @@ async fn run_local_whisper(
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         if let Ok(output) = cmd.output().await {
+            let file_txt = tokio::fs::read_to_string(&out_txt).await.ok();
             let _ = tokio::fs::remove_file(&tmp_wav).await;
+            let _ = tokio::fs::remove_file(&out_txt).await;
             if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let text = file_txt
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| String::from_utf8_lossy(&output.stdout).trim().to_string());
                 let detected =
                     detect_text_language(&text).or_else(|| lang_hint.map(str::to_string));
                 return Ok(TranscriptionOutput {
@@ -945,6 +999,7 @@ async fn run_local_whisper(
         }
     }
     let _ = tokio::fs::remove_file(&tmp_wav).await;
+    let _ = tokio::fs::remove_file(&out_txt).await;
     Err(LocalFlowError::Asr(
         "Local Whisper engine could not be initialized. Check internet access once to fetch whisper-cli or configure a BYOK provider.".to_string(),
     ))
@@ -991,12 +1046,15 @@ pub async fn transcribe_long_audio_chunked(
             Ok(out) => {
                 let txt = out.text.trim().to_string();
                 if !txt.is_empty() {
-                    chunks.push(TimedTranscriptChunk {
-                        start_ms,
-                        end_ms,
-                        text: txt,
-                        detected_language: out.detected_language,
-                    });
+                    let sub_segs = split_chunk_into_sentences(&txt, start_ms, end_ms);
+                    for (sub_start, sub_end, sub_text) in sub_segs {
+                        chunks.push(TimedTranscriptChunk {
+                            start_ms: sub_start,
+                            end_ms: sub_end,
+                            text: sub_text,
+                            detected_language: out.detected_language.clone(),
+                        });
+                    }
                 }
             }
             Err(e) => {
@@ -1011,6 +1069,45 @@ pub async fn transcribe_long_audio_chunked(
     Ok(chunks)
 }
 
+/// Breaks long ASR windows on English & Bengali sentence punctuation so Video & Meeting
+/// transcripts show clean, readable timestamped captions instead of 45-second text walls.
+fn split_chunk_into_sentences(text: &str, start_ms: u64, end_ms: u64) -> Vec<(u64, u64, String)> {
+    let mut sentences: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        cur.push(ch);
+        if matches!(ch, '.' | '!' | '?' | '।' | '\n') && cur.split_whitespace().count() >= 5 {
+            let trimmed = cur.trim().to_string();
+            if !trimmed.is_empty() {
+                sentences.push(trimmed);
+            }
+            cur.clear();
+        }
+    }
+    if !cur.trim().is_empty() {
+        sentences.push(cur.trim().to_string());
+    }
+    if sentences.is_empty() {
+        return Vec::new();
+    }
+    let total_chars: usize = sentences.iter().map(|s| s.chars().count().max(1)).sum();
+    let span = end_ms.saturating_sub(start_ms).max(1);
+    let mut cursor = start_ms;
+    let mut out = Vec::with_capacity(sentences.len());
+    for (idx, s) in sentences.into_iter().enumerate() {
+        let len = s.chars().count().max(1);
+        let seg_end = if idx + 1 == out.capacity() {
+            end_ms
+        } else {
+            let portion = ((span as f64) * (len as f64 / total_chars.max(1) as f64)) as u64;
+            (cursor + portion.max(1_000)).min(end_ms)
+        };
+        out.push((cursor, seg_end, s));
+        cursor = seg_end;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1022,6 +1119,29 @@ mod tests {
         assert!(prompt.contains("term0"));
         assert!(prompt.contains("term199"));
         assert!(!prompt.contains("term200"));
+    }
+
+    #[test]
+    fn bilingual_prompt_and_bengali_detection_work() {
+        let prompt =
+            build_initial_prompt_for_languages(&["LocalFlow".into()], &["en".into(), "bn".into()]);
+        assert!(prompt.contains("বাংলা"));
+        assert!(prompt.contains("LocalFlow"));
+        assert_eq!(
+            detect_text_language("আজকের মিটিং খুব ভালো হয়েছে।").as_deref(),
+            Some("bn")
+        );
+    }
+
+    #[test]
+    fn split_chunk_sentences_handles_bengali_dari_and_english() {
+        let text = "আজকের ভিডিওতে আমরা রাস্ট প্রজেক্ট দেখব। This architecture runs offline on Windows and Android.";
+        let segs = split_chunk_into_sentences(text, 0, 40_000);
+        assert_eq!(segs.len(), 2);
+        assert!(segs[0].2.contains("রাস্ট"));
+        assert!(segs[1].2.contains("Android"));
+        assert_eq!(segs[0].0, 0);
+        assert_eq!(segs[1].1, 40_000);
     }
 
     #[tokio::test]

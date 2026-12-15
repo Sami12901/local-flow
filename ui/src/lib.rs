@@ -88,6 +88,7 @@ pub fn App() -> impl IntoView {
     let view_kind = current_view_param();
     let (state, set_state) = signal(SharedAppState::default());
     let (show_perm_popup, set_show_perm_popup) = signal(false);
+    let (show_onboarding, set_show_onboarding) = signal(false);
 
     if view_kind == "overlay" || view_kind == "context_menu" {
         if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
@@ -107,8 +108,14 @@ pub fn App() -> impl IntoView {
                 tauri_bridge::invoke_empty::<SharedAppState>("get_shared_state").await
             {
                 let prompt_seen = initial.prefs.android_permission_prompt_seen;
+                let auto_tour = !initial.prefs.onboarding_completed
+                    && initial.last_transcript_id.is_none()
+                    && initial.stats.total_words == 0;
                 apply_theme_to_dom(initial.prefs.theme, initial.prefs.reduce_motion);
                 set_state.set(initial);
+                if auto_tour {
+                    set_show_onboarding.set(true);
+                }
                 if let Ok(perm) = tauri_bridge::invoke_empty::<AndroidPermissionStatus>(
                     "get_android_permission_status",
                 )
@@ -160,6 +167,8 @@ pub fn App() -> impl IntoView {
                 state=state
                 show_perm_popup=show_perm_popup
                 set_show_perm_popup=set_show_perm_popup
+                show_onboarding=show_onboarding
+                set_show_onboarding=set_show_onboarding
             />
         }
         .into_any(),
@@ -171,12 +180,40 @@ fn HubShell(
     state: ReadSignal<SharedAppState>,
     show_perm_popup: ReadSignal<bool>,
     set_show_perm_popup: WriteSignal<bool>,
+    show_onboarding: ReadSignal<bool>,
+    set_show_onboarding: WriteSignal<bool>,
 ) -> impl IntoView {
     let (active_page, set_active_page) = signal("home");
     let (sidebar_collapsed, set_sidebar_collapsed) = signal(false);
     let (notif_open, set_notif_open) = signal(false);
     let (notifs, set_notifs) = signal::<Vec<NotificationItem>>(Vec::new());
-    let (show_onboarding, set_show_onboarding) = signal(false);
+
+    let set_quick_lang = move |mode: &'static str| {
+        let mut p = state.get().prefs;
+        p.selected_languages = match mode {
+            "bn" => vec!["bn".to_string()],
+            "auto" => vec!["en".to_string(), "bn".to_string()],
+            _ => vec!["en".to_string()],
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ =
+                tauri_bridge::invoke::<_, ()>("update_prefs", &UpdatePrefsArg { prefs: p }).await;
+        });
+    };
+
+    let lang_badge = move || {
+        let l = &state.get().prefs.selected_languages;
+        let has_bn = l.iter().any(|x| x.eq_ignore_ascii_case("bn"));
+        let has_en = l.iter().any(|x| x.eq_ignore_ascii_case("en"));
+        let has_auto = l.iter().any(|x| x.eq_ignore_ascii_case("auto"));
+        if has_auto || (has_bn && has_en) {
+            "auto"
+        } else if has_bn {
+            "bn"
+        } else {
+            "en"
+        }
+    };
 
     let navigate_to = move |page: &'static str| {
         let cur = active_page.get_untracked();
@@ -399,11 +436,28 @@ fn HubShell(
                         </div>
 
                         <div class="header-actions">
+                            <div class="segmented lang-header-switch" title="Quick Switch Dictation Language (English / বাংলা / Auto)">
+                                <button
+                                    class=move || if lang_badge() == "en" { "seg-btn active" } else { "seg-btn" }
+                                    style="padding:4px 9px;font-size:0.75rem;"
+                                    on:click=move |_| set_quick_lang("en")
+                                >"EN"</button>
+                                <button
+                                    class=move || if lang_badge() == "bn" { "seg-btn active" } else { "seg-btn" }
+                                    style="padding:4px 9px;font-size:0.75rem;"
+                                    on:click=move |_| set_quick_lang("bn")
+                                >"বাংলা"</button>
+                                <button
+                                    class=move || if lang_badge() == "auto" { "seg-btn active" } else { "seg-btn" }
+                                    style="padding:4px 9px;font-size:0.75rem;"
+                                    on:click=move |_| set_quick_lang("auto")
+                                >"Auto"</button>
+                            </div>
                             <button
                                 class="btn btn-sm desktop-only"
                                 on:click=move |_| set_show_onboarding.set(true)
                             >
-                                "Setup Tour"
+                                "How to Use"
                             </button>
                             <button
                                 class="btn btn-sm"
@@ -471,17 +525,50 @@ fn HubShell(
                             "settings" => view! { <HubSettingsView state=state /> }.into_any(),
                             _ => view! {
                                 <div class="page-container">
-                                    <h1 class="display-title">"Local Flow " <em>"Help & Open Source"</em></h1>
+                                    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+                                        <div>
+                                            <h1 class="display-title">"How to Use " <em>"Local Flow"</em></h1>
+                                            <p style="margin:4px 0 0;color:var(--ink-muted);font-size:0.92rem;">
+                                                "Quick guide for English, বাংলা & Banglish dictation, Video Notes, and AI Transforms."
+                                            </p>
+                                        </div>
+                                        <button class="btn btn-lilac" on:click=move |_| set_show_onboarding.set(true)>
+                                            "Launch Motion-Graphics Tour →"
+                                        </button>
+                                    </div>
+
+                                    <div class="grid-3">
+                                        <div class="card" style="display:flex;flex-direction:column;gap:8px;">
+                                            <span class="mono-badge">"Step 1 · Model & ভাষা"</span>
+                                            <div style="font-weight:600;">"Pick Offline Model & Language"</div>
+                                            <p style="margin:0;font-size:0.86rem;color:var(--ink-muted);line-height:1.5;">
+                                                "Use the EN / বাংলা / Auto switch in the top header anytime. Whisper Small (190 MB) gives crisp বাংলা ও English accuracy completely offline."
+                                            </p>
+                                        </div>
+                                        <div class="card" style="display:flex;flex-direction:column;gap:8px;">
+                                            <span class="mono-badge">"Step 2 · Dictate Anywhere"</span>
+                                            <div style="font-weight:600;">"Speak in Any App"</div>
+                                            <p style="margin:0;font-size:0.86rem;color:var(--ink-muted);line-height:1.5;">
+                                                "Hold Ctrl+Win (or double-tap for Hands-Free) on PC, or tap the glowing orb / floating bubble on Android. Spoken words insert right where your cursor is."
+                                            </p>
+                                        </div>
+                                        <div class="card" style="display:flex;flex-direction:column;gap:8px;">
+                                            <span class="mono-badge">"Step 3 · Video & Meeting AI"</span>
+                                            <div style="font-weight:600;">"Drop Videos for Instant Notes"</div>
+                                            <p style="margin:0;font-size:0.86rem;color:var(--ink-muted);line-height:1.5;">
+                                                "Open Notetaker, drag & drop any MP4/MKV/MP3 file (or record live audio), and generate structured Key Takeaways, Chapters, & Action Items."
+                                            </p>
+                                        </div>
+                                    </div>
+
                                     <div class="card">
-                                        <p style="margin-top:0;line-height:1.55;">
-                                            "Local Flow is an MIT/Apache-2.0 open-source voice-to-text productivity suite written in 100% Rust for Windows, Linux (X11 & Wayland), and Android."
-                                        </p>
-                                        <ul style="line-height:1.7;padding-left:20px;">
+                                        <div class="stat-label" style="margin-bottom:10px;">"All Keyboard Shortcuts & Spoken Punctuation"</div>
+                                        <ul style="line-height:1.8;padding-left:20px;margin:0;">
                                             <li><strong>"Hold Ctrl+Win"</strong>" — Push-to-Talk in any window"</li>
                                             <li><strong>"Double-tap Ctrl+Win (or Ctrl+Win+Space)"</strong>" — Hands-Free Lock"</li>
                                             <li><strong>"Ctrl+Alt+Win"</strong>" — Command Mode (rewrite selected text or ask Perplexity)"</li>
-                                            <li><strong>"Alt+Win+M (or Triple-tap)"</strong>" — Meeting Notetaker"</li>
-                                            <li><strong>"Alt+1 / Alt+2"</strong>" — Polish & Prompt Engineer Transforms"</li>
+                                            <li><strong>"Alt+Win+M (or Triple-tap)"</strong>" — Meeting & Video Notetaker"</li>
+                                            <li><strong>"বাংলা বিরামচিহ্ন (Spoken)"</strong>" — বলুন 'দাঁড়ি' (।), 'কমা' (,), 'প্রশ্নবোধক' (?), 'নতুন লাইন'।"</li>
                                         </ul>
                                     </div>
                                 </div>

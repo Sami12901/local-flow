@@ -1,4 +1,7 @@
-use crate::components::icons::{IconRecordDot, IconStop};
+use crate::components::icons::{
+    IconCheck, IconCopy, IconDownload, IconFolder, IconRecordDot, IconSparkles, IconStop,
+    IconTrash, IconVideo,
+};
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{
@@ -15,9 +18,32 @@ struct AskArg {
 }
 
 #[derive(Serialize)]
-struct IdArg {
+struct RegenArg {
     id: String,
     profile_id: Option<String>,
+    summary_style: Option<String>,
+}
+
+#[derive(Serialize)]
+struct MeetingIdOnlyArg {
+    id: String,
+}
+
+#[derive(Serialize)]
+struct AssignFolderArg {
+    id: String,
+    folder_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ToggleTodoArg {
+    id: String,
+    done: bool,
+}
+
+#[derive(Serialize)]
+struct CopyArg {
+    text: String,
 }
 
 #[derive(Serialize)]
@@ -66,22 +92,225 @@ struct AddTodoArg {
     title: String,
 }
 
+fn is_timestamp_token(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() >= 6
+        && b[0] == b'['
+        && b[b.len() - 1] == b']'
+        && b.contains(&b':')
+        && b[1..b.len() - 1]
+            .iter()
+            .all(|c| c.is_ascii_digit() || *c == b':')
+    {
+        return true;
+    }
+    false
+}
+
+/// Safely tokenize inline `**bold**`, `` `code` ``, and `[MM:SS]` timestamps into Leptos nodes (XSS-free).
+fn render_inline_prose(line: &str) -> AnyView {
+    let mut nodes: Vec<AnyView> = Vec::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        let next_bold = rest.find("**");
+        let next_code = rest.find('`');
+        let next_ts = rest.find('[').filter(|&i| {
+            rest[i..]
+                .find(']')
+                .is_some_and(|end| is_timestamp_token(&rest[i..=i + end]))
+        });
+
+        let earliest = [
+            next_bold.map(|i| (i, 0u8)),
+            next_code.map(|i| (i, 1u8)),
+            next_ts.map(|i| (i, 2u8)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|x| x.0);
+
+        match earliest {
+            None => {
+                nodes.push(view! { <span>{rest.to_string()}</span> }.into_any());
+                break;
+            }
+            Some((idx, kind)) => {
+                if idx > 0 {
+                    nodes.push(view! { <span>{rest[..idx].to_string()}</span> }.into_any());
+                }
+                if kind == 0 {
+                    let after = &rest[idx + 2..];
+                    if let Some(close) = after.find("**") {
+                        let inner = after[..close].to_string();
+                        nodes.push(view! { <strong>{inner}</strong> }.into_any());
+                        rest = &after[close + 2..];
+                    } else {
+                        nodes.push(view! { <span>{rest[idx..].to_string()}</span> }.into_any());
+                        break;
+                    }
+                } else if kind == 1 {
+                    let after = &rest[idx + 1..];
+                    if let Some(close) = after.find('`') {
+                        let inner = after[..close].to_string();
+                        let cls = if is_timestamp_token(&inner) {
+                            "sum-ts"
+                        } else {
+                            "sum-tag"
+                        };
+                        nodes.push(view! { <code class=cls>{inner}</code> }.into_any());
+                        rest = &after[close + 1..];
+                    } else {
+                        nodes.push(view! { <span>{rest[idx..].to_string()}</span> }.into_any());
+                        break;
+                    }
+                } else {
+                    let after = &rest[idx..];
+                    if let Some(close) = after.find(']') {
+                        let tok = after[..=close].to_string();
+                        nodes.push(view! { <span class="sum-ts">{tok}</span> }.into_any());
+                        rest = &after[close + 1..];
+                    } else {
+                        nodes.push(view! { <span>{rest[idx..].to_string()}</span> }.into_any());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    view! { <>{nodes}</> }.into_any()
+}
+
+fn render_summary_markdown(md: &str) -> AnyView {
+    let lines: Vec<String> = md.lines().map(str::to_string).collect();
+    let views: Vec<AnyView> = lines
+        .into_iter()
+        .filter_map(|line| {
+            let t = line.trim();
+            if t.is_empty() {
+                return None;
+            }
+            if let Some(h2) = t.strip_prefix("## ") {
+                let txt = h2.to_string();
+                Some(view! { <h2 class="sum-h2">{render_inline_prose(&txt)}</h2> }.into_any())
+            } else if let Some(h3) = t.strip_prefix("### ") {
+                let txt = h3.to_string();
+                Some(view! { <h3 class="sum-h3">{render_inline_prose(&txt)}</h3> }.into_any())
+            } else if let Some(q) = t.strip_prefix("> ") {
+                let txt = q.to_string();
+                Some(
+                    view! { <div class="sum-callout">{render_inline_prose(&txt)}</div> }.into_any(),
+                )
+            } else if let Some(chk) = t
+                .strip_prefix("- [ ] ")
+                .or_else(|| t.strip_prefix("* [ ] "))
+            {
+                let txt = chk.to_string();
+                Some(
+                    view! {
+                        <div class="sum-check">
+                            <span class="sum-box"></span>
+                            <span>{render_inline_prose(&txt)}</span>
+                        </div>
+                    }
+                    .into_any(),
+                )
+            } else if let Some(chk) = t
+                .strip_prefix("- [x] ")
+                .or_else(|| t.strip_prefix("- [X] "))
+                .or_else(|| t.strip_prefix("* [x] "))
+            {
+                let txt = chk.to_string();
+                Some(
+                    view! {
+                        <div class="sum-check done">
+                            <span class="sum-box checked"><IconCheck size=11 /></span>
+                            <span>{render_inline_prose(&txt)}</span>
+                        </div>
+                    }
+                    .into_any(),
+                )
+            } else if let Some(b) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+                let txt = b.to_string();
+                Some(
+                    view! {
+                        <div class="sum-bullet">
+                            <span class="sum-dot"></span>
+                            <span>{render_inline_prose(&txt)}</span>
+                        </div>
+                    }
+                    .into_any(),
+                )
+            } else {
+                let txt = t.to_string();
+                Some(view! { <p class="sum-p">{render_inline_prose(&txt)}</p> }.into_any())
+            }
+        })
+        .collect();
+    view! { <div class="summary-prose">{views}</div> }.into_any()
+}
+
+fn export_markdown_file(title: &str, summary: &str, notes: &str, transcript_txt: &str) {
+    let mut doc = format!("# {title}\n\n{summary}");
+    if !notes.trim().is_empty() {
+        doc.push_str(&format!("\n\n## My Notes\n{}\n", notes.trim()));
+    }
+    if !transcript_txt.trim().is_empty() {
+        doc.push_str(&format!("\n\n## Transcript\n{}\n", transcript_txt.trim()));
+    }
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let Some(document) = win.document() else {
+        return;
+    };
+    let Ok(el) = document.create_element("a") else {
+        return;
+    };
+    let encoded = js_sys::encode_uri_component(&doc);
+    let safe_name: String = title
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let _ = el.set_attribute(
+        "href",
+        &format!("data:text/markdown;charset=utf-8,{encoded}"),
+    );
+    let _ = el.set_attribute("download", &format!("{safe_name}_notes.md"));
+    if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
+        html.click();
+    }
+}
+
 #[component]
 pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
     let (meetings, set_meetings) = signal::<Vec<MeetingItem>>(Vec::new());
     let (folders, set_folders) = signal::<Vec<FolderItem>>(Vec::new());
     let (todos, set_todos) = signal::<Vec<TodoItem>>(Vec::new());
     let (selected_id, set_selected_id) = signal::<Option<String>>(None);
+    let (folder_filter, set_folder_filter) = signal::<Option<String>>(None);
     let (detail_tab, set_detail_tab) = signal("summary");
     let (ask_input, set_ask_input) = signal(String::new());
     let (ask_answer, set_ask_answer) = signal::<Option<String>>(None);
+    let (is_asking, set_is_asking) = signal(false);
     let (new_folder_name, set_new_folder_name) = signal(String::new());
     let (transcript_search, set_transcript_search) = signal(String::new());
     let (new_todo, set_new_todo) = signal(String::new());
+    let (todo_scope_all, set_todo_scope_all) = signal(false);
     let (media_path, set_media_path) = signal(String::new());
     let (import_status, set_import_status) = signal::<Option<String>>(None);
     let (is_importing, set_is_importing) = signal(false);
+    let (is_drag_over, set_is_drag_over) = signal(false);
+    let (is_regenerating, set_is_regenerating) = signal(false);
+    let (copied_summary, set_copied_summary) = signal(false);
     let (sum_profile_id, set_sum_profile_id) = signal::<String>("default".to_string());
+    let (sum_style, set_sum_style) = signal::<String>("balanced".to_string());
     let (title_val, set_title_val) = signal(String::new());
     let (notes_val, set_notes_val) = signal(String::new());
     let (last_synced_id, set_last_synced_id) = signal::<Option<String>>(None);
@@ -99,10 +328,12 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
     let refresh = move || {
         wasm_bindgen_futures::spawn_local(async move {
             if let Ok(ms) = tauri_bridge::invoke_empty::<Vec<MeetingItem>>("list_meetings").await {
-                if selected_id.get_untracked().is_none() {
-                    if let Some(first) = ms.first() {
-                        set_selected_id.set(Some(first.id.clone()));
-                    }
+                if selected_id.get_untracked().is_none()
+                    || !ms
+                        .iter()
+                        .any(|m| Some(&m.id) == selected_id.get_untracked().as_ref())
+                {
+                    set_selected_id.set(ms.first().map(|f| f.id.clone()));
                 }
                 set_meetings.set(ms);
             }
@@ -128,6 +359,15 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
             .find(|m| Some(&m.id) == sid.as_ref())
     };
 
+    let filtered_meetings = move || {
+        let ff = folder_filter.get();
+        meetings
+            .get()
+            .into_iter()
+            .filter(|m| ff.as_ref().is_none_or(|f| m.folder_id.as_ref() == Some(f)))
+            .collect::<Vec<_>>()
+    };
+
     Effect::new(move |_| {
         if let Some(m) = selected_meeting() {
             if last_synced_id.get_untracked().as_deref() != Some(&m.id) {
@@ -138,12 +378,56 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
         }
     });
 
+    let process_uploaded_file = move |file: web_sys::File| {
+        let fname = file.name();
+        let blob: web_sys::Blob = file.into();
+        let cur_folder = folder_filter.get_untracked();
+        set_is_importing.set(true);
+        set_import_status.set(Some(format!(
+            "Extracting sound, transcribing & summarizing '{fname}'…"
+        )));
+        wasm_bindgen_futures::spawn_local(async move {
+            let buf_res = wasm_bindgen_futures::JsFuture::from(blob.array_buffer()).await;
+            match buf_res {
+                Ok(js_buf) => {
+                    let bytes = js_sys::Uint8Array::new(&js_buf).to_vec();
+                    match tauri_bridge::invoke::<_, MeetingItem>(
+                        "import_media_bytes_for_notetaker",
+                        &ImportMediaBytesArg {
+                            file_name: fname.clone(),
+                            bytes,
+                            title: None,
+                            folder_id: cur_folder,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(item) => {
+                            set_import_status.set(Some(format!(
+                                "Ready: Structured notes & summary created for '{}'",
+                                item.title
+                            )));
+                            set_selected_id.set(Some(item.id.clone()));
+                            set_last_synced_id.set(None);
+                            set_detail_tab.set("summary");
+                            refresh();
+                        }
+                        Err(err) => set_import_status.set(Some(format!("Error: {err}"))),
+                    }
+                }
+                Err(_) => set_import_status.set(Some("Could not read selected file bytes.".into())),
+            }
+            set_is_importing.set(false);
+        });
+    };
+
     let run_ask = move |_| {
         let q = ask_input.get();
-        if q.trim().is_empty() {
+        if q.trim().is_empty() || is_asking.get() {
             return;
         }
         let mid = selected_id.get();
+        set_is_asking.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_bridge::invoke::<_, String>(
                 "ask_notetaker",
@@ -157,6 +441,7 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 Ok(ans) => set_ask_answer.set(Some(ans)),
                 Err(err) => set_ask_answer.set(Some(err)),
             }
+            set_is_asking.set(false);
         });
     };
 
@@ -164,16 +449,16 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
         <div class="page-container">
             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
                 <div>
-                    <h1 class="display-title">"Meeting " <em>"Notetaker"</em></h1>
+                    <h1 class="display-title">"Meeting & Video " <em>"Notetaker"</em></h1>
                     <p style="margin:4px 0 0;color:var(--ink-muted);font-size:0.92rem;">
-                        "Bot-free desktop & system audio capture, speaker-diarized transcripts, and local AI summaries."
+                        "Bot-free call capture, drag-and-drop Video-to-Notes, English & বাংলা AI summaries."
                     </p>
                 </div>
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                     <div class="segmented" title="Audio source for recording">
                         {[
-                            (NotetakerCaptureSource::MicAndSystem, "Mic + Video Sound"),
-                            (NotetakerCaptureSource::SystemOnly, "Video / System Sound"),
+                            (NotetakerCaptureSource::MicAndSystem, "Mic + Video"),
+                            (NotetakerCaptureSource::SystemOnly, "System Audio"),
                             (NotetakerCaptureSource::MicOnly, "Mic Only"),
                         ]
                         .into_iter()
@@ -206,6 +491,7 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         }.into_any(),
                         MeetingPhase::Summarizing { .. } => view! {
                             <button class="btn btn-lilac" disabled=true>
+                                <span class="spin-ring"></span>
                                 "Transcribing & Summarizing…"
                             </button>
                         }.into_any(),
@@ -214,12 +500,13 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                 class="btn btn-teal"
                                 on:click=move |_| {
                                     let src = capture_source();
+                                    let cur_folder = folder_filter.get_untracked();
                                     wasm_bindgen_futures::spawn_local(async move {
                                         let _ = tauri_bridge::invoke::<_, ()>(
                                             "start_meeting_recording",
                                             &StartMeetingArg {
                                                 source: Some(src),
-                                                folder_id: None,
+                                                folder_id: cur_folder,
                                                 title: None,
                                             },
                                         )
@@ -236,17 +523,40 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 </div>
             </div>
 
-            // Video / Audio File -> Auto-Notes Importer
-            <div class="card" style="display:flex;flex-direction:column;gap:10px;">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-                    <div>
-                        <div style="font-weight:600;font-size:0.95rem;">"Video & Audio File to Notes"</div>
-                        <div style="font-size:0.82rem;color:var(--ink-muted);">
-                            "Pick any video (MP4, MKV, WebM, MOV) or audio file to extract sound, transcribe, and generate AI notes automatically."
+            // Tactile Video / Audio File -> Auto-Notes Dropzone
+            <div
+                class=move || if is_drag_over.get() { "card video-dropzone drag-over" } else { "card video-dropzone" }
+                on:dragover=move |ev: web_sys::DragEvent| {
+                    ev.prevent_default();
+                    set_is_drag_over.set(true);
+                }
+                on:dragleave=move |_| set_is_drag_over.set(false)
+                on:drop=move |ev: web_sys::DragEvent| {
+                    ev.prevent_default();
+                    set_is_drag_over.set(false);
+                    if let Some(dt) = ev.data_transfer() {
+                        if let Some(files) = dt.files() {
+                            if let Some(file) = files.get(0) {
+                                process_uploaded_file(file);
+                            }
+                        }
+                    }
+                }
+            >
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+                    <div style="display:flex;align-items:center;gap:12px;">
+                        <div class="drop-icon-badge">
+                            <IconVideo size=20 />
+                        </div>
+                        <div>
+                            <div style="font-weight:600;font-size:0.96rem;">"Drag & Drop Video or Audio → Instant AI Summary"</div>
+                            <div style="font-size:0.82rem;color:var(--ink-muted);">
+                                "Drop MP4, MKV, WebM, MOV, MP3, M4A, or WAV here (or pick a file) for chapters, takeaways & tasks."
+                            </div>
                         </div>
                     </div>
                     <label class="btn btn-teal btn-sm" style="cursor:pointer;">
-                        "Choose Video / Audio File"
+                        "Choose Video / Audio"
                         <input
                             type="file"
                             accept="video/*,audio/*,.mp4,.mkv,.webm,.mov,.mp3,.m4a,.wav,.ogg,.flac"
@@ -256,39 +566,7 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                 let Ok(input) = target.dyn_into::<web_sys::HtmlInputElement>() else { return; };
                                 let Some(files) = input.files() else { return; };
                                 let Some(file) = files.get(0) else { return; };
-                                let fname = file.name();
-                                let blob: web_sys::Blob = file.into();
-                                set_is_importing.set(true);
-                                set_import_status.set(Some(format!("Decoding & transcribing '{fname}'…")));
-                                wasm_bindgen_futures::spawn_local(async move {
-                                    let buf_res = wasm_bindgen_futures::JsFuture::from(blob.array_buffer()).await;
-                                    match buf_res {
-                                        Ok(js_buf) => {
-                                            let bytes = js_sys::Uint8Array::new(&js_buf).to_vec();
-                                            match tauri_bridge::invoke::<_, MeetingItem>(
-                                                "import_media_bytes_for_notetaker",
-                                                &ImportMediaBytesArg {
-                                                    file_name: fname.clone(),
-                                                    bytes,
-                                                    title: None,
-                                                    folder_id: None,
-                                                },
-                                            )
-                                            .await
-                                            {
-                                                Ok(item) => {
-                                                    set_import_status.set(Some(format!("Created notes & summary for '{}'", item.title)));
-                                                    set_selected_id.set(Some(item.id.clone()));
-                                                    set_last_synced_id.set(None);
-                                                    refresh();
-                                                }
-                                                Err(err) => set_import_status.set(Some(format!("Error: {err}"))),
-                                            }
-                                        }
-                                        Err(_) => set_import_status.set(Some("Could not read selected file bytes.".into())),
-                                    }
-                                    set_is_importing.set(false);
-                                });
+                                process_uploaded_file(file);
                             }
                         />
                     </label>
@@ -307,6 +585,7 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         on:click=move |_| {
                             let path = media_path.get();
                             if path.trim().is_empty() { return; }
+                            let cur_folder = folder_filter.get_untracked();
                             set_is_importing.set(true);
                             set_import_status.set(Some("Extracting video sound, transcribing & summarizing…".into()));
                             wasm_bindgen_futures::spawn_local(async move {
@@ -315,16 +594,17 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                     &ImportMediaPathArg {
                                         path,
                                         title: None,
-                                        folder_id: None,
+                                        folder_id: cur_folder,
                                     },
                                 )
                                 .await
                                 {
                                     Ok(item) => {
-                                        set_import_status.set(Some(format!("Created video notes for '{}'", item.title)));
+                                        set_import_status.set(Some(format!("Ready: Video notes created for '{}'", item.title)));
                                         set_selected_id.set(Some(item.id.clone()));
                                         set_last_synced_id.set(None);
                                         set_media_path.set(String::new());
+                                        set_detail_tab.set("summary");
                                         refresh();
                                     }
                                     Err(err) => set_import_status.set(Some(format!("Error: {err}"))),
@@ -333,12 +613,18 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                             });
                         }
                     >
+                        <Show when=move || is_importing.get()>
+                            <span class="spin-ring"></span>
+                        </Show>
                         {move || if is_importing.get() { "Processing…" } else { "Transcribe Path" }}
                     </button>
                 </div>
                 <Show when=move || import_status.get().is_some()>
-                    <div class="card-stone" style="font-size:0.84rem;padding:8px 12px;">
-                        {move || import_status.get().unwrap_or_default()}
+                    <div class="card-stone" style="font-size:0.84rem;padding:8px 12px;display:flex;align-items:center;gap:8px;">
+                        <Show when=move || is_importing.get()>
+                            <span class="spin-ring"></span>
+                        </Show>
+                        <span>{move || import_status.get().unwrap_or_default()}</span>
                     </div>
                 </Show>
             </div>
@@ -348,32 +634,74 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 <div style="display:flex;gap:8px;">
                     <input
                         class="input"
-                        placeholder="Ask Local Flow anything across your meetings…"
+                        placeholder="Ask anything about your videos & meetings (English বা বাংলা)…"
                         prop:value=ask_input
                         on:input=move |ev| set_ask_input.set(event_target_value(&ev))
+                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                            if ev.key() == "Enter" {
+                                let q = ask_input.get();
+                                if !q.trim().is_empty() && !is_asking.get() {
+                                    let mid = selected_id.get();
+                                    set_is_asking.set(true);
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        match tauri_bridge::invoke::<_, String>(
+                                            "ask_notetaker",
+                                            &AskArg { meeting_id: mid, question: q },
+                                        ).await {
+                                            Ok(ans) => set_ask_answer.set(Some(ans)),
+                                            Err(err) => set_ask_answer.set(Some(err)),
+                                        }
+                                        set_is_asking.set(false);
+                                    });
+                                }
+                            }
+                        }
                     />
-                    <button class="btn btn-lilac" on:click=run_ask>"Ask"</button>
+                    <button class="btn btn-lilac" disabled=is_asking on:click=run_ask>
+                        <Show when=move || is_asking.get() fallback=|| view! { <IconSparkles size=14 /> }>
+                            <span class="spin-ring"></span>
+                        </Show>
+                        {move || if is_asking.get() { "Thinking…" } else { "Ask AI" }}
+                    </button>
                 </div>
                 <Show when=move || ask_answer.get().is_some()>
-                    <div class="card-stone" style="white-space:pre-wrap;font-size:0.92rem;">
-                        {move || ask_answer.get().unwrap_or_default()}
+                    <div class="card-stone" style="font-size:0.92rem;">
+                        {move || render_summary_markdown(&ask_answer.get().unwrap_or_default())}
                     </div>
                 </Show>
             </div>
 
-            // Folders bar
+            // Interactive Folders bar
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <span style="font-size:0.82rem;font-weight:600;color:var(--ink-muted);">"Folders:"</span>
+                <span style="font-size:0.82rem;font-weight:600;color:var(--ink-muted);display:inline-flex;align-items:center;gap:5px;">
+                    <IconFolder size=14 />
+                    "Folders:"
+                </span>
+                <button
+                    class=move || if folder_filter.get().is_none() { "btn btn-sm btn-teal" } else { "btn btn-sm" }
+                    on:click=move |_| set_folder_filter.set(None)
+                >
+                    {move || format!("All ({})", meetings.get().len())}
+                </button>
                 <For
                     each=move || folders.get()
                     key=|f| f.id.clone()
-                    children=|f| view! {
-                        <span class="mono-badge">{format!("{} ({})", f.name, f.meeting_count)}</span>
+                    children=move |f| {
+                        let fid = f.id.clone();
+                        let fid_cmp = f.id.clone();
+                        view! {
+                            <button
+                                class=move || if folder_filter.get().as_deref() == Some(&fid_cmp) { "btn btn-sm btn-teal" } else { "btn btn-sm" }
+                                on:click=move |_| set_folder_filter.set(Some(fid.clone()))
+                            >
+                                {format!("{} ({})", f.name, f.meeting_count)}
+                            </button>
+                        }
                     }
                 />
                 <input
                     class="input"
-                    style="max-width:170px;padding:5px 10px;"
+                    style="max-width:165px;padding:5px 10px;"
                     placeholder="New folder…"
                     prop:value=new_folder_name
                     on:input=move |ev| set_new_folder_name.set(event_target_value(&ev))
@@ -400,31 +728,33 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
             <div class="notetaker-layout">
                 // Left Meeting List
                 <div class="card" style="padding:12px;display:flex;flex-direction:column;gap:6px;">
-                    <div class="stat-label" style="padding:4px 8px;">"Recorded Meetings"</div>
+                    <div class="stat-label" style="padding:4px 8px;">"Recorded Meetings & Videos"</div>
                     <Show
-                        when=move || !meetings.get().is_empty()
+                        when=move || !filtered_meetings().is_empty()
                         fallback=|| view! {
-                            <div style="padding:16px 8px;color:var(--ink-muted);font-size:0.88rem;">
-                                "No meetings recorded yet."
+                            <div style="padding:18px 10px;color:var(--ink-muted);font-size:0.86rem;text-align:center;">
+                                "No meetings or video notes in this view yet."
                             </div>
                         }
                     >
                         <For
-                            each=move || meetings.get()
+                            each=filtered_meetings
                             key=|m| m.id.clone()
                             children=move |m| {
                                 let mid = m.id.clone();
                                 let mid_cmp = m.id.clone();
                                 let mins = m.recorded_ms / 60_000;
+                                let secs = (m.recorded_ms % 60_000) / 1000;
+                                let words: usize = m.transcript.iter().map(|s| s.text.split_whitespace().count()).sum();
                                 view! {
                                     <button
                                         class=move || if selected_id.get().as_deref() == Some(&mid_cmp) { "nav-item active" } else { "nav-item" }
                                         on:click=move |_| set_selected_id.set(Some(mid.clone()))
                                     >
-                                        <div style="min-width:0;">
+                                        <div style="min-width:0;width:100%;">
                                             <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{m.title.clone()}</div>
-                                            <div style="font-size:0.75rem;color:var(--ink-muted);font-weight:400;">
-                                                {format!("{} · {mins} min", m.created_at.format("%b %d"))}
+                                            <div style="font-size:0.74rem;color:var(--ink-muted);font-weight:400;margin-top:2px;">
+                                                {format!("{} · {:02}:{:02} · {} words", m.created_at.format("%b %d"), mins, secs, words)}
                                             </div>
                                         </div>
                                     </button>
@@ -434,13 +764,18 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                     </Show>
                 </div>
 
-                // Right Meeting Detail / Floating Notepad
+                // Right Meeting Detail / Editorial Summary & Notepad
                 <Show
                     when=move || selected_meeting().is_some()
                     fallback=|| view! {
-                        <div class="card" style="padding:36px;text-align:center;">
-                            <div style="font-family:var(--font-display);font-size:1.35rem;">"Select or start a meeting"</div>
-                            <p style="color:var(--ink-muted);">"Your private thoughts, AI summaries, speaker-diarized transcripts, and tasks appear here."</p>
+                        <div class="card" style="padding:40px 24px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px;">
+                            <div class="drop-icon-badge" style="width:48px;height:48px;">
+                                <IconVideo size=22 />
+                            </div>
+                            <div style="font-family:var(--font-display);font-size:1.45rem;">"Drop a Video or Start Recording"</div>
+                            <p style="color:var(--ink-muted);max-width:440px;margin:0;line-height:1.5;">
+                                "Your AI executive summary, chronological video chapters, bilingual transcripts, and actionable checklists appear right here."
+                            </p>
                         </div>
                     }
                 >
@@ -450,36 +785,44 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         };
                         let mid_sum = m.id.clone();
                         let mid_save = m.id.clone();
+                        let mid_del = m.id.clone();
+                        let mid_folder = m.id.clone();
                         let mid_todo = m.id.clone();
+                        let current_folder = m.folder_id.clone().unwrap_or_default();
 
                         view! {
                             <div class="card" style="display:flex;flex-direction:column;gap:14px;">
                                 <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
                                     <input
                                         class="input"
-                                        style="font-family:var(--font-display);font-size:1.45rem;flex:1;min-width:210px;"
+                                        style="font-family:var(--font-display);font-size:1.4rem;flex:1;min-width:210px;"
                                         prop:value=title_val
                                         on:input=move |ev| set_title_val.set(event_target_value(&ev))
                                     />
-                                    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                                    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
                                         <select
                                             class="select"
-                                            style="max-width:210px;"
-                                            prop:value=sum_profile_id
-                                            on:change=move |ev| set_sum_profile_id.set(event_target_value(&ev))
+                                            style="max-width:135px;"
+                                            prop:value=current_folder
+                                            title="Assign Folder"
+                                            on:change=move |ev| {
+                                                let v = event_target_value(&ev);
+                                                let folder_id = if v.is_empty() { None } else { Some(v) };
+                                                let id = mid_folder.clone();
+                                                wasm_bindgen_futures::spawn_local(async move {
+                                                    let _ = tauri_bridge::invoke::<_, ()>(
+                                                        "assign_meeting_folder",
+                                                        &AssignFolderArg { id, folder_id },
+                                                    ).await;
+                                                    refresh();
+                                                });
+                                            }
                                         >
-                                            <option value="default">"Default Summarizer AI"</option>
+                                            <option value="">"No Folder"</option>
                                             {move || {
-                                                state
-                                                    .get()
-                                                    .prefs
-                                                    .ai_profiles
-                                                    .into_iter()
-                                                    .map(|p| {
-                                                        let pid = p.id.clone();
-                                                        view! { <option value=pid>{p.name}</option> }
-                                                    })
-                                                    .collect_view()
+                                                folders.get().into_iter().map(|f| {
+                                                    view! { <option value=f.id>{f.name}</option> }
+                                                }).collect_view()
                                             }}
                                         </select>
                                         <button
@@ -500,30 +843,122 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                             "Save"
                                         </button>
                                         <button
-                                            class="btn btn-sm btn-lilac"
+                                            class="btn btn-sm btn-danger"
+                                            title="Delete Note"
                                             on:click=move |_| {
-                                                let id = mid_sum.clone();
-                                                let pid = sum_profile_id.get();
-                                                let profile_id = if pid == "default" { None } else { Some(pid) };
+                                                let id = mid_del.clone();
                                                 wasm_bindgen_futures::spawn_local(async move {
-                                                    let _ = tauri_bridge::invoke::<_, String>(
-                                                        "regenerate_meeting_summary",
-                                                        &IdArg { id, profile_id },
+                                                    let _ = tauri_bridge::invoke::<_, ()>(
+                                                        "delete_meeting",
+                                                        &MeetingIdOnlyArg { id },
                                                     ).await;
                                                     refresh();
                                                 });
                                             }
                                         >
-                                            "Regenerate Summary"
+                                            <IconTrash size=13 />
                                         </button>
                                     </div>
                                 </div>
 
-                                <div class="segmented">
-                                    <button class=move || if detail_tab.get() == "thoughts" { "seg-btn active" } else { "seg-btn" } on:click=move |_| set_detail_tab.set("thoughts")>"My thoughts"</button>
-                                    <button class=move || if detail_tab.get() == "summary" { "seg-btn active" } else { "seg-btn" } on:click=move |_| set_detail_tab.set("summary")>"Summary"</button>
-                                    <button class=move || if detail_tab.get() == "transcript" { "seg-btn active" } else { "seg-btn" } on:click=move |_| set_detail_tab.set("transcript")>"Transcript"</button>
-                                    <button class=move || if detail_tab.get() == "todos" { "seg-btn active" } else { "seg-btn" } on:click=move |_| set_detail_tab.set("todos")>"Action Items"</button>
+                                // AI Summary Controls Toolbar
+                                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 12px;border-radius:12px;background:var(--bg-elevated);border:1px solid var(--border-subtle);">
+                                    <select
+                                        class="select"
+                                        style="max-width:170px;"
+                                        prop:value=sum_style
+                                        on:change=move |ev| set_sum_style.set(event_target_value(&ev))
+                                    >
+                                        <option value="balanced">"Style: Balanced"</option>
+                                        <option value="chapters">"Style: Video Chapters"</option>
+                                        <option value="actions">"Style: Action Items"</option>
+                                        <option value="concise">"Style: Quick TL;DR"</option>
+                                    </select>
+                                    <select
+                                        class="select"
+                                        style="max-width:210px;"
+                                        prop:value=sum_profile_id
+                                        on:change=move |ev| set_sum_profile_id.set(event_target_value(&ev))
+                                    >
+                                        <option value="default">"AI: Default Summarizer"</option>
+                                        {move || {
+                                            state
+                                                .get()
+                                                .prefs
+                                                .ai_profiles
+                                                .into_iter()
+                                                .map(|p| {
+                                                    let pid = p.id.clone();
+                                                    view! { <option value=pid>{p.name}</option> }
+                                                })
+                                                .collect_view()
+                                        }}
+                                    </select>
+                                    <button
+                                        class="btn btn-sm btn-lilac"
+                                        disabled=is_regenerating
+                                        on:click=move |_| {
+                                            let id = mid_sum.clone();
+                                            let pid = sum_profile_id.get();
+                                            let profile_id = if pid == "default" { None } else { Some(pid) };
+                                            let style = Some(sum_style.get());
+                                            set_is_regenerating.set(true);
+                                            wasm_bindgen_futures::spawn_local(async move {
+                                                let _ = tauri_bridge::invoke::<_, String>(
+                                                    "regenerate_meeting_summary",
+                                                    &RegenArg { id, profile_id, summary_style: style },
+                                                ).await;
+                                                set_is_regenerating.set(false);
+                                                refresh();
+                                            });
+                                        }
+                                    >
+                                        <Show when=move || is_regenerating.get() fallback=|| view! { <IconSparkles size=13 /> }>
+                                            <span class="spin-ring"></span>
+                                        </Show>
+                                        {move || if is_regenerating.get() { "Summarizing…" } else { "Generate Summary" }}
+                                    </button>
+                                </div>
+
+                                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                                    <div class="segmented">
+                                        <button class=move || if detail_tab.get() == "summary" { "seg-btn active" } else { "seg-btn" } on:click=move |_| set_detail_tab.set("summary")>"AI Summary"</button>
+                                        <button class=move || if detail_tab.get() == "transcript" { "seg-btn active" } else { "seg-btn" } on:click=move |_| set_detail_tab.set("transcript")>"Transcript"</button>
+                                        <button class=move || if detail_tab.get() == "todos" { "seg-btn active" } else { "seg-btn" } on:click=move |_| set_detail_tab.set("todos")>"Action Items"</button>
+                                        <button class=move || if detail_tab.get() == "thoughts" { "seg-btn active" } else { "seg-btn" } on:click=move |_| set_detail_tab.set("thoughts")>"My Notes"</button>
+                                    </div>
+
+                                    <div style="display:flex;gap:6px;">
+                                        <button
+                                            class="btn btn-sm"
+                                            on:click=move |_| {
+                                                let txt = selected_meeting().map(|item| item.summary).unwrap_or_default();
+                                                if !txt.trim().is_empty() {
+                                                    set_copied_summary.set(true);
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        let _ = tauri_bridge::invoke::<_, ()>("copy_text", &CopyArg { text: txt }).await;
+                                                    });
+                                                }
+                                            }
+                                        >
+                                            <IconCopy size=13 />
+                                            {move || if copied_summary.get() { "Copied ✓" } else { "Copy MD" }}
+                                        </button>
+                                        <button
+                                            class="btn btn-sm"
+                                            on:click=move |_| {
+                                                if let Some(item) = selected_meeting() {
+                                                    let t_txt = item.transcript.iter().map(|s| {
+                                                        format!("[{:02}:{:02}] {}: {}", s.start_ms / 60_000, (s.start_ms % 60_000) / 1000, s.speaker_name, s.text)
+                                                    }).collect::<Vec<_>>().join("\n");
+                                                    export_markdown_file(&item.title, &item.summary, &item.notes, &t_txt);
+                                                }
+                                            }
+                                        >
+                                            <IconDownload size=13 />
+                                            "Export .md"
+                                        </button>
+                                    </div>
                                 </div>
 
                                 {move || match detail_tab.get() {
@@ -539,14 +974,18 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                     "summary" => {
                                         let summary_txt = selected_meeting().map(|item| item.summary).unwrap_or_default();
                                         view! {
-                                        <div class="card-stone" style="white-space:pre-wrap;line-height:1.58;">
-                                            {if summary_txt.trim().is_empty() {
-                                                "No summary generated yet. Click 'Regenerate Summary' after recording or importing video.".to_string()
-                                            } else {
-                                                summary_txt
-                                            }}
-                                        </div>
-                                    }.into_any()
+                                            <div class="card-stone">
+                                                {if summary_txt.trim().is_empty() {
+                                                    view! {
+                                                        <div style="color:var(--ink-muted);line-height:1.55;">
+                                                            "No summary generated yet. Pick a style above and click 'Generate Summary' after recording or importing video."
+                                                        </div>
+                                                    }.into_any()
+                                                } else {
+                                                    render_summary_markdown(&summary_txt)
+                                                }}
+                                            </div>
+                                        }.into_any()
                                     },
                                     "transcript" => {
                                         let q = transcript_search.get().to_lowercase();
@@ -562,7 +1001,7 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                             <div style="display:flex;flex-direction:column;gap:10px;">
                                                 <input
                                                     class="input"
-                                                    placeholder="Search transcript (Ctrl+F)…"
+                                                    placeholder="Search transcript (English / বাংলা)…"
                                                     prop:value=transcript_search
                                                     on:input=move |ev| set_transcript_search.set(event_target_value(&ev))
                                                 />
@@ -573,11 +1012,11 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                                         let mins = seg.start_ms / 60_000;
                                                         let secs = (seg.start_ms % 60_000) / 1000;
                                                         view! {
-                                                        <div style="display:flex;gap:10px;align-items:flex-start;">
-                                                            <span class="speaker-chip" style=format!("background:{};", seg.speaker_color)>
+                                                        <div style="display:flex;gap:10px;align-items:flex-start;padding:6px 0;border-bottom:1px solid var(--border-subtle);">
+                                                            <span class="speaker-chip" style=format!("background:{};flex-shrink:0;", seg.speaker_color)>
                                                                 {format!("{} · {:02}:{:02}", seg.speaker_name, mins, secs)}
                                                             </span>
-                                                            <span style="line-height:1.45;">{seg.text}</span>
+                                                            <span style="line-height:1.55;">{seg.text}</span>
                                                         </div>
                                                     }}).collect_view().into_any()
                                                 }}
@@ -586,11 +1025,19 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                     },
                                     _ => {
                                         let mid_add = mid_todo.clone();
+                                        let visible_todos = move || {
+                                            let all = todo_scope_all.get();
+                                            let sid = selected_id.get();
+                                            todos.get().into_iter().filter(|t| {
+                                                all || sid.as_ref().is_some_and(|s| t.meeting_id.as_ref() == Some(s))
+                                            }).collect::<Vec<_>>()
+                                        };
                                         view! {
-                                        <div style="display:flex;flex-direction:column;gap:8px;">
-                                            <div style="display:flex;gap:8px;">
+                                        <div style="display:flex;flex-direction:column;gap:10px;">
+                                            <div style="display:flex;gap:8px;flex-wrap:wrap;">
                                                 <input
                                                     class="input"
+                                                    style="flex:1;min-width:180px;"
                                                     placeholder="Add action item…"
                                                     prop:value=new_todo
                                                     on:input=move |ev| set_new_todo.set(event_target_value(&ev))
@@ -611,17 +1058,61 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                                         });
                                                     }
                                                 >
-                                                    "Add"
+                                                    "+ Add Task"
+                                                </button>
+                                                <button
+                                                    class="btn btn-sm"
+                                                    on:click=move |_| set_todo_scope_all.update(|v| *v = !*v)
+                                                >
+                                                    {move || if todo_scope_all.get() { "Showing: All Tasks" } else { "Showing: This Note" }}
                                                 </button>
                                             </div>
                                             <For
-                                                each=move || todos.get()
-                                                key=|t| t.id.clone()
-                                                children=|t| view! {
-                                                    <div class="history-row" style="padding:10px 14px;">
-                                                        <span>{t.title}</span>
-                                                        <span class="mono-badge">{t.status}</span>
-                                                    </div>
+                                                each=visible_todos
+                                                key=|t| format!("{}:{}", t.id, t.status)
+                                                children=move |t| {
+                                                    let is_done = t.status == "done";
+                                                    let tid_tog = t.id.clone();
+                                                    let tid_del = t.id.clone();
+                                                    view! {
+                                                        <div class="history-row" style="padding:10px 14px;align-items:center;">
+                                                            <label style="display:flex;align-items:center;gap:10px;cursor:pointer;flex:1;">
+                                                                <input
+                                                                    type="checkbox"
+                                                                    prop:checked=is_done
+                                                                    on:change=move |_| {
+                                                                        let id = tid_tog.clone();
+                                                                        wasm_bindgen_futures::spawn_local(async move {
+                                                                            let _ = tauri_bridge::invoke::<_, ()>(
+                                                                                "toggle_todo",
+                                                                                &ToggleTodoArg { id, done: !is_done },
+                                                                            ).await;
+                                                                            refresh();
+                                                                        });
+                                                                    }
+                                                                />
+                                                                <span style=if is_done { "text-decoration:line-through;color:var(--ink-muted);" } else { "" }>
+                                                                    {t.title.clone()}
+                                                                </span>
+                                                            </label>
+                                                            <button
+                                                                class="btn btn-sm btn-ghost"
+                                                                title="Delete action item"
+                                                                on:click=move |_| {
+                                                                    let id = tid_del.clone();
+                                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                                        let _ = tauri_bridge::invoke::<_, ()>(
+                                                                            "delete_todo",
+                                                                            &MeetingIdOnlyArg { id },
+                                                                        ).await;
+                                                                        refresh();
+                                                                    });
+                                                                }
+                                                            >
+                                                                <IconTrash size=13 />
+                                                            </button>
+                                                        </div>
+                                                    }
                                                 }
                                             />
                                         </div>

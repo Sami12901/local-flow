@@ -8,6 +8,9 @@ use std::sync::{Mutex, OnceLock};
 static ANDROID_CONTEXT: OnceLock<Mutex<ActiveWindowContext>> = OnceLock::new();
 static PENDING_ANDROID_PASTE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static PENDING_ANDROID_ACTION: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static PENDING_OVERLAY_ACTION: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+type AudioSink = Box<dyn Fn(&[f32]) + Send + Sync>;
+static ANDROID_AUDIO_SINK: OnceLock<Mutex<Option<AudioSink>>> = OnceLock::new();
 
 pub struct AndroidPlatform;
 
@@ -176,6 +179,61 @@ pub fn set_android_overlay_bubble(enabled: bool) -> Result<()> {
     })
 }
 
+pub fn start_android_audio_capture() -> Result<()> {
+    with_bridge_class(|env, cls| {
+        let res = env.call_static_method(cls, "startAudioCapture", "()Z", &[])?;
+        let ok = res.z().unwrap_or(false);
+        if !ok {
+            return Err(jni::errors::Error::JavaException);
+        }
+        Ok(())
+    })
+    .map_err(|_| {
+        LocalFlowError::Audio(
+            "Unable to start Android AudioRecord. Ensure Microphone permission is allowed."
+                .to_string(),
+        )
+    })
+}
+
+pub fn stop_android_audio_capture() {
+    let _ = with_bridge_class(|env, cls| {
+        env.call_static_method(cls, "stopAudioCapture", "()V", &[])?;
+        Ok(())
+    });
+}
+
+pub fn set_android_overlay_status(phase: &str, rms: f32, message: &str) {
+    let _ = with_bridge_class(|env, cls| {
+        let jp = env.new_string(phase)?;
+        let jm = env.new_string(message)?;
+        env.call_static_method(
+            cls,
+            "updateOverlayStatus",
+            "(Ljava/lang/String;FLjava/lang/String;)V",
+            &[JValue::Object(&jp), JValue::Float(rms), JValue::Object(&jm)],
+        )?;
+        Ok(())
+    });
+}
+
+pub fn set_android_audio_sink<F>(sink: Option<F>)
+where
+    F: Fn(&[f32]) + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = ANDROID_AUDIO_SINK.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = sink.map(|f| Box::new(f) as AudioSink);
+    }
+}
+
+pub fn take_pending_overlay_action() -> Option<String> {
+    PENDING_OVERLAY_ACTION
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+}
+
 /// Update current foreground package/input context from Kotlin.
 pub fn update_android_context_from_jni(package_name: &str, is_sensitive: bool) {
     let category = classify_app_category(package_name, None, "");
@@ -239,6 +297,48 @@ pub extern "system" fn Java_com_localflow_app_LocalFlowBridge_nativeQueueAction(
         .unwrap_or_default();
     if !act.is_empty() {
         queue_android_action(&act);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_localflow_app_LocalFlowBridge_nativeOverlayAction(
+    mut env: jni::JNIEnv,
+    _class: JClass,
+    action: JString,
+) {
+    let act: String = env
+        .get_string(&action)
+        .map(|s| s.into())
+        .unwrap_or_default();
+    if !act.is_empty() {
+        if let Ok(mut guard) = PENDING_OVERLAY_ACTION
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+        {
+            *guard = Some(act);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_localflow_app_LocalFlowBridge_nativePushAudioSamples(
+    env: jni::JNIEnv,
+    _class: JClass,
+    samples: jni::sys::jfloatArray,
+    len: jni::sys::jint,
+) {
+    if samples.is_null() || len <= 0 {
+        return;
+    }
+    let count = (len as usize).min(16_384);
+    let mut buf = vec![0.0_f32; count];
+    let jarr = unsafe { jni::objects::JFloatArray::from_raw(samples) };
+    if env.get_float_array_region(&jarr, 0, &mut buf).is_ok() {
+        if let Ok(guard) = ANDROID_AUDIO_SINK.get_or_init(|| Mutex::new(None)).lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb(&buf);
+            }
+        }
     }
 }
 

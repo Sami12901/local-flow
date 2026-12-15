@@ -32,7 +32,7 @@ use uuid::Uuid;
 #[cfg(desktop)]
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     WebviewUrl, WebviewWindowBuilder,
 };
 
@@ -174,6 +174,27 @@ async fn start_dictation_internal(
     }
 
     let ctx = ctrl.platform.detect_active_context();
+    #[cfg(target_os = "android")]
+    let session = {
+        let sess = RecordingSession::new_manual_buffer();
+        let pusher = sess.pusher();
+        local_flow_platform::android::set_android_audio_sink(Some(move |pcm: &[f32]| {
+            pusher.push_mono_16k(pcm);
+        }));
+        if let Err(e) = local_flow_platform::android::start_android_audio_capture() {
+            local_flow_platform::android::set_android_audio_sink::<fn(&[f32])>(None);
+            let msg = e.to_string();
+            if let Ok(mut guard) = ctrl.shared.lock() {
+                guard.dictation_phase = DictationPhase::Error(msg.clone());
+            }
+            local_flow_platform::android::set_android_overlay_status("error", 0.0, &msg);
+            ctrl.broadcast_state(app);
+            return Err(msg);
+        }
+        sess
+    };
+
+    #[cfg(not(target_os = "android"))]
     let session = match RecordingSession::start(device_id.as_deref()) {
         Ok(s) => s,
         Err(e) => {
@@ -208,7 +229,28 @@ async fn start_dictation_internal(
     Ok(())
 }
 
+async fn stop_and_discard_to_idle(app: &AppHandle, ctrl: &AppController) {
+    #[cfg(target_os = "android")]
+    {
+        local_flow_platform::android::stop_android_audio_capture();
+        local_flow_platform::android::set_android_audio_sink::<fn(&[f32])>(None);
+        local_flow_platform::android::set_android_overlay_status("idle", 0.0, "");
+    }
+    if let Ok(mut rec) = ctrl.recording.lock() {
+        let _ = rec.take();
+    }
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.dictation_phase = DictationPhase::Idle;
+    }
+    ctrl.broadcast_state(app);
+}
+
 async fn stop_and_transcribe_internal(app: &AppHandle, ctrl: &AppController) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        local_flow_platform::android::stop_android_audio_capture();
+        local_flow_platform::android::set_android_audio_sink::<fn(&[f32])>(None);
+    }
     let session = {
         let mut rec = ctrl.recording.lock().map_err(|e| e.to_string())?;
         rec.take()
@@ -326,6 +368,10 @@ async fn stop_and_transcribe_internal(app: &AppHandle, ctrl: &AppController) -> 
         let _ = ctrl
             .platform
             .paste_text_into_active_app(&final_text, shift_ins);
+        #[cfg(target_os = "android")]
+        {
+            local_flow_platform::android::set_android_overlay_status("copied", 0.0, "Copied ✓");
+        }
         if prefs.enable_sounds {
             play_chime_async(ChimeKind::Paste);
         }
@@ -432,6 +478,12 @@ async fn stop_and_transcribe(
 
 #[tauri::command]
 fn cancel_dictation(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        local_flow_platform::android::stop_android_audio_capture();
+        local_flow_platform::android::set_android_audio_sink::<fn(&[f32])>(None);
+        local_flow_platform::android::set_android_overlay_status("idle", 0.0, "");
+    }
     if let Ok(mut rec) = ctrl.recording.lock() {
         let _ = rec.take();
     }
@@ -675,6 +727,27 @@ fn start_meeting_recording(
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
     let device_id = prefs.override_audio_device_id.clone();
     let capture_source = source.unwrap_or(prefs.notetaker_capture_source);
+    #[cfg(target_os = "android")]
+    let session = {
+        if matches!(capture_source, NotetakerCaptureSource::SystemOnly) {
+            return Err(
+                "System-only loopback isn't supported on Android; use Import Video/Audio or Mic + Note."
+                    .to_string(),
+            );
+        }
+        let sess = RecordingSession::new_manual_buffer();
+        let pusher = sess.pusher();
+        local_flow_platform::android::set_android_audio_sink(Some(move |pcm: &[f32]| {
+            pusher.push_mono_16k(pcm);
+        }));
+        if let Err(e) = local_flow_platform::android::start_android_audio_capture() {
+            local_flow_platform::android::set_android_audio_sink::<fn(&[f32])>(None);
+            return Err(e.to_string());
+        }
+        sess
+    };
+
+    #[cfg(not(target_os = "android"))]
     let session = RecordingSession::start_with_source(device_id.as_deref(), capture_source)
         .map_err(|e| e.to_string())?;
     let meeting_id = Uuid::new_v4().to_string();
@@ -1475,6 +1548,7 @@ fn mark_notifications_read(
 #[tauri::command]
 fn open_hub_window(app: AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("hub") {
+        let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
     }
@@ -1670,8 +1744,14 @@ fn resolve_data_dir(app: &tauri::App) -> PathBuf {
 pub fn run() {
     let _ = tracing_subscriber::fmt::try_init();
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_shell::init())
+    let mut builder = tauri::Builder::default().plugin(tauri_plugin_shell::init());
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            let _ = open_hub_window(app.clone());
+        }));
+    }
+    builder
         .setup(|app| {
             let data_dir = resolve_data_dir(app);
             let db_path = data_dir.join("local_flow.sqlite");
@@ -1729,9 +1809,18 @@ pub fn run() {
             });
             app.manage(Arc::clone(&ctrl));
 
-            // Create Desktop Overlay Flow Bar + System Tray
+            // Create Desktop Overlay Flow Bar + System Tray + Close-to-Tray
             #[cfg(desktop)]
             {
+                if let Some(hub_w) = app.get_webview_window("hub") {
+                    let hw = hub_w.clone();
+                    hub_w.on_window_event(move |ev| {
+                        if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                            api.prevent_close();
+                            let _ = hw.hide();
+                        }
+                    });
+                }
                 let overlay = WebviewWindowBuilder::new(
                     app,
                     "overlay",
@@ -1796,6 +1885,16 @@ pub fn run() {
                     tray_builder = tray_builder.icon(icon.clone());
                 }
                 let _tray = tray_builder
+                    .on_tray_icon_event(|tray, ev| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = ev
+                        {
+                            let _ = open_hub_window(tray.app_handle().clone());
+                        }
+                    })
                     .on_menu_event(|app, ev| match ev.id.as_ref() {
                         "open_hub" => {
                             let _ = open_hub_window(app.clone());
@@ -1819,20 +1918,155 @@ pub fn run() {
                     })
                     .build(app)?;
 
-                // Global keyboard/mouse hook loop -> ShortcutStateMachine
+                // Global keyboard/mouse hook loop -> ShortcutStateMachine -> Ordered Async Runner
                 let (key_tx, key_rx) = std::sync::mpsc::channel();
+                let (sev_tx, mut sev_rx) = tokio::sync::mpsc::unbounded_channel::<ShortcutEvent>();
                 let _ = ctrl.platform.start_global_key_listener(key_tx);
                 let ctrl_hk = Arc::clone(&ctrl);
                 let app_hk = app.handle().clone();
+
+                tauri::async_runtime::spawn(async move {
+                    let mut ptt_started_at: Option<std::time::Instant> = None;
+                    while let Some(sev) = sev_rx.recv().await {
+                        let c = Arc::clone(&ctrl_hk);
+                        let a = app_hk.clone();
+                        match sev {
+                            ShortcutEvent::StartPushToTalk => {
+                                ptt_started_at = Some(std::time::Instant::now());
+                                let _ = start_dictation_internal(&a, &c, "ptt").await;
+                            }
+                            ShortcutEvent::StopPushToTalk => {
+                                let too_short = ptt_started_at.take().is_some_and(|t| {
+                                    t.elapsed() < std::time::Duration::from_millis(380)
+                                });
+                                if too_short {
+                                    stop_and_discard_to_idle(&a, &c).await;
+                                } else {
+                                    let _ = stop_and_transcribe_internal(&a, &c).await;
+                                }
+                            }
+                            ShortcutEvent::ToggleHandsFree => {
+                                ptt_started_at = None;
+                                let is_hands_free = c
+                                    .shared
+                                    .lock()
+                                    .map(|g| {
+                                        matches!(
+                                            g.dictation_phase,
+                                            DictationPhase::RecordingHandsFree
+                                        )
+                                    })
+                                    .unwrap_or(false);
+                                if !is_hands_free {
+                                    let currently_recording =
+                                        c.recording.lock().map(|r| r.is_some()).unwrap_or(false);
+                                    if currently_recording {
+                                        stop_and_discard_to_idle(&a, &c).await;
+                                    } else if let Ok(mut g) = c.shared.lock() {
+                                        if matches!(
+                                            g.dictation_phase,
+                                            DictationPhase::Processing | DictationPhase::Error(_)
+                                        ) {
+                                            g.dictation_phase = DictationPhase::Idle;
+                                        }
+                                    }
+                                    let _ = start_dictation_internal(&a, &c, "hands_free").await;
+                                } else {
+                                    let _ = stop_and_transcribe_internal(&a, &c).await;
+                                }
+                            }
+                            ShortcutEvent::StartCommandMode => {
+                                let _ = start_dictation_internal(&a, &c, "command").await;
+                            }
+                            ShortcutEvent::StopCommandMode => {
+                                let _ = stop_and_transcribe_internal(&a, &c).await;
+                            }
+                            ShortcutEvent::CancelActive => {
+                                ptt_started_at = None;
+                                stop_and_discard_to_idle(&a, &c).await;
+                            }
+                            ShortcutEvent::PasteLastText => {
+                                if let Some(txt) = c
+                                    .shared
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.last_transcript_text.clone())
+                                {
+                                    let _ = c.platform.paste_text_into_active_app(&txt, false);
+                                }
+                            }
+                            ShortcutEvent::CopyLastText => {
+                                if let Some(txt) = c
+                                    .shared
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.last_transcript_text.clone())
+                                {
+                                    let _ = c.platform.copy_text_to_clipboard(&txt);
+                                }
+                            }
+                            ShortcutEvent::TriggerNotetaker => {
+                                let _ = open_hub_window(a.clone());
+                                let _ = a.emit("local-flow://navigate", "notetaker");
+                            }
+                            ShortcutEvent::TriggerPolish | ShortcutEvent::TriggerCustomPolish => {
+                                let card_id = if matches!(sev, ShortcutEvent::TriggerPolish) {
+                                    "polish"
+                                } else {
+                                    "prompt_engineer"
+                                };
+                                if let Some(selected) = c.platform.read_selected_text() {
+                                    let prefs = c
+                                        .shared
+                                        .lock()
+                                        .ok()
+                                        .map(|g| g.prefs.clone())
+                                        .unwrap_or_default();
+                                    if let Some(card) = prefs
+                                        .transform_cards
+                                        .iter()
+                                        .find(|card| card.id == card_id && card.enabled)
+                                        .cloned()
+                                    {
+                                        if let Ok(transformed) = run_transform(
+                                            prefs.effective_general_provider(),
+                                            &card.prompt,
+                                            &card.writing_samples,
+                                            &selected,
+                                        )
+                                        .await
+                                        {
+                                            if prefs.polish_auto_paste {
+                                                let _ = c.platform.paste_text_into_active_app(
+                                                    &transformed,
+                                                    false,
+                                                );
+                                            } else {
+                                                let _ =
+                                                    c.platform.copy_text_to_clipboard(&transformed);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ShortcutEvent::ViewDiff => {
+                                let _ = open_hub_window(a.clone());
+                                let _ = a.emit("local-flow://navigate", "home");
+                            }
+                        }
+                    }
+                });
+
+                let ctrl_sm_loop = Arc::clone(&ctrl);
                 std::thread::spawn(move || {
                     while let Ok(ev) = key_rx.recv() {
-                        if ctrl_hk
+                        if ctrl_sm_loop
                             .shortcuts_paused
                             .load(std::sync::atomic::Ordering::SeqCst)
                         {
                             continue;
                         }
-                        let events = if let Ok(mut sm) = ctrl_hk.shortcut_sm.lock() {
+                        let events = if let Ok(mut sm) = ctrl_sm_loop.shortcut_sm.lock() {
                             if ev.is_down {
                                 sm.on_key_down(&ev.key, ev.timestamp_ms)
                             } else {
@@ -1843,139 +2077,59 @@ pub fn run() {
                         };
 
                         for sev in events {
-                            let c = Arc::clone(&ctrl_hk);
-                            let a = app_hk.clone();
-                            tauri::async_runtime::spawn(async move {
-                                match sev {
-                                    ShortcutEvent::StartPushToTalk => {
-                                        let _ = start_dictation_internal(&a, &c, "ptt").await;
-                                    }
-                                    ShortcutEvent::StopPushToTalk => {
-                                        let _ = stop_and_transcribe_internal(&a, &c).await;
-                                    }
-                                    ShortcutEvent::ToggleHandsFree => {
-                                        let is_idle = c
-                                            .shared
-                                            .lock()
-                                            .map(|g| {
-                                                matches!(g.dictation_phase, DictationPhase::Idle)
-                                            })
-                                            .unwrap_or(true);
-                                        if is_idle {
-                                            let _ = start_dictation_internal(&a, &c, "hands_free")
-                                                .await;
-                                        } else {
-                                            let _ = stop_and_transcribe_internal(&a, &c).await;
-                                        }
-                                    }
-                                    ShortcutEvent::StartCommandMode => {
-                                        let _ = start_dictation_internal(&a, &c, "command").await;
-                                    }
-                                    ShortcutEvent::StopCommandMode => {
-                                        let _ = stop_and_transcribe_internal(&a, &c).await;
-                                    }
-                                    ShortcutEvent::CancelActive => {
-                                        if let Ok(mut r) = c.recording.lock() {
-                                            let _ = r.take();
-                                        }
-                                        if let Ok(mut g) = c.shared.lock() {
-                                            g.dictation_phase = DictationPhase::Idle;
-                                        }
-                                        c.broadcast_state(&a);
-                                    }
-                                    ShortcutEvent::PasteLastText => {
-                                        if let Some(txt) = c
-                                            .shared
-                                            .lock()
-                                            .ok()
-                                            .and_then(|g| g.last_transcript_text.clone())
-                                        {
-                                            let _ =
-                                                c.platform.paste_text_into_active_app(&txt, false);
-                                        }
-                                    }
-                                    ShortcutEvent::CopyLastText => {
-                                        if let Some(txt) = c
-                                            .shared
-                                            .lock()
-                                            .ok()
-                                            .and_then(|g| g.last_transcript_text.clone())
-                                        {
-                                            let _ = c.platform.copy_text_to_clipboard(&txt);
-                                        }
-                                    }
-                                    ShortcutEvent::TriggerNotetaker => {
-                                        if let Some(w) = a.get_webview_window("hub") {
-                                            let _ = w.show();
-                                            let _ = w.set_focus();
-                                        }
-                                        let _ = a.emit("local-flow://navigate", "notetaker");
-                                    }
-                                    ShortcutEvent::TriggerPolish
-                                    | ShortcutEvent::TriggerCustomPolish => {
-                                        let card_id = if matches!(sev, ShortcutEvent::TriggerPolish)
-                                        {
-                                            "polish"
-                                        } else {
-                                            "prompt_engineer"
-                                        };
-                                        if let Some(selected) = c.platform.read_selected_text() {
-                                            let prefs = c
-                                                .shared
-                                                .lock()
-                                                .ok()
-                                                .map(|g| g.prefs.clone())
-                                                .unwrap_or_default();
-                                            if let Some(card) = prefs
-                                                .transform_cards
-                                                .iter()
-                                                .find(|card| card.id == card_id && card.enabled)
-                                                .cloned()
-                                            {
-                                                if let Ok(transformed) = run_transform(
-                                                    prefs.effective_general_provider(),
-                                                    &card.prompt,
-                                                    &card.writing_samples,
-                                                    &selected,
-                                                )
-                                                .await
-                                                {
-                                                    if prefs.polish_auto_paste {
-                                                        let _ =
-                                                            c.platform.paste_text_into_active_app(
-                                                                &transformed,
-                                                                false,
-                                                            );
-                                                    } else {
-                                                        let _ = c
-                                                            .platform
-                                                            .copy_text_to_clipboard(&transformed);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    ShortcutEvent::ViewDiff => {
-                                        if let Some(w) = a.get_webview_window("hub") {
-                                            let _ = w.show();
-                                            let _ = w.set_focus();
-                                        }
-                                        let _ = a.emit("local-flow://navigate", "home");
-                                    }
-                                }
-                            });
+                            let _ = sev_tx.send(sev);
                         }
                     }
                 });
             }
 
-            // 60ms reactive waveform & meeting timer loop
+            // 65ms reactive waveform, meeting timer & Android overlay bubble bridge loop
             let ctrl_loop = Arc::clone(&ctrl);
             let app_loop = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(65));
+                #[cfg(target_os = "android")]
+                let mut last_android_phase = String::new();
                 loop {
                     interval.tick().await;
+                    #[cfg(target_os = "android")]
+                    if let Some(ov_act) =
+                        local_flow_platform::android::take_pending_overlay_action()
+                    {
+                        match ov_act.as_str() {
+                            "bubble_start" => {
+                                let is_idle = ctrl_loop
+                                    .shared
+                                    .lock()
+                                    .map(|g| {
+                                        matches!(
+                                            g.dictation_phase,
+                                            DictationPhase::Idle | DictationPhase::Error(_)
+                                        )
+                                    })
+                                    .unwrap_or(true);
+                                if is_idle {
+                                    let _ = start_dictation_internal(
+                                        &app_loop,
+                                        &ctrl_loop,
+                                        "hands_free",
+                                    )
+                                    .await;
+                                }
+                            }
+                            "bubble_stop" => {
+                                let _ = stop_and_transcribe_internal(&app_loop, &ctrl_loop).await;
+                            }
+                            "bubble_cancel" => {
+                                stop_and_discard_to_idle(&app_loop, &ctrl_loop).await;
+                            }
+                            "bubble_open_hub" => {
+                                let _ = open_hub_window(app_loop.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+
                     let mut changed = false;
                     let levels = ctrl_loop
                         .recording
@@ -1983,6 +2137,15 @@ pub fn run() {
                         .ok()
                         .and_then(|r| r.as_ref().map(|s| s.current_levels()));
                     if let Some(lv) = levels {
+                        #[cfg(target_os = "android")]
+                        {
+                            let rms = lv.iter().copied().sum::<f32>() / (lv.len().max(1) as f32);
+                            local_flow_platform::android::set_android_overlay_status(
+                                "recording",
+                                rms,
+                                "Listening…",
+                            );
+                        }
                         if let Ok(mut g) = ctrl_loop.shared.lock() {
                             g.audio_levels = lv;
                             changed = true;
@@ -1997,6 +2160,30 @@ pub fn run() {
                         {
                             *elapsed_secs = (Utc::now() - started_at).num_seconds().max(0) as u64;
                             changed = true;
+                        }
+                        #[cfg(target_os = "android")]
+                        {
+                            let (ph_tag, msg) = match &g.dictation_phase {
+                                DictationPhase::Idle => ("idle", String::new()),
+                                DictationPhase::RecordingPushToTalk
+                                | DictationPhase::RecordingHandsFree
+                                | DictationPhase::RecordingCommand => {
+                                    ("recording", "Listening…".into())
+                                }
+                                DictationPhase::Processing => {
+                                    ("processing", "Transcribing…".into())
+                                }
+                                DictationPhase::Error(e) => ("error", e.clone()),
+                            };
+                            let key = format!("{ph_tag}:{msg}");
+                            if key != last_android_phase {
+                                last_android_phase = key;
+                                if ph_tag != "recording" {
+                                    local_flow_platform::android::set_android_overlay_status(
+                                        ph_tag, 0.0, &msg,
+                                    );
+                                }
+                            }
                         }
                     }
                     if changed {

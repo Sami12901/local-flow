@@ -34,3 +34,6 @@ chrono.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 tracing-subscriber = "0.3"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tauri-plugin-single-instance = "2"

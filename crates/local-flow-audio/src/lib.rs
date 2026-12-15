@@ -62,6 +62,28 @@ pub struct RecordingSession {
     stop_flag: Arc<AtomicBool>,
 }
 
+/// Cloneable sample pusher so Android `AudioRecord` JNI streams can feed `RecordingSession`.
+#[derive(Clone)]
+pub struct AudioSamplePusher {
+    samples_16k: Arc<Mutex<Vec<f32>>>,
+    latest_levels: Arc<Mutex<Vec<f32>>>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl AudioSamplePusher {
+    pub fn push_mono_16k(&self, samples: &[f32]) {
+        if self.stop_flag.load(Ordering::Relaxed) || samples.is_empty() {
+            return;
+        }
+        if let Ok(mut lv) = self.latest_levels.lock() {
+            *lv = compute_waveform_bands(samples, 16);
+        }
+        if let Ok(mut buf) = self.samples_16k.lock() {
+            buf.extend_from_slice(samples);
+        }
+    }
+}
+
 impl Drop for RecordingSession {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
@@ -244,6 +266,15 @@ impl RecordingSession {
             samples_16k: Arc::new(Mutex::new(Vec::new())),
             latest_levels: Arc::new(Mutex::new(vec![0.05_f32; 16])),
             stop_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Lightweight cloneable handle for streaming 16 kHz mono PCM from Android JNI.
+    pub fn pusher(&self) -> AudioSamplePusher {
+        AudioSamplePusher {
+            samples_16k: Arc::clone(&self.samples_16k),
+            latest_levels: Arc::clone(&self.latest_levels),
+            stop_flag: Arc::clone(&self.stop_flag),
         }
     }
 

@@ -2,7 +2,7 @@ use crate::{
     classify_app_category, is_sensitive_app_or_title, GlobalInputEvent, MonitorRect, PlatformBridge,
 };
 use local_flow_core::{ActiveWindowContext, LocalFlowError, Result};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -31,6 +31,9 @@ static HOOK_TX: OnceLock<std::sync::Mutex<Option<Sender<GlobalInputEvent>>>> = O
 /// Bitmask of currently tracked modifiers (1=Control, 2=Alt, 4=Shift, 8=Super) so missed
 /// `WM_KEYUP` events during UAC/Start Menu/Alt-Tab can be reconciled via `GetAsyncKeyState`.
 static TRACKED_MODS: AtomicU8 = AtomicU8::new(0);
+/// Tracks whether we swallowed `VK_LWIN`/`VK_RWIN` down during `Ctrl+Win` so we also swallow its matching key-up
+/// and prevent Windows Start Menu from opening while still allowing normal standalone `Win` key presses.
+static WIN_SUPPRESSED: AtomicBool = AtomicBool::new(false);
 
 pub struct WindowsPlatform;
 
@@ -259,6 +262,7 @@ unsafe fn send_key_chord(vks: &[u16]) {
 }
 
 unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let mut swallow_event = false;
     if code >= 0 && !lparam.eq(&0) {
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
         // Ignore our own synthetic SendInput paste/copy keystrokes.
@@ -268,22 +272,72 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
             let is_down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
             let is_up = wp == WM_KEYUP || wp == WM_SYSKEYUP;
             if is_down || is_up {
-                if let Some(key_name) = vk_to_token(kb.vkCode as u16) {
+                let vk = kb.vkCode as u16;
+                let is_win_key = vk == VK_LWIN || vk == VK_RWIN;
+                let ctrl_physically_down = GetAsyncKeyState(VK_CONTROL as i32) < 0
+                    || GetAsyncKeyState(VK_LCONTROL as i32) < 0
+                    || GetAsyncKeyState(VK_RCONTROL as i32) < 0;
+
+                if is_win_key {
+                    if is_down && ctrl_physically_down {
+                        WIN_SUPPRESSED.store(true, Ordering::Relaxed);
+                        swallow_event = true;
+                    } else if is_up && WIN_SUPPRESSED.swap(false, Ordering::Relaxed) {
+                        swallow_event = true;
+                    }
+                }
+
+                if let Some(key_name) = vk_to_token(vk) {
+                    let was_down = mod_bit(&key_name)
+                        .is_some_and(|bit| (TRACKED_MODS.load(Ordering::Relaxed) & bit) != 0);
                     reconcile_modifier_state(&key_name, is_down);
-                    emit_hook_event(key_name, is_down);
+                    if !(is_down && was_down) {
+                        emit_hook_event(key_name, is_down);
+                    }
                 }
             }
         }
     }
+    if swallow_event {
+        return 1;
+    }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+fn mod_bit(name: &str) -> Option<u8> {
+    match name {
+        "Control" => Some(1),
+        "Alt" => Some(2),
+        "Shift" => Some(4),
+        "Super" => Some(8),
+        _ => None,
+    }
 }
 
 unsafe fn reconcile_modifier_state(current_key: &str, is_down: bool) {
     let mut tracked = TRACKED_MODS.load(Ordering::Relaxed);
     let checks: [(u8, &str, bool); 4] = [
-        (1, "Control", GetAsyncKeyState(VK_CONTROL as i32) < 0),
-        (2, "Alt", GetAsyncKeyState(VK_MENU as i32) < 0),
-        (4, "Shift", GetAsyncKeyState(VK_SHIFT as i32) < 0),
+        (
+            1,
+            "Control",
+            GetAsyncKeyState(VK_CONTROL as i32) < 0
+                || GetAsyncKeyState(VK_LCONTROL as i32) < 0
+                || GetAsyncKeyState(VK_RCONTROL as i32) < 0,
+        ),
+        (
+            2,
+            "Alt",
+            GetAsyncKeyState(VK_MENU as i32) < 0
+                || GetAsyncKeyState(VK_LMENU as i32) < 0
+                || GetAsyncKeyState(VK_RMENU as i32) < 0,
+        ),
+        (
+            4,
+            "Shift",
+            GetAsyncKeyState(VK_SHIFT as i32) < 0
+                || GetAsyncKeyState(VK_LSHIFT as i32) < 0
+                || GetAsyncKeyState(VK_RSHIFT as i32) < 0,
+        ),
         (
             8,
             "Super",

@@ -7,6 +7,34 @@
 
   var FALLBACK_RELEASES = [
     {
+      tag_name: 'v0.2.6',
+      name: 'Local Flow v0.2.6 — Desktop Single-Instance, Reliable Ctrl+Win Shortcuts & Android In-Place Flow Bubble',
+      published_at: '2026-12-15T15:20:00Z',
+      html_url: 'https://github.com/' + REPO + '/releases/tag/v0.2.6',
+      body:
+        '### Desktop Reliability & Flow Bar Fixes\n' +
+        '- **Single-Instance & Close-to-Tray**: Launching Local Flow again now focuses the existing window instead of opening a duplicate app; closing Hub hides cleanly to the system tray, and tray left-click opens Hub.\n' +
+        '- **Hold Ctrl+Win & Double-Tap Fix**: Suppressed Start Menu interception when holding Ctrl+Win, serialized shortcut events to prevent race conditions, and fixed rapid double-tap Hands-Free lock.\n' +
+        '- **Flow Bar Open-Hub Button**: Hovering the Flow Bar pill or orb reveals an instant Open Hub button alongside single-click dictation.\n' +
+        '### Android Voice & Responsive Phone Redesign\n' +
+        '- **Android AudioRecord & In-Place Bubble**: Added native 16 kHz AudioRecord JNI streaming and an in-place Wispr-style recording pill ([✕] waveform [✓]) over any app without leaving your chat.\n' +
+        '- **Adaptive Mobile Layout**: Fluid clamp() scaling across all Android phone sizes (`html.is-android` + viewport-fit=cover), clean stacked history cards, and scrollable pill tabs.',
+      assets: [
+        {
+          name: 'Local.Flow_0.2.6_x64-setup.exe',
+          size: 9800000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+        {
+          name: 'local-flow-android.apk',
+          size: 32000000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+      ],
+    },
+    {
       tag_name: 'v0.2.5',
       name: 'Local Flow v0.2.5 — Mobile-First Android Redesign, Voice Keyboard Fix & Security Hardening',
       published_at: '2026-12-15T00:10:00Z',

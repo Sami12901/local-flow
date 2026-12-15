@@ -108,6 +108,52 @@ body.overlay-body {
   background: rgba(18, 20, 22, 0.96);
 }
 
+.flow-orb-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.flow-orb-hub {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(20, 22, 24, 0.9);
+  color: rgba(253, 251, 242, 0.88);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transform: translateX(-4px) scale(0.9);
+  pointer-events: none;
+  transition: opacity 0.16s ease, transform 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+}
+
+.flow-orb-wrap:hover .flow-orb-hub,
+.flow-orb-hub:focus-visible {
+  opacity: 1;
+  transform: translateX(0) scale(1);
+  pointer-events: auto;
+}
+
+.flow-orb-hub:hover {
+  border-color: rgba(232, 213, 255, 0.75);
+  background: rgba(24, 26, 28, 0.98);
+  color: #e8d5ff;
+}
+
+.flow-hub-btn {
+  opacity: 0.75;
+  padding: 0 5px;
+}
+
+.flow-bar.is-idle:hover .flow-hub-btn {
+  opacity: 1;
+  color: #e8d5ff;
+}
+
 .flow-mark {
   display: block;
   object-fit: contain;

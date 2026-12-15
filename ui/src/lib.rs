@@ -109,13 +109,19 @@ pub fn App() -> impl IntoView {
                 let prompt_seen = initial.prefs.android_permission_prompt_seen;
                 apply_theme_to_dom(initial.prefs.theme, initial.prefs.reduce_motion);
                 set_state.set(initial);
-                if !prompt_seen {
-                    if let Ok(perm) = tauri_bridge::invoke_empty::<AndroidPermissionStatus>(
-                        "get_android_permission_status",
-                    )
-                    .await
-                    {
-                        if perm.is_android && !perm.mic {
+                if let Ok(perm) = tauri_bridge::invoke_empty::<AndroidPermissionStatus>(
+                    "get_android_permission_status",
+                )
+                .await
+                {
+                    if perm.is_android {
+                        if let Some(root) = web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.document_element())
+                        {
+                            let _ = root.class_list().add_1("is-android");
+                        }
+                        if !prompt_seen && !perm.mic {
                             set_show_perm_popup.set(true);
                         }
                     }

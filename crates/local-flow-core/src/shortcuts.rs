@@ -292,4 +292,25 @@ mod tests {
         );
         assert_eq!(sm.on_key_up("F8", 700), vec![ShortcutEvent::StopPushToTalk]);
     }
+
+    #[test]
+    fn rapid_ctrl_win_double_tap_stops_ptt_and_locks_hands_free() {
+        let mut sm = ShortcutStateMachine::new(&default_shortcuts(), true);
+        sm.on_key_down("Control", 100);
+        assert_eq!(
+            sm.on_key_down("Super", 120),
+            vec![ShortcutEvent::StartPushToTalk]
+        );
+        assert_eq!(
+            sm.on_key_up("Super", 200),
+            vec![ShortcutEvent::StopPushToTalk]
+        );
+        sm.on_key_up("Control", 210);
+
+        sm.on_key_down("Control", 340);
+        assert_eq!(
+            sm.on_key_down("Super", 360),
+            vec![ShortcutEvent::ToggleHandsFree]
+        );
+    }
 }

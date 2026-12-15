@@ -1,5 +1,5 @@
 use crate::components::brand::{FlowMark, SparkleMark};
-use crate::components::icons::{IconCheck, IconClose, IconGrip};
+use crate::components::icons::{IconCheck, IconClose, IconGrip, IconPanelLeft};
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{DictationPhase, MeetingPhase, SharedAppState, ShortcutAction};
@@ -39,9 +39,9 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 if matches!(meeting(), MeetingPhase::Recording { .. }) {
                     (214.0, 44.0)
                 } else if show_always() {
-                    (138.0, 42.0)
+                    (170.0, 44.0)
                 } else {
-                    (46.0, 46.0)
+                    (86.0, 46.0)
                 }
             }
             DictationPhase::Processing => (164.0, 44.0),
@@ -50,6 +50,13 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
         };
         sync_overlay_size(w, h);
     });
+
+    let open_hub = move |ev: web_sys::MouseEvent| {
+        ev.stop_propagation();
+        wasm_bindgen_futures::spawn_local(async {
+            let _ = tauri_bridge::invoke_empty::<()>("open_hub_window").await;
+        });
+    };
 
     let start_hands_free = move |_| {
         wasm_bindgen_futures::spawn_local(async {
@@ -137,6 +144,13 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                 <span class="idle-bars" aria-hidden="true">
                                     <span></span><span></span><span></span>
                                 </span>
+                                <button
+                                    class="bar-btn bar-btn-quiet flow-hub-btn"
+                                    title="Open Local Flow Hub"
+                                    on:click=open_hub
+                                >
+                                    <IconPanelLeft size=12 />
+                                </button>
                             </div>
                         }.into_any()
                     } else {
@@ -148,11 +162,20 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                             .find(|s| s.action == ShortcutAction::PushToTalk)
                             .map(|s| s.label.clone())
                             .unwrap_or_else(|| "Ctrl+Win".to_string());
-                        // Collapsed: clean transparent PNG orb with zero bounding box.
+                        // Collapsed: clean translucent orb with reveal-on-hover Open Hub pill.
                         view! {
-                            <button class="flow-orb" title=format!("Dictate ({ptt_label})") on:click=start_hands_free>
-                                <FlowMark size=24 tone="light" />
-                            </button>
+                            <div class="flow-orb-wrap">
+                                <button class="flow-orb" title=format!("Click to Dictate ({ptt_label})") on:click=start_hands_free>
+                                    <FlowMark size=24 tone="light" />
+                                </button>
+                                <button
+                                    class="flow-orb-hub"
+                                    title="Open Local Flow Hub"
+                                    on:click=open_hub
+                                >
+                                    <IconPanelLeft size=12 />
+                                </button>
+                            </div>
                         }.into_any()
                     }
                 }

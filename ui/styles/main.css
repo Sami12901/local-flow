@@ -716,6 +716,102 @@ html.overlay-html {
   background: var(--bg-card);
 }
 
+html.is-android .sidebar,
+html.is-android .sidebar-toggle-btn,
+html.is-android .desktop-only {
+  display: none !important;
+}
+html.is-android .mobile-brand {
+  display: inline-flex;
+}
+html.is-android .mobile-voice-hero {
+  display: flex;
+}
+html.is-android .top-header {
+  height: auto;
+  min-height: 54px;
+  padding: calc(8px + env(safe-area-inset-top, 0px)) clamp(10px, 3vw, 18px) 8px;
+  gap: 8px;
+}
+html.is-android .header-model-pill {
+  max-width: clamp(108px, 34vw, 200px);
+  font-size: 0.72rem;
+}
+html.is-android .btn-theme-label {
+  display: none;
+}
+html.is-android .display-title {
+  font-size: clamp(1.38rem, 5.2vw, 1.85rem);
+}
+html.is-android .page-scroll {
+  padding: clamp(12px, 3.5vw, 18px) clamp(12px, 3.5vw, 18px) calc(84px + env(safe-area-inset-bottom, 0px));
+}
+html.is-android .page-container {
+  gap: 16px;
+}
+html.is-android .card,
+html.is-android .card-stone {
+  padding: clamp(14px, 4vw, 18px);
+  border-radius: 16px;
+}
+html.is-android .grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(6px, 2vw, 12px);
+}
+html.is-android .grid-3 > .card,
+html.is-android .grid-3 > .card-teal {
+  padding: clamp(10px, 2.8vw, 14px) clamp(8px, 2.2vw, 12px);
+  border-radius: 14px;
+}
+html.is-android .grid-3 .stat-value {
+  font-size: clamp(1.1rem, 4.2vw, 1.45rem);
+}
+html.is-android .grid-3 .stat-label {
+  font-size: clamp(0.6rem, 2.1vw, 0.7rem);
+  letter-spacing: 0.02em;
+}
+html.is-android .grid-4,
+html.is-android .grid-2 {
+  grid-template-columns: 1fr;
+}
+html.is-android .segmented {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+html.is-android .history-row {
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+}
+html.is-android .history-actions {
+  width: 100%;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+html.is-android .mobile-nav {
+  display: flex;
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: calc(64px + env(safe-area-inset-bottom, 0px));
+  padding: 0 4px env(safe-area-inset-bottom, 0px);
+  background: var(--bg-sidebar);
+  border-top: 1px solid var(--border-subtle);
+  justify-content: space-around;
+  align-items: center;
+  z-index: 40;
+}
+html.is-android .mobile-tab {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 4px;
+  font-size: clamp(0.62rem, 2.3vw, 0.72rem);
+}
+
 @media (max-width: 760px) {
   .sidebar,
   .sidebar-toggle-btn,
@@ -731,40 +827,65 @@ html.overlay-html {
   .top-header {
     height: auto;
     min-height: 54px;
-    padding: calc(8px + env(safe-area-inset-top, 0px)) 12px 8px;
+    padding: calc(8px + env(safe-area-inset-top, 0px)) clamp(10px, 3vw, 16px) 8px;
     gap: 8px;
   }
   .header-model-pill {
-    max-width: 132px;
+    max-width: clamp(108px, 34vw, 180px);
     font-size: 0.7rem;
   }
   .btn-theme-label {
     display: none;
   }
   .display-title {
-    font-size: 1.65rem;
+    font-size: clamp(1.38rem, 5.2vw, 1.75rem);
+  }
+  .page-container {
+    gap: 16px;
+  }
+  .card,
+  .card-stone {
+    padding: clamp(14px, 4vw, 18px);
+    border-radius: 16px;
   }
   .grid-3 {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
+    gap: clamp(6px, 2vw, 10px);
   }
   .grid-3 > .card,
   .grid-3 > .card-teal {
-    padding: 12px 10px;
+    padding: clamp(10px, 2.8vw, 14px) clamp(8px, 2.2vw, 10px);
     border-radius: 14px;
   }
   .grid-3 .stat-value {
-    font-size: 1.35rem;
+    font-size: clamp(1.1rem, 4.2vw, 1.4rem);
   }
   .grid-3 .stat-label {
-    font-size: 0.65rem;
-    letter-spacing: 0.03em;
+    font-size: clamp(0.6rem, 2.1vw, 0.68rem);
+    letter-spacing: 0.02em;
   }
   .grid-4, .grid-2 {
     grid-template-columns: 1fr;
   }
+  .segmented {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .history-row {
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px;
+  }
+  .history-actions {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
   .page-scroll {
-    padding: 14px 14px calc(84px + env(safe-area-inset-bottom, 0px));
+    padding: 14px clamp(12px, 3.5vw, 16px) calc(84px + env(safe-area-inset-bottom, 0px));
   }
   .mobile-nav {
     display: flex;
@@ -773,12 +894,18 @@ html.overlay-html {
     left: 0;
     right: 0;
     height: calc(64px + env(safe-area-inset-bottom, 0px));
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding: 0 4px env(safe-area-inset-bottom, 0px);
     background: var(--bg-sidebar);
     border-top: 1px solid var(--border-subtle);
     justify-content: space-around;
     align-items: center;
     z-index: 40;
+  }
+  .mobile-tab {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 4px;
+    font-size: clamp(0.62rem, 2.3vw, 0.72rem);
   }
 }
 

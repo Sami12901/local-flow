@@ -7,7 +7,8 @@
 <p align="center">
   <a href="https://sami12901.github.io/local-flow/"><strong>Official Website &amp; Live Downloads</strong></a> &middot;
   <a href="https://github.com/Sami12901/local-flow/releases/latest"><strong>Latest Release</strong></a> &middot;
-  <a href="https://sami12901.github.io/local-flow/#updates"><strong>Changelog &amp; Bug Fixes</strong></a>
+  <a href="https://sami12901.github.io/local-flow/#updates"><strong>Changelog &amp; Bug Fixes</strong></a> &middot;
+  <a href="CONTRIBUTING.md"><strong>Contribute</strong></a>
 </p>
 
 > **Official Website**: Visit **[https://sami12901.github.io/local-flow/](https://sami12901.github.io/local-flow/)** to download Windows, Android, and Linux installers (automatically updated from GitHub Releases) and explore all features.
@@ -88,6 +89,12 @@ Models are fetched from inside the app (Settings → AI Engines & Models):
 Downloads resume after an interruption, can be cancelled, and fall back to a
 mirror when HuggingFace is unreachable. Partial files are kept as `*.part` and
 the **Resume** button continues from the last byte.
+
+## Contributing (Zero Barriers!)
+**Anyone can contribute** — students, indie Rust/Android developers, designers, Bengali/English speakers, testers, and contributors helping via **Premium AI models** (prompt tuning, frontier BYOK adapters, ASR accuracy benchmarks, or AI-assisted PRs).
+
+- Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for our 5-minute setup, crate map, and PR checklist.
+- Pick up or open an issue anytime — no prior approval needed!
 
 ## License
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

@@ -345,7 +345,7 @@ fn HubShell(
         ("insights", "Insights"),
     ];
 
-    let bottom_items = [("settings", "Settings"), ("help", "Help")];
+    let bottom_items = [("settings", "Settings"), ("help", "Guide & Contribute")];
 
     view! {
         <Show
@@ -570,6 +570,39 @@ fn HubShell(
                                             <li><strong>"Alt+Win+M (or Triple-tap)"</strong>" — Meeting & Video Notetaker"</li>
                                             <li><strong>"বাংলা বিরামচিহ্ন (Spoken)"</strong>" — বলুন 'দাঁড়ি' (।), 'কমা' (,), 'প্রশ্নবোধক' (?), 'নতুন লাইন'।"</li>
                                         </ul>
+                                    </div>
+
+                                    <div class="card-stone" style="display:flex;flex-direction:column;gap:12px;">
+                                        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+                                            <div>
+                                                <span class="mono-badge">"100% Open Source · MIT OR Apache-2.0"</span>
+                                                <h2 style="font-family:var(--font-display);font-size:1.55rem;margin:6px 0 2px;">"Contribute to Local Flow (Zero Barriers)"</h2>
+                                                <p style="margin:0;color:var(--ink-muted);font-size:0.88rem;line-height:1.5;">
+                                                    "Anyone can help improve Local Flow — developers, testers, বাংলা/English speakers, and contributors helping via Premium AI models."
+                                                </p>
+                                            </div>
+                                        </div>
+                                        <div class="grid-2" style="gap:10px;">
+                                            <div class="history-row" style="flex-direction:column;gap:4px;">
+                                                <strong>"Code, UI & Android PRs"</strong>
+                                                <span style="font-size:0.83rem;color:var(--ink-muted);">"Fork the repo and submit fixes in Rust, Tauri v2, Leptos UI, or platform hooks — no gatekeeping."</span>
+                                            </div>
+                                            <div class="history-row" style="flex-direction:column;gap:4px;">
+                                                <strong>"Help via Premium AI Models"</strong>
+                                                <span style="font-size:0.83rem;color:var(--ink-muted);">"Use Claude, Gemini, GPT, Groq, or Whisper Large to tune summary prompts, improve বাংলা/English accuracy, add BYOK adapters, or open AI-assisted PRs."</span>
+                                            </div>
+                                        </div>
+                                        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                                            <a href="https://github.com/Sami12901/local-flow/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer" class="btn btn-teal btn-sm" style="text-decoration:none;">
+                                                "Read Contribution Guideline"
+                                            </a>
+                                            <a href="https://github.com/Sami12901/local-flow" target="_blank" rel="noopener noreferrer" class="btn btn-lilac btn-sm" style="text-decoration:none;">
+                                                "GitHub Repo & Fork"
+                                            </a>
+                                            <a href="https://github.com/Sami12901/local-flow/issues/new/choose" target="_blank" rel="noopener noreferrer" class="btn btn-sm" style="text-decoration:none;">
+                                                "Open Issue / Suggest AI Model"
+                                            </a>
+                                        </div>
                                     </div>
                                 </div>
                             }.into_any(),

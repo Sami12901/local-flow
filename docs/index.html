@@ -27,13 +27,33 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <!-- 0.5s Professional Motion-Graphics Intro (Click Anywhere to Skip) -->
+    <!-- 1.5s Studio Motion-Graphics Intro (Bilingual Flowing Keywords + Click-to-Skip) -->
     <div id="site-intro" class="site-intro" role="dialog" aria-label="Local Flow Intro" tabindex="0">
+      <div class="intro-dot-grid" aria-hidden="true"></div>
       <div class="intro-glow intro-glow-lilac" aria-hidden="true"></div>
       <div class="intro-glow intro-glow-teal" aria-hidden="true"></div>
+
+      <!-- Drifting Bilingual Keywords in Intro Background -->
+      <div class="intro-bg-streams" aria-hidden="true">
+        <div class="intro-stream-track intro-stream-a">
+          <span>বলুন বাংলায়</span><span>&bull;</span><span>Speak 4&times; Faster</span><span>&bull;</span><span>ভয়েস টু টেক্সট</span><span>&bull;</span><span>100% Local AI</span><span>&bull;</span><span>অফলাইন Whisper</span><span>&bull;</span><span>Zero Telemetry</span><span>&bull;</span>
+          <span>বলুন বাংলায়</span><span>&bull;</span><span>Speak 4&times; Faster</span><span>&bull;</span><span>ভয়েস টু টেক্সট</span><span>&bull;</span><span>100% Local AI</span><span>&bull;</span><span>অফলাইন Whisper</span><span>&bull;</span><span>Zero Telemetry</span><span>&bull;</span>
+        </div>
+        <div class="intro-stream-track intro-stream-b">
+          <span>মিটিং ও ভিডিও সামারি</span><span>&bull;</span><span>Hold Ctrl+Win</span><span>&bull;</span><span>বাংলা + English Auto</span><span>&bull;</span><span>Action Items</span><span>&bull;</span><span>Rust &amp; Android</span><span>&bull;</span><span>Instant Paste</span><span>&bull;</span>
+          <span>মিটিং ও ভিডিও সামারি</span><span>&bull;</span><span>Hold Ctrl+Win</span><span>&bull;</span><span>বাংলা + English Auto</span><span>&bull;</span><span>Action Items</span><span>&bull;</span><span>Rust &amp; Android</span><span>&bull;</span><span>Instant Paste</span><span>&bull;</span>
+        </div>
+        <div class="intro-stream-track intro-stream-c">
+          <span>বিনা সাবস্ক্রিপশন</span><span>&bull;</span><span>Bot-Free Notetaker</span><span>&bull;</span><span>স্মার্ট ফরম্যাটিং</span><span>&bull;</span><span>Video-to-Note</span><span>&bull;</span><span>দাঁড়ি ও কমা সাপোর্ট</span><span>&bull;</span><span>Open Source</span><span>&bull;</span>
+          <span>বিনা সাবস্ক্রিপশন</span><span>&bull;</span><span>Bot-Free Notetaker</span><span>&bull;</span><span>স্মার্ট ফরম্যাটিং</span><span>&bull;</span><span>Video-to-Note</span><span>&bull;</span><span>দাঁড়ি ও কমা সাপোর্ট</span><span>&bull;</span><span>Open Source</span><span>&bull;</span>
+        </div>
+      </div>
+
       <div class="intro-stage">
         <div class="intro-emblem-wrap">
-          <svg class="intro-ring-svg" viewBox="0 0 120 120" aria-hidden="true">
+          <div class="intro-ripple intro-ripple-1" aria-hidden="true"></div>
+          <div class="intro-ripple intro-ripple-2" aria-hidden="true"></div>
+          <svg class="intro-ring-svg" viewBox="0 0 140 140" aria-hidden="true">
             <defs>
               <linearGradient id="introRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
                 <stop offset="0%" stop-color="#E8D5FF" />
@@ -41,29 +61,48 @@
                 <stop offset="100%" stop-color="#054D3D" />
               </linearGradient>
             </defs>
-            <circle class="intro-ring-track" cx="60" cy="60" r="52" />
-            <circle class="intro-ring-sweep" cx="60" cy="60" r="52" stroke="url(#introRingGrad)" />
+            <circle class="intro-orbit-dashed" cx="70" cy="70" r="62" />
+            <circle class="intro-ring-sweep" cx="70" cy="70" r="54" stroke="url(#introRingGrad)" />
+            <circle class="intro-ring-inner" cx="70" cy="70" r="46" />
           </svg>
-          <div class="intro-emblem-core">
-            <img src="assets/svg/local-flow-logo.svg" width="54" height="54" alt="Local Flow Logo" />
+          <div class="intro-emblem-float">
+            <img src="assets/svg/local-flow-logo.svg" width="56" height="56" alt="Local Flow Logo" />
+            <span class="intro-sheen" aria-hidden="true"></span>
           </div>
-          <div class="intro-wave-bars" aria-hidden="true">
-            <span></span><span></span><span></span><span></span><span></span>
-          </div>
+        </div>
+
+        <div class="intro-eq-capsule" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
         </div>
 
         <div class="intro-title-mask">
           <span class="intro-wordmark">Local Flow</span>
         </div>
+        <div class="intro-hairline" aria-hidden="true"></div>
         <div class="intro-sub-mask">
-          <span class="intro-tagline">Voice to Text &middot; 100% Local &middot; Click anywhere to skip</span>
+          <span class="intro-tagline">Speak freely in English &amp; বাংলা &middot; 100% Local</span>
         </div>
       </div>
+
+      <button type="button" class="intro-skip-pill" id="intro-skip-pill" aria-label="Skip intro animation">
+        <span>Click anywhere to skip</span>
+        <kbd>Esc</kbd>
+      </button>
     </div>
 
     <div class="ambient-bg" aria-hidden="true">
       <div class="orb orb-lilac"></div>
       <div class="orb orb-teal"></div>
+      <div class="ambient-words-layer">
+        <div class="ambient-words-track aw-1">
+          <span>Speak 4&times; Faster &middot; বলুন বাংলায় &middot; 100% Local AI &middot; ভয়েস টু টেক্সট &middot; Video-to-Note &middot; অফলাইন Whisper &middot; Zero Telemetry &middot; Banglish Ready &middot; </span>
+          <span>Speak 4&times; Faster &middot; বলুন বাংলায় &middot; 100% Local AI &middot; ভয়েস টু টেক্সট &middot; Video-to-Note &middot; অফলাইন Whisper &middot; Zero Telemetry &middot; Banglish Ready &middot; </span>
+        </div>
+        <div class="ambient-words-track aw-2">
+          <span>Hold Ctrl+Win &middot; মিটিং সামারি তৈরি &middot; Action Items &middot; দাঁড়ি ও কমা অটো ফরম্যাট &middot; Windows, Linux &amp; Android &middot; 100% Rust Open Source &middot; </span>
+          <span>Hold Ctrl+Win &middot; মিটিং সামারি তৈরি &middot; Action Items &middot; দাঁড়ি ও কমা অটো ফরম্যাট &middot; Windows, Linux &amp; Android &middot; 100% Rust Open Source &middot; </span>
+        </div>
+      </div>
     </div>
 
     <header class="site-header">
@@ -232,6 +271,40 @@
             </div>
           </div>
         </div>
+
+        <!-- Wispr Flow Inspired Dual-Curved Bilingual Text-Path Ribbon -->
+        <div class="wf-ribbon-section" aria-hidden="true">
+          <div class="wf-ribbon-grid">
+            <svg class="wf-curve-svg wf-curve-left" viewBox="0 0 560 110" preserveAspectRatio="none">
+              <path id="lfCurveRaw" d="M -20 78 Q 140 16 280 56 T 580 54" fill="none" />
+              <text class="wf-curve-text-raw">
+                <textPath href="#lfCurveRaw" startOffset="0%">
+                  <animate attributeName="startOffset" from="-100%" to="0%" dur="26s" repeatCount="indefinite" />
+                  উম্ম আজকে বিকাল চারটায় মিটিং, wait না — পাঁচটায় সেট করো &middot; um let's ship v0.2.8 &middot; বাংলা ও English অডিও থেকে অটো সামারি &middot;
+                </textPath>
+              </text>
+            </svg>
+
+            <div class="wf-center-pill">
+              <span class="wf-center-glow"></span>
+              <img src="assets/png/flow-mark-light-128.png" width="20" height="20" alt="" />
+              <span class="wf-center-bars">
+                <span></span><span></span><span></span><span></span><span></span>
+              </span>
+              <span class="wf-center-speed">220 WPM &middot; 4&times; faster</span>
+            </div>
+
+            <svg class="wf-curve-svg wf-curve-right" viewBox="0 0 560 110" preserveAspectRatio="none">
+              <path id="lfCurveClean" d="M -20 56 Q 140 94 280 54 T 580 34" fill="none" class="wf-clean-stroke" />
+              <text class="wf-curve-text-clean">
+                <textPath href="#lfCurveClean" startOffset="0%">
+                  <animate attributeName="startOffset" from="0%" to="-100%" dur="24s" repeatCount="indefinite" />
+                  আজকে ৫:০০ PM-এ আমাদের মিটিং — ভিডিও নোটস ও Action Items তৈরি। &middot; Ship v0.2.8 — 100% Local &amp; Open Source. &middot; আজকে ৫:০০ PM-এ আমাদের মিটিং &middot;
+                </textPath>
+              </text>
+            </svg>
+          </div>
+        </div>
       </section>
 
       <!-- Features Grid (100% SVG Icons) -->
@@ -315,10 +388,10 @@
       <section class="section" id="how-to-use">
         <div class="container">
           <div class="guide-header-row" data-reveal>
-            <div class="section-head" style="margin-bottom:0;text-align:left;">
+            <div class="section-head guide-section-head">
               <span class="eyebrow">Step-by-Step Walkthrough</span>
               <h2 class="section-title">How to Use <em>Local Flow</em></h2>
-              <p class="section-desc" style="margin:6px 0 0;">
+              <p class="section-desc guide-section-desc">
                 Start speaking in English, বাংলা, or mixed Banglish in under 60 seconds — or summarize any video automatically.
               </p>
             </div>
@@ -587,6 +660,40 @@
                 <div class="release-skeleton">Loading community reviews&hellip;</div>
               </div>
             </div>
+          </div>
+        </div>
+
+        <!-- Wispr Flow Inspired Dual-Curved Bilingual Text-Path Ribbon -->
+        <div class="wf-ribbon-section" aria-hidden="true">
+          <div class="wf-ribbon-grid">
+            <svg class="wf-curve-svg wf-curve-left" viewBox="0 0 560 110" preserveAspectRatio="none">
+              <path id="lfCurveRaw" d="M -20 78 Q 140 16 280 56 T 580 54" fill="none" />
+              <text class="wf-curve-text-raw">
+                <textPath href="#lfCurveRaw" startOffset="0%">
+                  <animate attributeName="startOffset" from="-100%" to="0%" dur="26s" repeatCount="indefinite" />
+                  উম্ম আজকে বিকাল চারটায় মিটিং, wait না — পাঁচটায় সেট করো &middot; um let's ship v0.2.8 &middot; বাংলা ও English অডিও থেকে অটো সামারি &middot;
+                </textPath>
+              </text>
+            </svg>
+
+            <div class="wf-center-pill">
+              <span class="wf-center-glow"></span>
+              <img src="assets/png/flow-mark-light-128.png" width="20" height="20" alt="" />
+              <span class="wf-center-bars">
+                <span></span><span></span><span></span><span></span><span></span>
+              </span>
+              <span class="wf-center-speed">220 WPM &middot; 4&times; faster</span>
+            </div>
+
+            <svg class="wf-curve-svg wf-curve-right" viewBox="0 0 560 110" preserveAspectRatio="none">
+              <path id="lfCurveClean" d="M -20 56 Q 140 94 280 54 T 580 34" fill="none" class="wf-clean-stroke" />
+              <text class="wf-curve-text-clean">
+                <textPath href="#lfCurveClean" startOffset="0%">
+                  <animate attributeName="startOffset" from="0%" to="-100%" dur="24s" repeatCount="indefinite" />
+                  আজকে ৫:০০ PM-এ আমাদের মিটিং — ভিডিও নোটস ও Action Items তৈরি। &middot; Ship v0.2.8 — 100% Local &amp; Open Source. &middot; আজকে ৫:০০ PM-এ আমাদের মিটিং &middot;
+                </textPath>
+              </text>
+            </svg>
           </div>
         </div>
       </section>

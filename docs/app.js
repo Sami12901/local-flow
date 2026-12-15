@@ -49,8 +49,8 @@
       closed = true;
       intro.classList.add('is-leaving');
       document.removeEventListener('keydown', skipNow);
-      finishHide(210);
-    }, 500);
+      finishHide(290);
+    }, 1500);
   })();
 
   var REPO = 'Sami12901/local-flow';

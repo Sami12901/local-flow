@@ -27,6 +27,40 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
+    <!-- 0.5s Professional Motion-Graphics Intro (Click Anywhere to Skip) -->
+    <div id="site-intro" class="site-intro" role="dialog" aria-label="Local Flow Intro" tabindex="0">
+      <div class="intro-glow intro-glow-lilac" aria-hidden="true"></div>
+      <div class="intro-glow intro-glow-teal" aria-hidden="true"></div>
+      <div class="intro-stage">
+        <div class="intro-emblem-wrap">
+          <svg class="intro-ring-svg" viewBox="0 0 120 120" aria-hidden="true">
+            <defs>
+              <linearGradient id="introRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#E8D5FF" />
+                <stop offset="50%" stop-color="#34A884" />
+                <stop offset="100%" stop-color="#054D3D" />
+              </linearGradient>
+            </defs>
+            <circle class="intro-ring-track" cx="60" cy="60" r="52" />
+            <circle class="intro-ring-sweep" cx="60" cy="60" r="52" stroke="url(#introRingGrad)" />
+          </svg>
+          <div class="intro-emblem-core">
+            <img src="assets/svg/local-flow-logo.svg" width="54" height="54" alt="Local Flow Logo" />
+          </div>
+          <div class="intro-wave-bars" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span>
+          </div>
+        </div>
+
+        <div class="intro-title-mask">
+          <span class="intro-wordmark">Local Flow</span>
+        </div>
+        <div class="intro-sub-mask">
+          <span class="intro-tagline">Voice to Text &middot; 100% Local &middot; Click anywhere to skip</span>
+        </div>
+      </div>
+    </div>
+
     <div class="ambient-bg" aria-hidden="true">
       <div class="orb orb-lilac"></div>
       <div class="orb orb-teal"></div>

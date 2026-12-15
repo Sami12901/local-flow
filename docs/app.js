@@ -1,4 +1,58 @@
 (function () {
+  // 0.5s Motion-Graphics Intro Controller (Instant Click / Tap / Key Skip)
+  (function initSiteIntro() {
+    var intro = document.getElementById('site-intro');
+    if (!intro) return;
+
+    var reducedMotion = false;
+    try {
+      reducedMotion =
+        window.matchMedia &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    } catch (e) {}
+
+    if (reducedMotion) {
+      intro.hidden = true;
+      return;
+    }
+
+    var closed = false;
+    var hideTimer = null;
+    var cleanupTimer = null;
+
+    function finishHide(delayMs) {
+      cleanupTimer = window.setTimeout(function () {
+        intro.hidden = true;
+      }, delayMs);
+    }
+
+    function skipNow(ev) {
+      if (closed) return;
+      if (ev && ev.type === 'keydown') {
+        var k = ev.key;
+        if (k !== 'Escape' && k !== ' ' && k !== 'Enter') return;
+      }
+      closed = true;
+      if (hideTimer) window.clearTimeout(hideTimer);
+      if (cleanupTimer) window.clearTimeout(cleanupTimer);
+      intro.classList.add('is-skipped');
+      document.removeEventListener('keydown', skipNow);
+      finishHide(130);
+    }
+
+    intro.addEventListener('pointerdown', skipNow);
+    intro.addEventListener('click', skipNow);
+    document.addEventListener('keydown', skipNow);
+
+    hideTimer = window.setTimeout(function () {
+      if (closed) return;
+      closed = true;
+      intro.classList.add('is-leaving');
+      document.removeEventListener('keydown', skipNow);
+      finishHide(210);
+    }, 500);
+  })();
+
   var REPO = 'Sami12901/local-flow';
   var RELEASES_API = 'https://api.github.com/repos/' + REPO + '/releases?per_page=12';
   var SITE_URL = 'https://sami12901.github.io/local-flow/';

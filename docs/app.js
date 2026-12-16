@@ -56,10 +56,36 @@
   var REPO = 'Sami12901/local-flow';
   var RELEASES_API = 'https://api.github.com/repos/' + REPO + '/releases?per_page=12';
   var SITE_URL = 'https://sami12901.github.io/local-flow/';
-  var CACHE_KEY = 'lf_releases_cache_v1';
+  var CACHE_KEY = 'lf_releases_cache_v2';
   var CACHE_TTL_MS = 10 * 60 * 1000;
 
   var FALLBACK_RELEASES = [
+    {
+      tag_name: 'v0.2.9',
+      name: 'Local Flow v0.2.9 — বাংলা + English AI & Voice Models, Warm-RAM Speed Boost & Live Waveforms',
+      published_at: '2026-12-16T05:25:00Z',
+      html_url: 'https://github.com/' + REPO + '/releases/tag/v0.2.9',
+      body:
+        '### বাংলা + English Models & Lower Latency\n' +
+        '- **New Bilingual Voice & AI Models**: Added Bangla Whisper Small (Q5), Bangla Whisper Medium (Tugstugi Q5), Whisper Medium Multilingual, Qwen3 1.7B Instruct, and Gemma 3 4B Instruct with one-click Use AI Model activation.\n' +
+        '- **Persistent Warm Servers**: Auto-bootstrapped `whisper-server` & `llama-server` stay warm in RAM over clean UTF-8 HTTP, eliminating CLI banners/mojibake and cutting voice & summary latency.\n' +
+        '- **Live Voice Equalizer Fix**: Upgraded microphone RMS compression + smoothing, kept Flow Bar & Hub EQ spans reactive in-place, and exempted live voice telemetry from reduced-motion freezes.\n' +
+        '- **Bilingual Video & Meeting Notetaker**: Added explicit Audio Language & Summary Output Language (`Auto / বাংলা / English`) selectors for recordings and imported videos.',
+      assets: [
+        {
+          name: 'Local.Flow_0.2.9_x64-setup.exe',
+          size: 9800000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+        {
+          name: 'local-flow-android.apk',
+          size: 32000000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+      ],
+    },
     {
       tag_name: 'v0.2.6',
       name: 'Local Flow v0.2.6 — Desktop Single-Instance, Reliable Ctrl+Win Shortcuts & Android In-Place Flow Bubble',
@@ -267,24 +293,24 @@
     },
     command: {
       caption: 'Command Mode (Ctrl+Alt+Win) — Rewrite Selected Text',
-      engine: 'Local Qwen / BYOK',
+      engine: 'Local Qwen3 / BYOK',
       bar: 'Command Mode',
       raw: '"Make this polite and concise for a client email."',
       clean: 'Hi Sarah — I\'ve attached the updated timeline. Let me know if Tuesday works for a quick review.',
     },
     notetaker: {
-      caption: 'Video-to-Note & Bot-Free Notetaker (System Audio + MP4 Import)',
-      engine: 'Multi-AI Local',
+      caption: 'Video-to-Note & Bot-Free Notetaker (System Audio + MP4 Import · বাংলা / EN)',
+      engine: 'Multi-AI Local (Qwen3 / Gemma 3)',
       bar: 'Listening System',
-      raw: '"[Video 01:14]: Let\'s migrate audio decoding to pure Rust symphonia and ship v0.2.3."',
-      clean: 'Key Takeaways: Extracted video audio track -> Action Item: Ship v0.2.3 PC & Android APK.',
+      raw: '"[Video 01:14]: আজকে আমরা Rust symphonia দিয়ে অডিও ও বাংলা নোটস টেস্ট করছি।"',
+      clean: 'সারাংশ (Key Takeaways): ভিডিও অডিও থেকে বাংলা ও English নোটস + Action Item তৈরি হয়েছে।',
     },
     scratchpad: {
       caption: '5-Tab Scratchpad with AI Transforms & Version History',
-      engine: 'Prompt Engineer',
+      engine: 'Local Flow v0.2.9',
       bar: 'Transform Ready',
       raw: '"Write a release summary bullet list for GitHub."',
-      clean: '• Fixed Tauri snake_case IPC  • Resolved Android APK startup crash  • Added customizable shortcuts',
+      clean: '• Added Bangla Whisper & Qwen3/Gemma 3  • Warm whisper-server & llama-server  • Fixed live mic EQ animation',
     },
   };
 
@@ -1144,10 +1170,10 @@
       desktop: {
         pill: 'Listening… (EN + বাংলা)',
         meta: 'Instant Cursor Paste · PC',
-        text: '"হ্যালো, let\'s ship Local Flow v0.2.7 today।"',
+        text: '"হ্যালো, let\'s ship Local Flow v0.2.9 today।"',
         steps: [
-          ['Download 1 Free Model', 'Open Settings -> Models and grab Whisper Base (60 MB) or Whisper Small (190 MB for crisp বাংলা + English).'],
-          ['Pick EN / বাংলা / Auto', 'Click EN, বাংলা, or Auto right in the Hub top bar — no typing config codes required.'],
+          ['Download 1 Free Model', 'Open Settings -> Models and grab Bangla Whisper Small (167 MB) for বাংলা + EN voice, plus Qwen3 1.7B or Gemma 3 4B for offline AI notes.'],
+          ['Pick EN / বাংলা / Auto', 'Click EN, বাংলা, or Auto right in the Hub top bar — warm servers stay loaded for instant replies.'],
           ['Hold Ctrl+Win & Speak', 'Hold Ctrl+Win in any app to dictate, or double-tap (or Ctrl+Win+Space) for Hands-Free mode.']
         ]
       },
@@ -1157,17 +1183,17 @@
         text: '"আজকের মিটিং নোটস ready, অটোমেটিক কপি হয়েছে।"',
         steps: [
           ['Install Signed APK', 'Download Local Flow APK below and allow Microphone permission on the quick in-app prompt.'],
-          ['Download Mobile Model', 'Fetch Whisper Tiny (32 MB) or Base (60 MB) once in Settings -> Models for 100% offline use.'],
+          ['Download Mobile Model', 'Fetch Whisper Tiny (32 MB), Base (60 MB), or Bangla Whisper Small (167 MB) once in Settings -> Models.'],
           ['Tap Glowing Orb or Bubble', 'Tap the center Flow Orb to speak Bangla or English naturally and paste anywhere on your phone.']
         ]
       },
       video: {
         pill: 'Extracting Video Audio & Summary…',
-        meta: 'Markdown Chapters & Action Items',
+        meta: 'Markdown Chapters & Action Items (বাংলা / EN)',
         text: '## Overview · Key Takeaways · [02:14] Action Items',
         steps: [
           ['Drop Any Video or Audio', 'Open Notetaker and drag & drop MP4, MKV, WebM, MP3, or WAV files — or capture live system sound.'],
-          ['Pick Summary Style & AI', 'Choose Balanced, Video Chapters, Action Items, or TL;DR using Qwen GGUF, Ollama, or BYOK/Offline.'],
+          ['Pick Language, Style & AI', 'Select Audio Language & Summary Output (Auto / বাংলা / English) using Qwen3 GGUF, Gemma 3, Ollama, or BYOK.'],
           ['Export or Ask Anything', 'Click Action Item checkboxes, export Markdown (.md), or ask questions across your meetings.']
         ]
       }

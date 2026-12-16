@@ -1,7 +1,9 @@
 use crate::components::icons::IconFolder;
 use crate::tauri_bridge;
 use leptos::prelude::*;
-use local_flow_core::{AsrProviderConfig, ModelCatalogEntry, SharedAppState, UserPrefs};
+use local_flow_core::{
+    AsrProviderConfig, LlmProviderConfig, ModelCatalogEntry, ModelKind, SharedAppState, UserPrefs,
+};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -112,21 +114,55 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
         });
     };
 
-    let activate = move |id: String| {
+    let activate = move |id: String, kind: ModelKind| {
         let mut p = state.get().prefs;
-        p.asr_provider = AsrProviderConfig::LocalWhisper {
-            model_id: id,
-            use_gpu: true,
-        };
+        match kind {
+            ModelKind::AsrWhisper => {
+                p.asr_provider = AsrProviderConfig::LocalWhisper {
+                    model_id: id.clone(),
+                    use_gpu: true,
+                };
+                set_notice.set(Some(format!("Activated Voice model '{id}' ✓")));
+            }
+            ModelKind::LlmGguf => {
+                p.llm_provider = LlmProviderConfig::LocalLlamaCpp {
+                    model_id: id.clone(),
+                };
+                let profile_id = match id.as_str() {
+                    "qwen3-1.7b-instruct-q4" => Some("local-qwen3-1.7b".to_string()),
+                    "gemma-3-4b-it-q4" => Some("local-gemma3-4b".to_string()),
+                    "qwen2.5-1.5b-instruct-q4" => Some("local-qwen-1.5b".to_string()),
+                    "qwen2.5-3b-instruct-q4" => Some("local-qwen-3b".to_string()),
+                    _ => p.ai_profiles.iter().find_map(|prof| {
+                        matches!(&prof.provider, LlmProviderConfig::LocalLlamaCpp { model_id } if model_id == &id)
+                            .then(|| prof.id.clone())
+                    }),
+                };
+                if let Some(pid) = profile_id {
+                    p.summarizer_ai_profile_id = Some(pid);
+                }
+                set_notice.set(Some(format!("Activated Offline AI model '{id}' ✓")));
+            }
+            ModelKind::VadSilero => {
+                set_notice.set(Some(
+                    "Silero VAD is active automatically whenever speech is captured ✓".into(),
+                ));
+                return;
+            }
+        }
         wasm_bindgen_futures::spawn_local(async move {
             let _ =
                 tauri_bridge::invoke::<_, ()>("update_prefs", &UpdatePrefsArg { prefs: p }).await;
         });
-        set_notice.set(Some("Activated local Whisper model ✓".into()));
     };
 
-    let active_id = move || match state.get().prefs.asr_provider {
+    let active_asr_id = move || match state.get().prefs.asr_provider {
         AsrProviderConfig::LocalWhisper { model_id, .. } => Some(model_id),
+        _ => None,
+    };
+
+    let active_llm_id = move || match state.get().prefs.llm_provider {
+        LlmProviderConfig::LocalLlamaCpp { model_id } => Some(model_id),
         _ => None,
     };
 
@@ -178,14 +214,44 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         let name_a = m.name.clone();
                         let desc_a = m.description.clone();
                         let id_b = m.id.clone();
+                        let kind = m.kind;
                         let installed = m.installed;
                         let reco = m.recommended;
                         let partial = m.partial_bytes;
                         let size_mb = m.size_mb;
                         let size_bytes = m.size_mb * 1024 * 1024;
+                        let lang_badge = match kind {
+                            ModelKind::AsrWhisper => {
+                                if model_id.contains("bangla") {
+                                    Some(("বাংলা + EN", "chip-active"))
+                                } else if model_id.ends_with(".en") || model_id.contains(".en-") {
+                                    Some(("English", ""))
+                                } else {
+                                    Some(("বাংলা + 99 Langs", ""))
+                                }
+                            }
+                            ModelKind::LlmGguf => {
+                                if model_id.starts_with("qwen3") || model_id.starts_with("gemma-3") {
+                                    Some(("বাংলা + EN AI", "chip-active"))
+                                } else {
+                                    Some(("Local AI", ""))
+                                }
+                            }
+                            ModelKind::VadSilero => Some(("VAD Engine", "")),
+                        };
+                        let kind_label = match kind {
+                            ModelKind::AsrWhisper => "Speech",
+                            ModelKind::VadSilero => "VAD",
+                            ModelKind::LlmGguf => "AI",
+                        };
                         view! {
                             <div class=move || {
-                                if active_id().as_deref() == Some(model_id.as_str()) {
+                                let is_active = match kind {
+                                    ModelKind::AsrWhisper => active_asr_id().as_deref() == Some(model_id.as_str()),
+                                    ModelKind::LlmGguf => active_llm_id().as_deref() == Some(model_id.as_str()),
+                                    ModelKind::VadSilero => false,
+                                };
+                                if is_active {
                                     "model-row is-active"
                                 } else {
                                     "model-row"
@@ -194,7 +260,12 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                 <div class="model-row-main">
                                     <div class="model-name">
                                         {name_a.clone()}
+                                        <span class="model-chip">{kind_label}</span>
                                         <span class="model-chip">{format!("{} MB", size_mb)}</span>
+                                        {lang_badge.map(|(txt, cls)| {
+                                            let full_cls = if cls.is_empty() { "model-chip".to_string() } else { format!("model-chip {cls}") };
+                                            view! { <span class=full_cls>{txt}</span> }
+                                        })}
                                         {if reco {
                                             view! { <span class="model-chip chip-reco">"Recommended"</span> }.into_any()
                                         } else {
@@ -250,20 +321,34 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                     {move || {
                                         let is_busy = state.get().active_download.as_ref().is_some_and(|d| d.model_id == id_b && d.status == "downloading");
                                         if installed {
-                                            if active_id().as_deref() == Some(id_b.as_str()) {
+                                            let is_active = match kind {
+                                                ModelKind::AsrWhisper => active_asr_id().as_deref() == Some(id_b.as_str()),
+                                                ModelKind::LlmGguf => active_llm_id().as_deref() == Some(id_b.as_str()),
+                                                ModelKind::VadSilero => true,
+                                            };
+                                            if is_active {
+                                                let badge_text = if matches!(kind, ModelKind::VadSilero) {
+                                                    "Ready ✓"
+                                                } else {
+                                                    "Active ✓"
+                                                };
                                                 view! {
-                                                    <span class="model-chip chip-active">"Active ✓"</span>
+                                                    <span class="model-chip chip-active">{badge_text}</span>
                                                     <button class="btn btn-sm btn-ghost" on:click={
                                                         let id = id_del.clone();
                                                         move |_| remove(id.clone())
                                                     }>"Delete"</button>
                                                 }.into_any()
                                             } else {
+                                                let use_label = match kind {
+                                                    ModelKind::LlmGguf => "Use AI Model",
+                                                    _ => "Use model",
+                                                };
                                                 view! {
                                                     <button class="btn btn-sm btn-teal" on:click={
                                                         let id = id_use.clone();
-                                                        move |_| activate(id.clone())
-                                                    }>"Use model"</button>
+                                                        move |_| activate(id.clone(), kind)
+                                                    }>{use_label}</button>
                                                     <button class="btn btn-sm btn-ghost" on:click={
                                                         let id = id_del.clone();
                                                         move |_| remove(id.clone())

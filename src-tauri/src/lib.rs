@@ -1,7 +1,7 @@
 use chrono::Utc;
 use local_flow_asr::{
-    builtin_model_catalog, delete_model, download_model_resumable, transcribe_audio,
-    transcribe_long_audio_chunked,
+    builtin_model_catalog, delete_model, download_model_resumable, prewarm_local_asr,
+    transcribe_audio, transcribe_long_audio_chunked,
 };
 use local_flow_audio::{
     decode_media_bytes_to_mono_16k, decode_media_to_mono_16k, encode_wav_16k,
@@ -18,8 +18,8 @@ use local_flow_core::{
 use local_flow_core::{DockEdge, ShortcutEvent};
 use local_flow_db::Database;
 use local_flow_llm::{
-    execute_command_mode, process_dictation, run_llm_prompt, run_transform, summarize_meeting,
-    summarize_meeting_with_style, CommandOutcome, SummaryStyle,
+    execute_command_mode, prewarm_local_llm, process_dictation, run_llm_prompt, run_transform,
+    summarize_meeting_with_options, CommandOutcome, SummaryOutputLang, SummaryStyle,
 };
 use local_flow_platform::{create_platform_bridge, prefers_shift_insert, PlatformBridge};
 use std::collections::HashMap;
@@ -36,6 +36,13 @@ use tauri::{
     WebviewUrl, WebviewWindowBuilder,
 };
 
+pub struct ActiveMeetingCapture {
+    pub meeting_id: String,
+    pub session: RecordingSession,
+    pub audio_language: Option<String>,
+    pub summary_language: Option<String>,
+}
+
 pub struct AppController {
     pub db: Database,
     pub platform: Box<dyn PlatformBridge>,
@@ -43,12 +50,45 @@ pub struct AppController {
     pub models_dir: PathBuf,
     pub shared: Arc<Mutex<SharedAppState>>,
     pub recording: Arc<Mutex<Option<RecordingSession>>>,
-    pub meeting_recording: Arc<Mutex<Option<(String, RecordingSession)>>>,
+    pub meeting_recording: Arc<Mutex<Option<ActiveMeetingCapture>>>,
     pub shortcut_sm: Arc<Mutex<ShortcutStateMachine>>,
     /// Temporarily pauses global hotkey triggers while recording a new shortcut in Settings.
     pub shortcuts_paused: Arc<AtomicBool>,
     /// One cancellation flag per in-flight model download.
     pub downloads: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+fn resolve_meeting_languages(audio_language: Option<&str>, fallback: &[String]) -> Vec<String> {
+    match audio_language
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("bn") | Some("bengali") | Some("bangla") => vec!["bn".into()],
+        Some("en") | Some("english") => vec!["en".into()],
+        Some("bilingual") => vec!["bn".into(), "en".into()],
+        _ if !fallback.is_empty() => fallback.to_vec(),
+        _ => vec!["bn".into(), "en".into()],
+    }
+}
+
+fn spawn_model_prewarm(models_dir: PathBuf, prefs: UserPrefs) {
+    #[cfg(desktop)]
+    {
+        let asr_dir = models_dir.clone();
+        if let AsrProviderConfig::LocalWhisper { model_id, .. } = prefs.asr_provider.clone() {
+            tauri::async_runtime::spawn(async move {
+                prewarm_local_asr(&asr_dir, &model_id).await;
+            });
+        }
+        let llm_provider = prefs.effective_summarizer_provider().clone();
+        if let LlmProviderConfig::LocalLlamaCpp { model_id } = llm_provider {
+            tauri::async_runtime::spawn(async move {
+                prewarm_local_llm(&models_dir, &model_id).await;
+            });
+        }
+    }
+    #[cfg(not(desktop))]
+    let _ = (models_dir, prefs);
 }
 
 impl AppController {
@@ -452,10 +492,11 @@ fn update_prefs(
     }
     let ready = ctrl.is_configured_asr_ready(&prefs);
     if let Ok(mut guard) = ctrl.shared.lock() {
-        guard.prefs = prefs;
+        guard.prefs = prefs.clone();
         guard.active_model_ready = ready;
     }
     ctrl.broadcast_state(&app);
+    spawn_model_prewarm(ctrl.models_dir.clone(), prefs);
     Ok(())
 }
 
@@ -750,6 +791,8 @@ fn start_meeting_recording(
     source: Option<NotetakerCaptureSource>,
     folder_id: Option<String>,
     title: Option<String>,
+    audio_language: Option<String>,
+    summary_language: Option<String>,
 ) -> Result<(), String> {
     ensure_android_mic_permission()?;
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
@@ -806,7 +849,12 @@ fn start_meeting_recording(
         .map_err(|e| e.to_string())?;
 
     if let Ok(mut mr) = ctrl.meeting_recording.lock() {
-        *mr = Some((meeting_id.clone(), session));
+        *mr = Some(ActiveMeetingCapture {
+            meeting_id: meeting_id.clone(),
+            session,
+            audio_language,
+            summary_language,
+        });
     }
     if let Ok(mut guard) = ctrl.shared.lock() {
         guard.meeting_phase = MeetingPhase::Recording {
@@ -829,10 +877,13 @@ async fn stop_meeting_recording(
         .lock()
         .map_err(|e| e.to_string())?
         .take();
-    let Some((meeting_id, session)) = taken else {
+    let Some(capture) = taken else {
         return Ok(());
     };
-    let samples = session.stop_and_take_samples();
+    let meeting_id = capture.meeting_id;
+    let audio_language = capture.audio_language;
+    let summary_language = capture.summary_language;
+    let samples = capture.session.stop_and_take_samples();
     let recorded_ms = ((samples.len() as f64 / 16_000.0) * 1000.0) as i64;
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
 
@@ -844,11 +895,13 @@ async fn stop_meeting_recording(
     ctrl.broadcast_state(&app);
 
     let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
+    let langs = resolve_meeting_languages(audio_language.as_deref(), &prefs.selected_languages);
+    let out_lang = SummaryOutputLang::from_str_opt(summary_language.as_deref());
     let segments: Vec<TranscriptSegment> = match transcribe_long_audio_chunked(
         &prefs.asr_provider,
         &ctrl.models_dir,
         &samples,
-        &prefs.selected_languages,
+        &langs,
         &dict_terms,
     )
     .await
@@ -883,11 +936,13 @@ async fn stop_meeting_recording(
             m.modified_at = Utc::now();
             m.recorded_ms = recorded_ms;
             m.transcript = segments.clone();
-            m.summary = summarize_meeting(
+            m.summary = summarize_meeting_with_options(
                 prefs.effective_summarizer_provider(),
                 &m.title,
                 &segments,
                 &m.notes,
+                SummaryStyle::Balanced,
+                out_lang,
             )
             .await
             .unwrap_or_default();
@@ -910,6 +965,8 @@ async fn process_decoded_media_into_meeting(
     default_title: String,
     title: Option<String>,
     folder_id: Option<String>,
+    audio_language: Option<String>,
+    summary_language: Option<String>,
 ) -> Result<MeetingItem, String> {
     let meeting_id = Uuid::new_v4().to_string();
     let now = Utc::now();
@@ -924,11 +981,13 @@ async fn process_decoded_media_into_meeting(
     ctrl.broadcast_state(app);
 
     let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
+    let langs = resolve_meeting_languages(audio_language.as_deref(), &prefs.selected_languages);
+    let out_lang = SummaryOutputLang::from_str_opt(summary_language.as_deref());
     let segments: Vec<TranscriptSegment> = match transcribe_long_audio_chunked(
         &prefs.asr_provider,
         &ctrl.models_dir,
         &samples_16k,
-        &prefs.selected_languages,
+        &langs,
         &dict_terms,
     )
     .await
@@ -957,11 +1016,13 @@ async fn process_decoded_media_into_meeting(
     let final_title = title
         .filter(|t| !t.trim().is_empty())
         .unwrap_or(default_title);
-    let summary = summarize_meeting(
+    let summary = summarize_meeting_with_options(
         prefs.effective_summarizer_provider(),
         &final_title,
         &segments,
         "",
+        SummaryStyle::Balanced,
+        out_lang,
     )
     .await
     .unwrap_or_default();
@@ -1030,6 +1091,8 @@ async fn import_media_file_for_notetaker(
     path: String,
     title: Option<String>,
     folder_id: Option<String>,
+    audio_language: Option<String>,
+    summary_language: Option<String>,
 ) -> Result<MeetingItem, String> {
     let trimmed = path.trim().trim_matches('"').to_string();
     let p = PathBuf::from(&trimmed);
@@ -1049,6 +1112,8 @@ async fn import_media_file_for_notetaker(
         default_title,
         title,
         folder_id,
+        audio_language,
+        summary_language,
     )
     .await
 }
@@ -1061,6 +1126,8 @@ async fn import_media_bytes_for_notetaker(
     bytes: Vec<u8>,
     title: Option<String>,
     folder_id: Option<String>,
+    audio_language: Option<String>,
+    summary_language: Option<String>,
 ) -> Result<MeetingItem, String> {
     let default_title = std::path::Path::new(&file_name)
         .file_stem()
@@ -1080,6 +1147,8 @@ async fn import_media_bytes_for_notetaker(
         default_title,
         title,
         folder_id,
+        audio_language,
+        summary_language,
     )
     .await
 }
@@ -1107,6 +1176,7 @@ async fn regenerate_meeting_summary(
     id: String,
     profile_id: Option<String>,
     summary_style: Option<String>,
+    summary_language: Option<String>,
 ) -> Result<String, String> {
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
     let provider = profile_id
@@ -1115,14 +1185,22 @@ async fn regenerate_meeting_summary(
         .map(|p| p.provider.clone())
         .unwrap_or_else(|| prefs.effective_summarizer_provider().clone());
     let style = SummaryStyle::from_str_opt(summary_style.as_deref());
+    let out_lang = SummaryOutputLang::from_str_opt(summary_language.as_deref());
     let mut meetings = ctrl.db.list_meetings().map_err(|e| e.to_string())?;
     let m = meetings
         .iter_mut()
         .find(|m| m.id == id)
         .ok_or_else(|| "Meeting not found".to_string())?;
-    let summary = summarize_meeting_with_style(&provider, &m.title, &m.transcript, &m.notes, style)
-        .await
-        .map_err(|e| e.to_string())?;
+    let summary = summarize_meeting_with_options(
+        &provider,
+        &m.title,
+        &m.transcript,
+        &m.notes,
+        style,
+        out_lang,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     m.summary = summary.clone();
     m.modified_at = Utc::now();
     ctrl.db.upsert_meeting(m).map_err(|e| e.to_string())?;
@@ -1843,6 +1921,7 @@ pub fn run() {
                 downloads: Arc::new(Mutex::new(HashMap::new())),
             });
             app.manage(Arc::clone(&ctrl));
+            spawn_model_prewarm(ctrl.models_dir.clone(), prefs.clone());
 
             // Create Desktop Overlay Flow Bar + System Tray + Close-to-Tray
             #[cfg(desktop)]

@@ -202,14 +202,19 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                 view! { <span></span> }.into_any()
                             }}
                             <div class="waveform">
-                                {move || {
-                                    let lv = levels();
-                                    (0..14).map(|idx| {
-                                        let v = lv.get(idx).copied().unwrap_or(0.12).clamp(0.0, 1.0);
-                                        let px = (3.0 + v * 17.0).round() as i32;
-                                        view! { <span class="wave-bar" style=format!("height:{px}px;")></span> }
-                                    }).collect_view()
-                                }}
+                                {(0..14).map(|idx| {
+                                    view! {
+                                        <span
+                                            class="wave-bar"
+                                            style=move || {
+                                                let lv = levels();
+                                                let v = lv.get(idx).copied().unwrap_or(0.14).clamp(0.0, 1.0);
+                                                let px = (3.0 + v * 17.0).round() as i32;
+                                                format!("height:{px}px;")
+                                            }
+                                        ></span>
+                                    }
+                                }).collect_view()}
                             </div>
                             <button
                                 class="bar-btn bar-btn-primary"

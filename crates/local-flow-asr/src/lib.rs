@@ -1,4 +1,4 @@
-use local_flow_audio::{encode_wav_16k, normalize_whisper_agc};
+use local_flow_audio::{encode_wav_16k, normalize_whisper_agc, trim_silence_16k};
 use local_flow_core::{AsrProviderConfig, LocalFlowError, ModelCatalogEntry, ModelKind, Result};
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
@@ -47,10 +47,10 @@ pub fn builtin_model_catalog(models_dir: &Path) -> Vec<ModelCatalogEntry> {
         },
         ModelCatalogEntry {
             id: "whisper-small-q5_1".into(),
-            name: "Whisper Small (Quantized)".into(),
+            name: "Whisper Small (Multilingual · Q5)".into(),
             kind: ModelKind::AsrWhisper,
             size_mb: 190,
-            description: "High multilingual accuracy across 99+ languages with modest RAM usage.".into(),
+            description: "High multilingual accuracy across 99+ languages (English + বাংলা Auto) with modest RAM.".into(),
             download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin".into(),
             sha256: None,
             filename: "ggml-small-q5_1.bin".into(),
@@ -59,11 +59,50 @@ pub fn builtin_model_catalog(models_dir: &Path) -> Vec<ModelCatalogEntry> {
             recommended: false,
         },
         ModelCatalogEntry {
+            id: "bangla-whisper-small-q5".into(),
+            name: "Bangla Whisper Small (বাংলা Fine-Tuned · Q5)".into(),
+            kind: ModelKind::AsrWhisper,
+            size_mb: 167,
+            description: "Fine-tuned specifically for natural বাংলা + English loanword speech on laptops & phones (~167 MB).".into(),
+            download_url: "https://huggingface.co/tastudioby0mf99/tas-bangla-whisper/resolve/main/ggml-bangla-small-q5.bin".into(),
+            sha256: None,
+            filename: "ggml-bangla-small-q5.bin".into(),
+            installed: false,
+            partial_bytes: 0,
+            recommended: true,
+        },
+        ModelCatalogEntry {
+            id: "whisper-medium-q5_0".into(),
+            name: "Whisper Medium (EN + বাংলা Bilingual · Q5)".into(),
+            kind: ModelKind::AsrWhisper,
+            size_mb: 514,
+            description: "Strong balanced OpenAI Whisper Medium accuracy for mixed English + বাংলা dictation and videos (~514 MB).".into(),
+            download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin".into(),
+            sha256: None,
+            filename: "ggml-medium-q5_0.bin".into(),
+            installed: false,
+            partial_bytes: 0,
+            recommended: false,
+        },
+        ModelCatalogEntry {
+            id: "bangla-whisper-medium-q5".into(),
+            name: "Bangla Whisper Medium (Tugstugi বাংলা · Q5)".into(),
+            kind: ModelKind::AsrWhisper,
+            size_mb: 514,
+            description: "Industry-leading fine-tuned বাংলা Whisper Medium for crisp Bengali speech, accents & lectures (~514 MB).".into(),
+            download_url: "https://huggingface.co/tastudioby0mf99/tas-bangla-whisper/resolve/main/ggml-bangla-medium-q5.bin".into(),
+            sha256: None,
+            filename: "ggml-bangla-medium-q5.bin".into(),
+            installed: false,
+            partial_bytes: 0,
+            recommended: false,
+        },
+        ModelCatalogEntry {
             id: "whisper-large-v3-turbo-q5_0".into(),
-            name: "Whisper Large v3 Turbo (Q5)".into(),
+            name: "Whisper Large v3 Turbo (Pro EN + বাংলা · Q5)".into(),
             kind: ModelKind::AsrWhisper,
             size_mb: 574,
-            description: "Near-cloud accuracy for tough technical terms, accents, and meetings.".into(),
+            description: "Near-cloud accuracy for fast Banglish code-switching, technical terms, accents & meetings.".into(),
             download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin".into(),
             sha256: None,
             filename: "ggml-large-v3-turbo-q5_0.bin".into(),
@@ -85,11 +124,37 @@ pub fn builtin_model_catalog(models_dir: &Path) -> Vec<ModelCatalogEntry> {
             recommended: true,
         },
         ModelCatalogEntry {
+            id: "qwen3-1.7b-instruct-q4".into(),
+            name: "Qwen3 1.7B Instruct (GGUF · Bilingual EN + বাংলা)".into(),
+            kind: ModelKind::LlmGguf,
+            size_mb: 1056,
+            description: "Next-gen fast bilingual local AI for fluent বাংলা & English Video Summaries, Polish & Command Mode (~1.05 GB).".into(),
+            download_url: "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf".into(),
+            sha256: None,
+            filename: "Qwen3-1.7B-Q4_K_M.gguf".into(),
+            installed: false,
+            partial_bytes: 0,
+            recommended: true,
+        },
+        ModelCatalogEntry {
+            id: "gemma-3-4b-it-q4".into(),
+            name: "Gemma 3 4B Instruct (GGUF · Pro EN + বাংলা)".into(),
+            kind: ModelKind::LlmGguf,
+            size_mb: 2374,
+            description: "Google Gemma 3 4B for rich বাংলা & English meeting synthesis & rewrites on 8GB+ RAM PCs (~2.37 GB).".into(),
+            download_url: "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf".into(),
+            sha256: None,
+            filename: "gemma-3-4b-it-Q4_K_M.gguf".into(),
+            installed: false,
+            partial_bytes: 0,
+            recommended: false,
+        },
+        ModelCatalogEntry {
             id: "qwen2.5-0.5b-instruct-q4".into(),
             name: "Qwen 2.5 0.5B Instruct (GGUF · Ultra-Fast)".into(),
             kind: ModelKind::LlmGguf,
             size_mb: 469,
-            description: "Compact local AI model (~469 MB) for fast offline summaries and dictation formatting on any PC or Android.".into(),
+            description: "Compact local AI model (~469 MB) for fast offline summaries on low-RAM devices.".into(),
             download_url: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf".into(),
             sha256: None,
             filename: "qwen2.5-0.5b-instruct-q4_k_m.gguf".into(),
@@ -102,13 +167,13 @@ pub fn builtin_model_catalog(models_dir: &Path) -> Vec<ModelCatalogEntry> {
             name: "Qwen 2.5 1.5B Instruct (GGUF)".into(),
             kind: ModelKind::LlmGguf,
             size_mb: 986,
-            description: "Balanced local AI model for Command Mode, Polish Transforms, and Meeting/Video Summaries.".into(),
+            description: "Balanced local AI model for English Command Mode, Polish Transforms, and Meeting/Video Summaries.".into(),
             download_url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf".into(),
             sha256: None,
             filename: "qwen2.5-1.5b-instruct-q4_k_m.gguf".into(),
             installed: false,
             partial_bytes: 0,
-            recommended: true,
+            recommended: false,
         },
         ModelCatalogEntry {
             id: "llama3.2-1b-instruct-q4".into(),
@@ -281,7 +346,7 @@ where
 
     #[cfg(all(not(feature = "local-whisper"), target_os = "windows"))]
     if matches!(entry.kind, ModelKind::AsrWhisper) {
-        let _ = bootstrap_windows_whisper_cli(models_dir).await;
+        let _ = bootstrap_windows_whisper_bins(models_dir).await;
     }
     Ok(final_path)
 }
@@ -496,6 +561,27 @@ pub async fn delete_model(models_dir: &Path, model_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Optimal multi-core thread count for fast CPU Whisper/Llama decoding.
+pub fn optimal_cpu_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .saturating_sub(1)
+        .clamp(4, 10)
+}
+
+/// Pre-warm the configured local Whisper model in background RAM so first dictation has low latency.
+pub async fn prewarm_local_asr(models_dir: &Path, model_id: &str) {
+    #[cfg(all(not(feature = "local-whisper"), target_os = "windows"))]
+    {
+        if let Some(model_path) = resolve_model_path(models_dir, model_id) {
+            let _ = ensure_whisper_server_warm(models_dir, &model_path).await;
+        }
+    }
+    #[cfg(not(all(not(feature = "local-whisper"), target_os = "windows")))]
+    let _ = (models_dir, model_id);
+}
+
 /// Transcribe 16 kHz mono f32 audio using the configured ASR engine.
 pub async fn transcribe_audio(
     provider: &AsrProviderConfig,
@@ -512,7 +598,8 @@ pub async fn transcribe_audio(
         });
     }
 
-    let agc_samples = normalize_whisper_agc(samples_16k);
+    let trimmed_samples = trim_silence_16k(samples_16k);
+    let agc_samples = normalize_whisper_agc(&trimmed_samples);
     let initial_prompt = build_initial_prompt_for_languages(dictionary_terms, selected_languages);
     let normalized_langs: Vec<String> = selected_languages
         .iter()
@@ -526,7 +613,7 @@ pub async fn transcribe_audio(
     } else {
         None
     };
-    let local_whisper_lang = if normalized_langs.len() == 1 && normalized_langs[0] != "auto" {
+    let mut local_whisper_lang = if normalized_langs.len() == 1 && normalized_langs[0] != "auto" {
         Some(normalized_langs[0].as_str())
     } else {
         Some("auto")
@@ -534,6 +621,10 @@ pub async fn transcribe_audio(
 
     match provider {
         AsrProviderConfig::LocalWhisper { model_id, use_gpu } => {
+            if model_id.starts_with("bangla-whisper") && local_whisper_lang == Some("auto") {
+                // Fine-tuned Bangla checkpoints decode Bangla + English loanwords cleanly under `bn`.
+                local_whisper_lang = Some("bn");
+            }
             let model_path = resolve_model_path(models_dir, model_id).ok_or_else(|| {
                 LocalFlowError::Asr(format!(
                     "Model '{model_id}' is not downloaded yet. Open Settings -> Models to download it."
@@ -853,17 +944,36 @@ async fn run_local_whisper(
 }
 
 #[cfg(all(not(feature = "local-whisper"), target_os = "windows"))]
-async fn bootstrap_windows_whisper_cli(models_dir: &Path) -> Option<PathBuf> {
+struct WarmWhisperServer {
+    model_path: PathBuf,
+    port: u16,
+    child: std::process::Child,
+}
+
+#[cfg(all(not(feature = "local-whisper"), target_os = "windows"))]
+impl Drop for WarmWhisperServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+#[cfg(all(not(feature = "local-whisper"), target_os = "windows"))]
+static WARM_WHISPER_SERVER: tokio::sync::OnceCell<tokio::sync::Mutex<Option<WarmWhisperServer>>> =
+    tokio::sync::OnceCell::const_new();
+
+#[cfg(all(not(feature = "local-whisper"), target_os = "windows"))]
+async fn bootstrap_windows_whisper_bins(models_dir: &Path) -> Option<(PathBuf, PathBuf)> {
     static LOCK: tokio::sync::OnceCell<tokio::sync::Mutex<()>> = tokio::sync::OnceCell::const_new();
     let mutex = LOCK
         .get_or_init(|| async { tokio::sync::Mutex::new(()) })
         .await;
     let _guard = mutex.lock().await;
 
-    let bin_dir = models_dir.join("bin");
-    let exe_path = bin_dir.join("whisper-cli.exe");
-    if exe_path.exists() {
-        return Some(exe_path);
+    let bin_dir = models_dir.join("bin").join("whisper");
+    let srv_path = bin_dir.join("whisper-server.exe");
+    let cli_path = bin_dir.join("whisper-cli.exe");
+    if srv_path.exists() && cli_path.exists() {
+        return Some((srv_path, cli_path));
     }
 
     tokio::fs::create_dir_all(&bin_dir).await.ok()?;
@@ -884,13 +994,13 @@ async fn bootstrap_windows_whisper_cli(models_dir: &Path) -> Option<PathBuf> {
         let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
         for i in 0..archive.len() {
             let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+            if file.is_dir() {
+                continue;
+            }
             let Some(name) = file.name().rsplit('/').next() else {
                 continue;
             };
-            if matches!(
-                name,
-                "whisper-cli.exe" | "whisper.dll" | "ggml.dll" | "ggml-base.dll" | "ggml-cpu.dll"
-            ) {
+            if name.ends_with(".dll") || name == "whisper-cli.exe" || name == "whisper-server.exe" {
                 let dst = bin_dir_clone.join(name);
                 let mut out = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
                 std::io::copy(&mut file, &mut out).map_err(|e| e.to_string())?;
@@ -902,11 +1012,134 @@ async fn bootstrap_windows_whisper_cli(models_dir: &Path) -> Option<PathBuf> {
     .ok()?
     .is_ok();
 
-    if ok && exe_path.exists() {
-        Some(exe_path)
+    if ok && srv_path.exists() {
+        Some((srv_path, cli_path))
     } else {
         None
     }
+}
+
+#[cfg(all(not(feature = "local-whisper"), target_os = "windows"))]
+async fn ensure_whisper_server_warm(models_dir: &Path, model_path: &Path) -> Option<u16> {
+    let (srv_exe, _) = bootstrap_windows_whisper_bins(models_dir).await?;
+    if !srv_exe.exists() {
+        return None;
+    }
+
+    let mutex = WARM_WHISPER_SERVER
+        .get_or_init(|| async { tokio::sync::Mutex::new(None) })
+        .await;
+    let mut guard = mutex.lock().await;
+
+    if let Some(existing) = guard.as_mut() {
+        if existing.model_path == model_path && matches!(existing.child.try_wait(), Ok(None)) {
+            return Some(existing.port);
+        }
+        let _ = existing.child.kill();
+        *guard = None;
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    drop(listener);
+
+    let threads = optimal_cpu_threads().to_string();
+    let mut cmd = std::process::Command::new(&srv_exe);
+    if let Some(parent) = srv_exe.parent() {
+        cmd.current_dir(parent);
+    }
+    cmd.args([
+        "-m",
+        &model_path.to_string_lossy(),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
+        "-t",
+        &threads,
+        "-bs",
+        "1",
+        "-bo",
+        "1",
+        "-sns",
+    ])
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let health_client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(450))
+        .build()
+        .ok()?;
+    let health_url = format!("http://127.0.0.1:{port}/");
+    let mut ready = false;
+    for _ in 0..32 {
+        if !matches!(child.try_wait(), Ok(None)) {
+            break;
+        }
+        if let Ok(r) = health_client.get(&health_url).send().await {
+            if r.status().is_success() {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    if !ready {
+        let _ = child.kill();
+        return None;
+    }
+
+    *guard = Some(WarmWhisperServer {
+        model_path: model_path.to_path_buf(),
+        port,
+        child,
+    });
+    Some(port)
+}
+
+#[cfg(all(not(feature = "local-whisper"), target_os = "windows"))]
+async fn query_warm_whisper_server(
+    port: u16,
+    wav_bytes: Vec<u8>,
+    lang_hint: Option<&str>,
+    initial_prompt: &str,
+) -> Option<TranscriptionOutput> {
+    let url = format!("http://127.0.0.1:{port}/inference");
+    let file_part = Part::bytes(wav_bytes)
+        .file_name("audio.wav")
+        .mime_str("audio/wav")
+        .ok()?;
+    let mut form = Form::new()
+        .part("file", file_part)
+        .text("temperature", "0.0")
+        .text("response_format", "json");
+    if let Some(lang) = lang_hint {
+        form = form.text("language", lang.to_string());
+    }
+    if !initial_prompt.trim().is_empty() {
+        form = form.text("prompt", initial_prompt.trim().to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(35))
+        .build()
+        .ok()?;
+    let resp = client.post(&url).multipart(form).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let text = json["text"].as_str()?.trim().to_string();
+    let detected = detect_text_language(&text).or_else(|| lang_hint.map(str::to_string));
+    Some(TranscriptionOutput {
+        text,
+        detected_language: detected,
+        provider_used: "Local Whisper (Warm Server)".to_string(),
+    })
 }
 
 #[cfg(all(not(feature = "local-whisper"), not(target_os = "android")))]
@@ -918,6 +1151,18 @@ async fn run_local_whisper(
     _use_gpu: bool,
 ) -> Result<TranscriptionOutput> {
     let wav = encode_wav_16k(samples_16k)?;
+
+    #[cfg(target_os = "windows")]
+    if let Some(models_dir) = model_path.parent() {
+        if let Some(port) = ensure_whisper_server_warm(models_dir, model_path).await {
+            if let Some(out) =
+                query_warm_whisper_server(port, wav.clone(), lang_hint, initial_prompt).await
+            {
+                return Ok(out);
+            }
+        }
+    }
+
     let job_id = uuid::Uuid::new_v4();
     let tmp_wav = std::env::temp_dir().join(format!("local_flow_{job_id}.wav"));
     let out_base = std::env::temp_dir().join(format!("local_flow_{job_id}_out"));
@@ -933,12 +1178,13 @@ async fn run_local_whisper(
         } else {
             "whisper-cli"
         };
+        cli_candidates.push(parent.join("bin").join("whisper").join(bin_name));
         cli_candidates.push(parent.join("bin").join(bin_name));
         cli_candidates.push(parent.join(bin_name));
         #[cfg(target_os = "windows")]
-        if !parent.join("bin").join(bin_name).exists() && !parent.join(bin_name).exists() {
-            if let Some(downloaded) = bootstrap_windows_whisper_cli(parent).await {
-                cli_candidates.insert(0, downloaded);
+        if let Some((_, cli_exe)) = bootstrap_windows_whisper_bins(parent).await {
+            if cli_exe.exists() {
+                cli_candidates.insert(0, cli_exe);
             }
         }
     }
@@ -948,11 +1194,19 @@ async fn run_local_whisper(
         "whisper-cli"
     }));
 
+    let threads = optimal_cpu_threads().to_string();
     let mut args = vec![
         "-m".to_string(),
         model_path.to_string_lossy().to_string(),
         "-f".to_string(),
         tmp_wav.to_string_lossy().to_string(),
+        "-t".to_string(),
+        threads,
+        "-bs".to_string(),
+        "1".to_string(),
+        "-bo".to_string(),
+        "1".to_string(),
+        "-sns".to_string(),
         "-nt".to_string(),
         "-np".to_string(),
         "-otxt".to_string(),
@@ -963,9 +1217,20 @@ async fn run_local_whisper(
         args.push("-l".to_string());
         args.push(l.to_string());
     }
-    if !initial_prompt.is_empty() {
+    // Windows C/C++ CLI `argv` corrupts non-ASCII UTF-8 bytes into CP1252 mojibake; pass ASCII-only on CLI fallback.
+    let cli_prompt: String = if cfg!(windows) {
+        initial_prompt
+            .chars()
+            .filter(|c| c.is_ascii())
+            .collect::<String>()
+            .trim()
+            .to_string()
+    } else {
+        initial_prompt.trim().to_string()
+    };
+    if !cli_prompt.is_empty() {
         args.push("--prompt".to_string());
-        args.push(initial_prompt.to_string());
+        args.push(cli_prompt);
     }
 
     for bin in cli_candidates {
@@ -973,6 +1238,11 @@ async fn run_local_whisper(
             continue;
         }
         let mut cmd = tokio::process::Command::new(&bin);
+        if let Some(parent) = bin.parent() {
+            if parent.is_dir() {
+                cmd.current_dir(parent);
+            }
+        }
         cmd.args(&args);
         #[cfg(target_os = "windows")]
         {
@@ -1131,6 +1401,22 @@ mod tests {
             detect_text_language("আজকের মিটিং খুব ভালো হয়েছে।").as_deref(),
             Some("bn")
         );
+    }
+
+    #[test]
+    fn bilingual_models_present_in_catalog_and_threads_bounded() {
+        let cat = builtin_model_catalog(&std::env::temp_dir());
+        for id in [
+            "bangla-whisper-small-q5",
+            "bangla-whisper-medium-q5",
+            "whisper-medium-q5_0",
+            "qwen3-1.7b-instruct-q4",
+            "gemma-3-4b-it-q4",
+        ] {
+            assert!(cat.iter().any(|m| m.id == id), "missing catalog id {id}");
+        }
+        let threads = optimal_cpu_threads();
+        assert!((2..=10).contains(&threads));
     }
 
     #[test]

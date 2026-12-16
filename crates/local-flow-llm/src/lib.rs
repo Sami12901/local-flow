@@ -57,6 +57,8 @@ pub fn resolve_gguf_model_path(models_dir: &Path, model_id: &str) -> Option<Path
         "qwen2.5-0.5b-instruct-q4" => Some("qwen2.5-0.5b-instruct-q4_k_m.gguf"),
         "qwen2.5-1.5b-instruct-q4" => Some("qwen2.5-1.5b-instruct-q4_k_m.gguf"),
         "qwen2.5-3b-instruct-q4" => Some("qwen2.5-3b-instruct-q4_k_m.gguf"),
+        "qwen3-1.7b-instruct-q4" => Some("Qwen3-1.7B-Q4_K_M.gguf"),
+        "gemma-3-4b-it-q4" => Some("gemma-3-4b-it-Q4_K_M.gguf"),
         "llama3.2-1b-instruct-q4" => Some("Llama-3.2-1B-Instruct-Q4_K_M.gguf"),
         "llama3.2-3b-instruct-q4" => Some("Llama-3.2-3B-Instruct-Q4_K_M.gguf"),
         _ => None,
@@ -89,24 +91,31 @@ pub fn resolve_gguf_model_path(models_dir: &Path, model_id: &str) -> Option<Path
     None
 }
 
-/// Check if the desktop `llama-cli` runtime binary is installed or available on PATH.
+/// Check if the desktop `llama-server` or `llama-cli` runtime binary is installed or on PATH.
 pub fn is_llama_cli_available(models_dir: &Path) -> bool {
-    let exe_name = if cfg!(target_os = "windows") {
-        "llama-cli.exe"
+    let (srv_name, cli_name) = if cfg!(target_os = "windows") {
+        ("llama-server.exe", "llama-cli.exe")
     } else {
-        "llama-cli"
+        ("llama-server", "llama-cli")
     };
-    if models_dir.join("bin").join(exe_name).exists() {
+    if models_dir.join("bin").join("llama").join(srv_name).exists()
+        || models_dir.join("bin").join("llama").join(cli_name).exists()
+        || models_dir.join("bin").join(cli_name).exists()
+    {
         return true;
     }
     #[cfg(not(target_os = "android"))]
-    if let Ok(st) = std::process::Command::new(exe_name)
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-    {
-        return st.success();
+    for candidate in [srv_name, cli_name] {
+        if let Ok(st) = std::process::Command::new(candidate)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            if st.success() {
+                return true;
+            }
+        }
     }
     false
 }
@@ -528,6 +537,39 @@ pub async fn run_transform(
     Ok(out.trim().to_string())
 }
 
+/// Output language preference when generating or regenerating Video/Meeting notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SummaryOutputLang {
+    #[default]
+    Auto,
+    Bengali,
+    English,
+}
+
+impl SummaryOutputLang {
+    pub fn from_str_opt(s: Option<&str>) -> Self {
+        match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("bn") | Some("bengali") | Some("bangla") => Self::Bengali,
+            Some("en") | Some("english") => Self::English,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn prompt_directive(self) -> &'static str {
+        match self {
+            Self::Bengali => {
+                "\nWrite the entire summary (section titles, takeaways, timeline, and action items) in natural, fluent Bengali (বাংলা), keeping technical/product names accurate."
+            }
+            Self::English => {
+                "\nWrite the entire summary (section titles, takeaways, timeline, and action items) in crisp, natural English (accurately translating non-English spoken points where helpful)."
+            }
+            Self::Auto => {
+                "\nWrite the summary in the primary spoken language of the transcript (natural Bengali বাংলা if speakers mostly spoke Bengali, crisp English if English, or clean bilingual notes if mixed)."
+            }
+        }
+    }
+}
+
 /// Summary formatting preset selectable when generating or regenerating Meeting / Video notes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SummaryStyle {
@@ -619,6 +661,26 @@ pub async fn summarize_meeting_with_style(
     user_notes: &str,
     style: SummaryStyle,
 ) -> Result<String> {
+    summarize_meeting_with_options(
+        llm_provider,
+        title,
+        transcript,
+        user_notes,
+        style,
+        SummaryOutputLang::Auto,
+    )
+    .await
+}
+
+/// Generate a structured summary with a preset style and explicit output language (`Auto`, `Bengali`, `English`).
+pub async fn summarize_meeting_with_options(
+    llm_provider: &LlmProviderConfig,
+    title: &str,
+    transcript: &[TranscriptSegment],
+    user_notes: &str,
+    style: SummaryStyle,
+    output_lang: SummaryOutputLang,
+) -> Result<String> {
     if matches!(llm_provider, LlmProviderConfig::DeterministicOnly) {
         return Ok(generate_extractive_summary(
             title, transcript, user_notes, None,
@@ -632,11 +694,18 @@ pub async fn summarize_meeting_with_style(
         ));
     }
 
-    let sys = style.system_instruction();
+    let sys = format!(
+        "{}{}",
+        style.system_instruction(),
+        output_lang.prompt_directive()
+    );
     let single_or_notes = if chunks.len() <= 1 {
         chunks.first().cloned().unwrap_or_default()
     } else {
-        let map_sys = "Extract key points, `[MM:SS]` timestamps, decisions, names, numbers, and action items (`- [ ] ...`) from this transcript section as concise bullets. Preserve facts & original English/Bengali terms.";
+        let map_sys = format!(
+            "Extract key points, `[MM:SS]` timestamps, decisions, names, numbers, and action items (`- [ ] ...`) from this transcript section as concise bullets. Preserve facts & original English/Bengali terms.{}",
+            output_lang.prompt_directive()
+        );
         let mut part_notes = Vec::with_capacity(chunks.len());
         for (idx, chunk) in chunks.iter().take(10).enumerate() {
             let map_prompt = format!(
@@ -645,7 +714,7 @@ pub async fn summarize_meeting_with_style(
                 chunks.len().min(10),
                 chunk
             );
-            match run_llm_prompt(llm_provider, map_sys, &map_prompt).await {
+            match run_llm_prompt(llm_provider, &map_sys, &map_prompt).await {
                 Ok(out) if !out.trim().is_empty() => {
                     part_notes.push(format!("### Section {} Digest\n{}", idx + 1, out.trim()));
                 }
@@ -666,7 +735,7 @@ pub async fn summarize_meeting_with_style(
     let reduce_prompt = format!(
         "Title: {title}\n\nUser Notes:\n{notes_block}\n\nTranscript / Extracted Sections:\n{single_or_notes}"
     );
-    match run_llm_prompt(llm_provider, sys, &reduce_prompt).await {
+    match run_llm_prompt(llm_provider, &sys, &reduce_prompt).await {
         Ok(out) if !out.trim().is_empty() => Ok(out.trim().to_string()),
         Ok(_) => Ok(generate_extractive_summary(
             title,
@@ -1166,6 +1235,215 @@ fn urlencoding_simple(s: &str) -> String {
         .collect()
 }
 
+#[cfg(not(target_os = "android"))]
+fn optimal_llm_threads() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    cores.saturating_sub(1).clamp(4, 10)
+}
+
+#[cfg(not(target_os = "android"))]
+struct LlamaRuntimeBins {
+    bin_dir: PathBuf,
+    server_bin: Option<PathBuf>,
+    completion_bin: Option<PathBuf>,
+    cli_bin: Option<PathBuf>,
+}
+
+#[cfg(not(target_os = "android"))]
+struct WarmLlamaServer {
+    model_path: PathBuf,
+    port: u16,
+    child: std::process::Child,
+}
+
+#[cfg(not(target_os = "android"))]
+impl Drop for WarmLlamaServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+static WARM_LLAMA_SERVER: tokio::sync::OnceCell<tokio::sync::Mutex<Option<WarmLlamaServer>>> =
+    tokio::sync::OnceCell::const_new();
+
+/// Warm up the desktop `llama-server` in RAM with the selected GGUF model.
+pub async fn prewarm_local_llm(models_dir: &Path, model_id: &str) {
+    #[cfg(not(target_os = "android"))]
+    {
+        let Some(model_path) = resolve_gguf_model_path(models_dir, model_id) else {
+            return;
+        };
+        if let Some(bins) = resolve_or_bootstrap_llama_bins(models_dir).await {
+            if let Some(server_bin) = bins.server_bin {
+                let _ = ensure_warm_llama_server(&server_bin, &bins.bin_dir, &model_path).await;
+            }
+        }
+    }
+    #[cfg(target_os = "android")]
+    let _ = (models_dir, model_id);
+}
+
+#[cfg(not(target_os = "android"))]
+async fn ensure_warm_llama_server(
+    server_bin: &Path,
+    bin_dir: &Path,
+    model_path: &Path,
+) -> std::result::Result<u16, String> {
+    let mutex = WARM_LLAMA_SERVER
+        .get_or_init(|| async { tokio::sync::Mutex::new(None) })
+        .await;
+    let mut guard = mutex.lock().await;
+
+    if let Some(existing) = guard.as_mut() {
+        let alive = matches!(existing.child.try_wait(), Ok(None));
+        if alive && existing.model_path == model_path {
+            return Ok(existing.port);
+        }
+    }
+    *guard = None;
+
+    let port = {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("port bind: {e}"))?;
+        listener
+            .local_addr()
+            .map_err(|e| format!("port addr: {e}"))?
+            .port()
+    };
+
+    let threads = optimal_llm_threads().to_string();
+    let mut cmd = std::process::Command::new(server_bin);
+    if bin_dir.is_dir() {
+        cmd.current_dir(bin_dir);
+    }
+    cmd.arg("-m")
+        .arg(model_path)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "-c",
+            "6144",
+            "-t",
+            &threads,
+            "--no-webui",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn llama-server: {e}"))?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let health_url = format!("http://127.0.0.1:{port}/health");
+
+    for _ in 0..200 {
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(format!("llama-server exited early with {st}"));
+        }
+        if let Ok(resp) = client.get(&health_url).send().await {
+            if resp.status().is_success() {
+                *guard = Some(WarmLlamaServer {
+                    model_path: model_path.to_path_buf(),
+                    port,
+                    child,
+                });
+                return Ok(port);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    Err("llama-server health timeout".to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+async fn run_via_warm_llama_server(
+    port: u16,
+    model_id: &str,
+    model_path: &Path,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> std::result::Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+
+    let is_qwen3 = model_id.to_ascii_lowercase().contains("qwen3")
+        || model_path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("qwen3");
+    let sys_content = if is_qwen3 {
+        if system_prompt.trim().is_empty() {
+            "/no_think".to_string()
+        } else {
+            format!("{}\n/no_think", system_prompt.trim())
+        }
+    } else {
+        system_prompt.trim().to_string()
+    };
+
+    let mut messages = Vec::new();
+    if !sys_content.is_empty() {
+        messages.push(serde_json::json!({ "role": "system", "content": sys_content }));
+    }
+    messages.push(serde_json::json!({ "role": "user", "content": user_prompt }));
+
+    let payload = serde_json::json!({
+        "messages": messages,
+        "temperature": 0.25,
+        "max_tokens": 1024,
+        "stream": false
+    });
+
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let resp = client
+        .post(&url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("llama-server request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("llama-server HTTP {code}: {body}"));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("llama-server invalid JSON: {e}"))?;
+    let content = json["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("");
+    let cleaned = strip_think_blocks(content);
+    if cleaned.is_empty() {
+        return Err("llama-server returned empty completion".to_string());
+    }
+    Ok(cleaned)
+}
+
 async fn run_local_llama_cpp(
     model_id: &str,
     system_prompt: &str,
@@ -1190,13 +1468,35 @@ async fn run_local_llama_cpp(
             ))
         })?;
 
-        let bin = resolve_or_bootstrap_llama_cli(&models_dir)
+        let bins = resolve_or_bootstrap_llama_bins(&models_dir)
             .await
             .ok_or_else(|| {
                 LocalFlowError::Llm(
-                    "Could not locate or auto-download local llama-cli runtime. Check network once or configure Ollama/BYOK.".into(),
+                    "Could not locate or auto-download local llama-server/llama-cli runtime. Check network once or configure Ollama/BYOK.".into(),
                 )
             })?;
+
+        if let Some(ref server_bin) = bins.server_bin {
+            if let Ok(port) = ensure_warm_llama_server(server_bin, &bins.bin_dir, &model_path).await
+            {
+                if let Ok(txt) = run_via_warm_llama_server(
+                    port,
+                    model_id,
+                    &model_path,
+                    system_prompt,
+                    user_prompt,
+                )
+                .await
+                {
+                    return Ok(txt);
+                }
+            }
+        }
+
+        let bin = bins
+            .completion_bin
+            .or(bins.cli_bin)
+            .ok_or_else(|| LocalFlowError::Llm("No local llama executable available.".into()))?;
 
         let tmp_prompt =
             std::env::temp_dir().join(format!("local_flow_prompt_{}.txt", uuid::Uuid::new_v4()));
@@ -1207,6 +1507,7 @@ async fn run_local_llama_cpp(
         let sys_arg = system_prompt.trim().to_string();
         let prompt_file_arg = tmp_prompt.clone();
         let model_arg = model_path.clone();
+        let threads = optimal_llm_threads().to_string();
 
         let output = tokio::task::spawn_blocking(move || {
             let mut cmd = std::process::Command::new(&bin);
@@ -1219,6 +1520,8 @@ async fn run_local_llama_cpp(
                 "--no-display-prompt",
                 "-n",
                 "1024",
+                "-t",
+                &threads,
                 "--temp",
                 "0.25",
                 "-c",
@@ -1232,7 +1535,7 @@ async fn run_local_llama_cpp(
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
+                cmd.creation_flags(0x0800_0000);
             }
             cmd.output()
         })
@@ -1263,13 +1566,63 @@ async fn run_local_llama_cpp(
     }
 }
 
+/// Remove `<think>...</think>` chain-of-thought tags (e.g. from Qwen3) while keeping clean output.
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut s = raw.to_string();
+    while let Some(start) = s.find("<think>") {
+        if let Some(end_rel) = s[start..].find("</think>") {
+            let end = start + end_rel + "</think>".len();
+            s.replace_range(start..end, "");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    s.trim()
+        .trim_end_matches("<|im_end|>")
+        .trim_end_matches("<|eot_id|>")
+        .trim_end_matches("<end_of_turn>")
+        .trim()
+        .to_string()
+}
+
 #[cfg_attr(target_os = "android", allow(dead_code))]
 fn clean_llama_cli_output(raw: &str) -> String {
+    let without_think = strip_think_blocks(raw);
     let mut lines: Vec<&str> = Vec::new();
-    for line in raw.lines() {
+    let mut seen_content = false;
+    for line in without_think.lines() {
         let t = line.trim();
-        if t == "> EOF by user" || t == "[end of text]" || t == "<|im_end|>" || t == "<|eot_id|>" {
+        let is_banner_glyph = !t.is_empty()
+            && t.chars().all(|c| {
+                matches!(c, '█' | '▀' | '▄' | '▌' | '▐' | '─' | '│' | '═' | ' ') || c == '░'
+            });
+        if is_banner_glyph
+            || t == "Loading model..."
+            || t.starts_with("build      :")
+            || t.starts_with("model      :")
+            || t.starts_with("modalities :")
+            || t == "available commands:"
+            || t.starts_with("/exit")
+            || t.starts_with("/regen")
+            || t.starts_with("/clear")
+            || t.starts_with("/read")
+            || t.starts_with("[ Prompt:")
+            || t == "Exiting..."
+            || t == "> EOF by user"
+            || t == "[end of text]"
+            || t == "<|im_end|>"
+            || t == "<|eot_id|>"
+            || t == "<end_of_turn>"
+        {
             continue;
+        }
+        // Strip interactive `> <user prompt>` echo line emitted by llama-cli b13265 before the answer
+        if !seen_content && (t == ">" || t.starts_with("> ")) {
+            continue;
+        }
+        if !t.is_empty() {
+            seen_content = true;
         }
         lines.push(line.trim_end());
     }
@@ -1278,32 +1631,45 @@ fn clean_llama_cli_output(raw: &str) -> String {
         .trim()
         .trim_end_matches("<|im_end|>")
         .trim_end_matches("<|eot_id|>")
+        .trim_end_matches("<end_of_turn>")
         .trim_end_matches("> ")
         .trim()
         .to_string()
 }
 
 #[cfg(not(target_os = "android"))]
-async fn resolve_or_bootstrap_llama_cli(models_dir: &Path) -> Option<PathBuf> {
-    let exe_name = if cfg!(target_os = "windows") {
-        "llama-cli.exe"
+async fn resolve_or_bootstrap_llama_bins(models_dir: &Path) -> Option<LlamaRuntimeBins> {
+    let (srv_name, comp_name, cli_name) = if cfg!(target_os = "windows") {
+        ("llama-server.exe", "llama-completion.exe", "llama-cli.exe")
     } else {
-        "llama-cli"
+        ("llama-server", "llama-completion", "llama-cli")
     };
-    let bin_dir = models_dir.join("bin");
-    let local_bin = bin_dir.join(exe_name);
-    if local_bin.exists() {
-        return Some(local_bin);
+    let bin_dir = models_dir.join("bin").join("llama");
+    let srv_path = bin_dir.join(srv_name);
+    let comp_path = bin_dir.join(comp_name);
+    let cli_path = bin_dir.join(cli_name);
+    if srv_path.exists() {
+        return Some(LlamaRuntimeBins {
+            bin_dir,
+            server_bin: Some(srv_path),
+            completion_bin: comp_path.exists().then_some(comp_path),
+            cli_bin: cli_path.exists().then_some(cli_path),
+        });
     }
 
-    if let Ok(st) = std::process::Command::new(exe_name)
+    if let Ok(st) = std::process::Command::new(srv_name)
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
     {
         if st.success() {
-            return Some(PathBuf::from(exe_name));
+            return Some(LlamaRuntimeBins {
+                bin_dir,
+                server_bin: Some(PathBuf::from(srv_name)),
+                completion_bin: Some(PathBuf::from(comp_name)),
+                cli_bin: Some(PathBuf::from(cli_name)),
+            });
         }
     }
 
@@ -1313,8 +1679,13 @@ async fn resolve_or_bootstrap_llama_cli(models_dir: &Path) -> Option<PathBuf> {
         .get_or_init(|| async { tokio::sync::Mutex::new(()) })
         .await;
     let _guard = mutex.lock().await;
-    if local_bin.exists() {
-        return Some(local_bin);
+    if srv_path.exists() {
+        return Some(LlamaRuntimeBins {
+            bin_dir,
+            server_bin: Some(srv_path),
+            completion_bin: comp_path.exists().then_some(comp_path),
+            cli_bin: cli_path.exists().then_some(cli_path),
+        });
     }
 
     tokio::fs::create_dir_all(&bin_dir).await.ok()?;
@@ -1330,37 +1701,40 @@ async fn resolve_or_bootstrap_llama_cli(models_dir: &Path) -> Option<PathBuf> {
         } else {
             "https://github.com/ggml-org/llama.cpp/releases/download/b13265/llama-b13265-bin-win-cpu-x64.zip"
         };
-        let resp = client.get(url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let bytes = resp.bytes().await.ok()?;
-        let bin_dir_clone = bin_dir.clone();
-        let ok = tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
-            let reader = std::io::Cursor::new(bytes);
-            let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
-            for i in 0..archive.len() {
-                let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
-                if file.is_dir() {
-                    continue;
-                }
-                let Some(name) = file.name().rsplit('/').next() else {
-                    continue;
-                };
-                if name.ends_with(".dll") || name == "llama-cli.exe" {
-                    let dst = bin_dir_clone.join(name);
-                    let mut out = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
-                    std::io::copy(&mut file, &mut out).map_err(|e| e.to_string())?;
+        if let Ok(resp) = client.get(url).send().await {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    let bin_dir_clone = bin_dir.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+                            let reader = std::io::Cursor::new(bytes);
+                            let mut archive =
+                                zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
+                            for i in 0..archive.len() {
+                                let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+                                if file.is_dir() {
+                                    continue;
+                                }
+                                let Some(name) = file.name().rsplit('/').next() else {
+                                    continue;
+                                };
+                                if name.ends_with(".dll")
+                                    || name == "llama-server.exe"
+                                    || name == "llama-completion.exe"
+                                    || name == "llama-cli.exe"
+                                {
+                                    let dst = bin_dir_clone.join(name);
+                                    let mut out =
+                                        std::fs::File::create(&dst).map_err(|e| e.to_string())?;
+                                    std::io::copy(&mut file, &mut out)
+                                        .map_err(|e| e.to_string())?;
+                                }
+                            }
+                            Ok(())
+                        })
+                        .await;
                 }
             }
-            Ok(())
-        })
-        .await
-        .ok()?
-        .is_ok();
-
-        if ok && local_bin.exists() {
-            return Some(local_bin);
         }
     }
 
@@ -1371,28 +1745,45 @@ async fn resolve_or_bootstrap_llama_cli(models_dir: &Path) -> Option<PathBuf> {
         } else {
             "https://github.com/ggml-org/llama.cpp/releases/download/b13265/llama-b13265-bin-ubuntu-x64.tar.gz"
         };
-        let resp = client.get(url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let bytes = resp.bytes().await.ok()?;
-        let tgz = std::env::temp_dir().join(format!("llama_cli_{}.tar.gz", uuid::Uuid::new_v4()));
-        tokio::fs::write(&tgz, &bytes).await.ok()?;
-        let status = std::process::Command::new("tar")
-            .args(["-xzf"])
-            .arg(&tgz)
-            .args(["-C"])
-            .arg(&bin_dir)
-            .arg("--strip-components=1")
-            .status()
-            .ok()?;
-        let _ = tokio::fs::remove_file(&tgz).await;
-        if status.success() && local_bin.exists() {
-            return Some(local_bin);
+        if let Ok(resp) = client.get(url).send().await {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    let tgz = std::env::temp_dir()
+                        .join(format!("llama_bin_{}.tar.gz", uuid::Uuid::new_v4()));
+                    if tokio::fs::write(&tgz, &bytes).await.is_ok() {
+                        let _ = std::process::Command::new("tar")
+                            .args(["-xzf"])
+                            .arg(&tgz)
+                            .args(["-C"])
+                            .arg(&bin_dir)
+                            .arg("--strip-components=1")
+                            .status();
+                        let _ = tokio::fs::remove_file(&tgz).await;
+                    }
+                }
+            }
         }
     }
 
-    None
+    // Also accept legacy `models_dir/bin/llama-cli.exe` if offline upgrade failed
+    let legacy_cli = models_dir.join("bin").join(cli_name);
+    let final_srv = srv_path.exists().then_some(srv_path);
+    let final_comp = comp_path.exists().then_some(comp_path);
+    let final_cli = cli_path
+        .exists()
+        .then_some(cli_path)
+        .or_else(|| legacy_cli.exists().then_some(legacy_cli));
+
+    if final_srv.is_some() || final_comp.is_some() || final_cli.is_some() {
+        Some(LlamaRuntimeBins {
+            bin_dir,
+            server_bin: final_srv,
+            completion_bin: final_comp,
+            cli_bin: final_cli,
+        })
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1517,5 +1908,36 @@ mod tests {
         let summary = generate_extractive_summary("বাংলা মিটিং", &bn_segs, "", None);
         assert!(summary.contains("- [ ]"));
         assert!(summary.contains("প্রজেক্ট"));
+    }
+
+    #[test]
+    fn clean_llama_output_and_think_blocks_strip_cli_banners() {
+        let noisy = "Loading model...\n██████████\nbuild      : b13265\nmodel      : qwen3\nmodalities : text\navailable commands:\n  /exit or /q\n> Hello\n<think>internal reasoning\n</think>\n## Overview\nসারাংশ তৈরি হয়েছে।\n[ Prompt: 2.1 t/s ]\nExiting...\n";
+        let cleaned = clean_llama_cli_output(noisy);
+        assert!(cleaned.contains("## Overview"));
+        assert!(cleaned.contains("সারাংশ তৈরি হয়েছে।"));
+        assert!(!cleaned.contains("available commands"));
+        assert!(!cleaned.contains("internal reasoning"));
+        assert!(!cleaned.contains("Exiting..."));
+        assert!(!cleaned.contains("██"));
+    }
+
+    #[test]
+    fn summary_output_lang_parses_and_directs() {
+        assert_eq!(
+            SummaryOutputLang::from_str_opt(Some("bn")),
+            SummaryOutputLang::Bengali
+        );
+        assert_eq!(
+            SummaryOutputLang::from_str_opt(Some("en")),
+            SummaryOutputLang::English
+        );
+        assert_eq!(
+            SummaryOutputLang::from_str_opt(None),
+            SummaryOutputLang::Auto
+        );
+        assert!(SummaryOutputLang::Bengali
+            .prompt_directive()
+            .contains("Bengali (বাংলা)"));
     }
 }

@@ -22,6 +22,7 @@ struct RegenArg {
     id: String,
     profile_id: Option<String>,
     summary_style: Option<String>,
+    summary_language: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -51,6 +52,8 @@ struct StartMeetingArg {
     source: Option<NotetakerCaptureSource>,
     folder_id: Option<String>,
     title: Option<String>,
+    audio_language: Option<String>,
+    summary_language: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -58,6 +61,8 @@ struct ImportMediaPathArg {
     path: String,
     title: Option<String>,
     folder_id: Option<String>,
+    audio_language: Option<String>,
+    summary_language: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +71,8 @@ struct ImportMediaBytesArg {
     bytes: Vec<u8>,
     title: Option<String>,
     folder_id: Option<String>,
+    audio_language: Option<String>,
+    summary_language: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -311,6 +318,8 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
     let (copied_summary, set_copied_summary) = signal(false);
     let (sum_profile_id, set_sum_profile_id) = signal::<String>("default".to_string());
     let (sum_style, set_sum_style) = signal::<String>("balanced".to_string());
+    let (audio_lang, set_audio_lang) = signal::<String>("auto".to_string());
+    let (sum_lang, set_sum_lang) = signal::<String>("auto".to_string());
     let (title_val, set_title_val) = signal(String::new());
     let (notes_val, set_notes_val) = signal(String::new());
     let (last_synced_id, set_last_synced_id) = signal::<Option<String>>(None);
@@ -398,6 +407,8 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                             bytes,
                             title: None,
                             folder_id: cur_folder,
+                            audio_language: Some(audio_lang.get_untracked()),
+                            summary_language: Some(sum_lang.get_untracked()),
                         },
                     )
                     .await
@@ -455,6 +466,17 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                     </p>
                 </div>
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                    <select
+                        class="select"
+                        style="max-width:165px;"
+                        title="Spoken audio language for recording & imported videos"
+                        prop:value=audio_lang
+                        on:change=move |ev| set_audio_lang.set(event_target_value(&ev))
+                    >
+                        <option value="auto">"Audio: Auto / বাংলা+EN"</option>
+                        <option value="bn">"Audio: বাংলা (Bengali)"</option>
+                        <option value="en">"Audio: English"</option>
+                    </select>
                     <div class="segmented" title="Audio source for recording">
                         {[
                             (NotetakerCaptureSource::MicAndSystem, "Mic + Video"),
@@ -508,6 +530,8 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                                 source: Some(src),
                                                 folder_id: cur_folder,
                                                 title: None,
+                                                audio_language: Some(audio_lang.get_untracked()),
+                                                summary_language: Some(sum_lang.get_untracked()),
                                             },
                                         )
                                         .await;
@@ -595,6 +619,8 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                         path,
                                         title: None,
                                         folder_id: cur_folder,
+                                        audio_language: Some(audio_lang.get_untracked()),
+                                        summary_language: Some(sum_lang.get_untracked()),
                                     },
                                 )
                                 .await
@@ -876,6 +902,17 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                     </select>
                                     <select
                                         class="select"
+                                        style="max-width:175px;"
+                                        title="Language of the generated summary"
+                                        prop:value=sum_lang
+                                        on:change=move |ev| set_sum_lang.set(event_target_value(&ev))
+                                    >
+                                        <option value="auto">"Output: Match Audio"</option>
+                                        <option value="bn">"Output: বাংলা (Bengali)"</option>
+                                        <option value="en">"Output: English"</option>
+                                    </select>
+                                    <select
+                                        class="select"
                                         style="max-width:210px;"
                                         prop:value=sum_profile_id
                                         on:change=move |ev| set_sum_profile_id.set(event_target_value(&ev))
@@ -902,11 +939,17 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                             let pid = sum_profile_id.get();
                                             let profile_id = if pid == "default" { None } else { Some(pid) };
                                             let style = Some(sum_style.get());
+                                            let out_lang = Some(sum_lang.get());
                                             set_is_regenerating.set(true);
                                             wasm_bindgen_futures::spawn_local(async move {
                                                 let _ = tauri_bridge::invoke::<_, String>(
                                                     "regenerate_meeting_summary",
-                                                    &RegenArg { id, profile_id, summary_style: style },
+                                                    &RegenArg {
+                                                        id,
+                                                        profile_id,
+                                                        summary_style: style,
+                                                        summary_language: out_lang,
+                                                    },
                                                 ).await;
                                                 set_is_regenerating.set(false);
                                                 refresh();

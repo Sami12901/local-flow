@@ -239,7 +239,18 @@ impl RecordingSession {
                         total_written += mixed.len();
                         let bands = compute_waveform_bands(&mixed, 16);
                         if let Ok(mut lv) = lvl_clone.lock() {
-                            *lv = bands;
+                            if lv.len() == bands.len() {
+                                for (prev, next) in lv.iter_mut().zip(bands.iter()) {
+                                    // Fast attack, smooth decay so the live waveform feels fluid.
+                                    if *next >= *prev {
+                                        *prev = *prev * 0.25 + *next * 0.75;
+                                    } else {
+                                        *prev = *prev * 0.68 + *next * 0.32;
+                                    }
+                                }
+                            } else {
+                                *lv = bands;
+                            }
                         }
                         if let Ok(mut buf) = buf_clone.lock() {
                             buf.append(&mut mixed);
@@ -347,27 +358,73 @@ pub fn downmix_and_resample_16k(interleaved: &[f32], channels: usize, src_rate: 
     out
 }
 
-/// Compute normalized 0.0..=1.0 vertical bar levels for the Flow Bar waveform.
+/// Compute normalized 0.0..=1.0 vertical bar levels for the Flow Bar & Hub waveform.
+///
+/// Uses perceptual sqrt-compression so typical laptop/headset microphones produce clear,
+/// energetic animation without clipping loud speech.
 pub fn compute_waveform_bands(samples: &[f32], bands: usize) -> Vec<f32> {
     if samples.is_empty() || bands == 0 {
-        return vec![0.05; bands];
+        return vec![0.10; bands];
     }
     let chunk = (samples.len() / bands).max(1);
-    let mut out = Vec::with_capacity(bands);
+    let mut raw = Vec::with_capacity(bands);
+    let mid = (bands.saturating_sub(1)) as f32 / 2.0;
     for b in 0..bands {
         let start = b * chunk;
         let end = ((b + 1) * chunk).min(samples.len());
         if start >= samples.len() {
-            out.push(0.08);
+            raw.push(0.10);
             continue;
         }
         let slice = &samples[start..end];
         let rms = (slice.iter().map(|s| s * s).sum::<f32>() / slice.len() as f32).sqrt();
-        // Boost quiet/whispered speech smoothly into visible bar range.
-        let scaled = (rms * 7.5).clamp(0.06, 1.0);
-        out.push(scaled);
+        // Perceptual boost: quiet 0.008 RMS -> ~0.47, normal 0.025 RMS -> ~0.84.
+        let dist = ((b as f32) - mid).abs() / mid.max(1.0);
+        let center_gain = 1.0 - dist * 0.26;
+        let scaled = ((rms * 28.0).sqrt() * center_gain).clamp(0.10, 1.0);
+        raw.push(scaled);
+    }
+    // Gentle 3-tap spatial smoothing so neighboring EQ bars flow organically.
+    let mut out = Vec::with_capacity(bands);
+    for i in 0..bands {
+        let l = i
+            .checked_sub(1)
+            .and_then(|k| raw.get(k))
+            .copied()
+            .unwrap_or(raw[i]);
+        let r = raw.get(i + 1).copied().unwrap_or(raw[i]);
+        out.push((l * 0.2 + raw[i] * 0.6 + r * 0.2).clamp(0.10, 1.0));
     }
     out
+}
+
+/// Strip leading & trailing dead silence from 16 kHz dictation audio while preserving a 160ms margin
+/// so first/last phonemes aren't clipped. Cuts Whisper compute time and prevents silence hallucinations.
+pub fn trim_silence_16k(samples_16k: &[f32]) -> Vec<f32> {
+    if samples_16k.len() <= 16_000 {
+        return samples_16k.to_vec();
+    }
+    let frame = 320; // 20 ms
+    let pad = 2_560; // 160 ms safety margin
+    let mut first_voiced: Option<usize> = None;
+    let mut last_voiced: Option<usize> = None;
+    for (idx, chunk) in samples_16k.chunks(frame).enumerate() {
+        let rms = (chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len() as f32).sqrt();
+        if rms > 0.0045 {
+            if first_voiced.is_none() {
+                first_voiced = Some(idx * frame);
+            }
+            last_voiced = Some((idx * frame + chunk.len()).min(samples_16k.len()));
+        }
+    }
+    match (first_voiced, last_voiced) {
+        (Some(s), Some(e)) if e > s => {
+            let start = s.saturating_sub(pad);
+            let end = (e + pad).min(samples_16k.len());
+            samples_16k[start..end].to_vec()
+        }
+        _ => samples_16k.to_vec(),
+    }
 }
 
 /// Normalize low-volume / whispered speech before ASR while preventing clipping.
@@ -671,5 +728,24 @@ mod tests {
         let decoded = decode_media_bytes_to_mono_16k("clip.wav", &wav).unwrap();
         assert_eq!(decoded.backend, "symphonia-rust");
         assert!(decoded.samples_16k.len() >= 15_900);
+    }
+
+    #[test]
+    fn boosts_quiet_mic_waveform_and_trims_silence() {
+        let quiet_speech = vec![0.01_f32; 1_600];
+        let bands = compute_waveform_bands(&quiet_speech, 16);
+        assert_eq!(bands.len(), 16);
+        assert!(
+            bands[7] > 0.35,
+            "quiet speech should animate visibly: {}",
+            bands[7]
+        );
+
+        let mut clip = vec![0.0_f32; 16_000]; // 1s leading silence
+        clip.extend(vec![0.08_f32; 8_000]); // 0.5s speech
+        clip.extend(vec![0.0_f32; 16_000]); // 1s trailing silence
+        let trimmed = trim_silence_16k(&clip);
+        assert!(trimmed.len() < 16_000);
+        assert!(trimmed.len() >= 8_000);
     }
 }

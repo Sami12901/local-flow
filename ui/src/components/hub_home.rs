@@ -162,13 +162,24 @@ pub fn HubHomeView(
                     <div style="display:flex;align-items:center;gap:12px;min-width:0;">
                         <span class="live-dot"></span>
                         <div class="voice-eq-bars" aria-hidden="true">
-                            {move || {
-                                let levels = state.get().audio_levels;
-                                levels.into_iter().take(12).map(|lv| {
-                                    let h = (lv.clamp(0.08, 1.0) * 24.0).round() as i32;
-                                    view! { <span class="voice-eq-bar" style=format!("height:{h}px;")></span> }
-                                }).collect_view()
-                            }}
+                            {(0..12).map(|idx| {
+                                view! {
+                                    <span
+                                        class="voice-eq-bar"
+                                        style=move || {
+                                            let lv = state
+                                                .get()
+                                                .audio_levels
+                                                .get(idx)
+                                                .copied()
+                                                .unwrap_or(0.12)
+                                                .clamp(0.08, 1.0);
+                                            let h = (lv * 26.0).round() as i32;
+                                            format!("height:{h}px;")
+                                        }
+                                    ></span>
+                                }
+                            }).collect_view()}
                         </div>
                         <span style="font-weight:600;font-size:0.9rem;">
                             {move || match state.get().dictation_phase {

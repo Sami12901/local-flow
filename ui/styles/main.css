@@ -115,6 +115,19 @@ html.overlay-html {
   animation-duration: 0.01ms !important;
   transition-duration: 0.01ms !important;
 }
+/* Live microphone telemetry, equalizer bars, & active spinners stay responsive even in Reduce Motion */
+.reduce-motion .voice-eq-bar,
+.reduce-motion .live-dot,
+.reduce-motion .live-dot::after,
+.reduce-motion .mobile-speak-orb.is-live,
+.reduce-motion .mobile-speak-orb.is-live::before,
+.reduce-motion .mobile-speak-orb.is-live::after {
+  animation-duration: initial !important;
+  transition-duration: 70ms !important;
+}
+.reduce-motion .spin-ring {
+  animation-duration: 0.8s !important;
+}
 
 /* Typography */
 .display-title {
@@ -612,6 +625,12 @@ html.overlay-html {
 .mobile-speak-orb.is-live {
   border-color: #ef4444;
   box-shadow: 0 8px 24px rgba(239, 68, 68, 0.35), 0 0 0 10px rgba(239, 68, 68, 0.16);
+  animation: orbPulse 1.3s ease-in-out infinite;
+}
+
+@keyframes orbPulse {
+  0%, 100% { box-shadow: 0 8px 24px rgba(239, 68, 68, 0.35), 0 0 0 6px rgba(239, 68, 68, 0.22); }
+  50% { box-shadow: 0 10px 28px rgba(239, 68, 68, 0.45), 0 0 0 14px rgba(239, 68, 68, 0.08); }
 }
 
 .mobile-speak-orb.is-busy {
@@ -632,13 +651,14 @@ html.overlay-html {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  height: 26px;
+  height: 28px;
 }
 
 .voice-eq-bar {
   width: 3px;
   min-height: 4px;
   border-radius: 99px;
+  transition: height 65ms linear;
   background: linear-gradient(180deg, var(--accent-lilac), var(--accent-teal));
   transition: height 0.08s ease;
 }

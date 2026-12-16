@@ -197,9 +197,14 @@ body.overlay-body {
   background: rgba(232, 213, 255, 0.72);
 }
 
-.idle-bars span:nth-child(1) { height: 7px; }
-.idle-bars span:nth-child(2) { height: 12px; }
-.idle-bars span:nth-child(3) { height: 9px; }
+.idle-bars span:nth-child(1) { height: 7px; animation: idleBreathe 2.1s ease-in-out infinite 0s; }
+.idle-bars span:nth-child(2) { height: 12px; animation: idleBreathe 2.1s ease-in-out infinite 0.25s; }
+.idle-bars span:nth-child(3) { height: 9px; animation: idleBreathe 2.1s ease-in-out infinite 0.5s; }
+
+@keyframes idleBreathe {
+  0%, 100% { transform: scaleY(0.75); opacity: 0.68; }
+  50% { transform: scaleY(1.18); opacity: 1; }
+}
 
 .flow-bar.is-live {
   padding-left: 10px;
@@ -376,8 +381,7 @@ body.overlay-body {
 
 @media (prefers-reduced-motion: reduce) {
   .flow-bar,
-  .live-dot,
-  .flow-bar-spin {
+  .idle-bars span {
     animation: none !important;
   }
 }

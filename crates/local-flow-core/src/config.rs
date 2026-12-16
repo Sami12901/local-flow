@@ -504,12 +504,28 @@ impl UserPrefs {
 pub fn default_ai_profiles() -> Vec<AiModelProfile> {
     vec![
         AiModelProfile {
+            id: "local-qwen3-1.7b".to_string(),
+            name: "Local Qwen3 1.7B (Bilingual EN/বাংলা)".to_string(),
+            provider: LlmProviderConfig::LocalLlamaCpp {
+                model_id: "qwen3-1.7b-instruct-q4".to_string(),
+            },
+            role: AiProfileRole::General,
+        },
+        AiModelProfile {
+            id: "local-gemma3-4b".to_string(),
+            name: "Local Gemma 3 4B (Pro EN/বাংলা)".to_string(),
+            provider: LlmProviderConfig::LocalLlamaCpp {
+                model_id: "gemma-3-4b-it-q4".to_string(),
+            },
+            role: AiProfileRole::Summarizer,
+        },
+        AiModelProfile {
             id: "local-qwen-1.5b".to_string(),
             name: "Local Qwen 2.5 1.5B (GGUF Offline)".to_string(),
             provider: LlmProviderConfig::LocalLlamaCpp {
                 model_id: "qwen2.5-1.5b-instruct-q4".to_string(),
             },
-            role: AiProfileRole::General,
+            role: AiProfileRole::FastTransform,
         },
         AiModelProfile {
             id: "local-qwen-3b".to_string(),

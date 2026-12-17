@@ -2357,3 +2357,137 @@ code {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Cinema Release Video Showcase (#showcase) */
+.showcase-shell {
+  max-width: 1020px;
+  margin: 0 auto;
+  background: var(--bg-card);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 26px;
+  overflow: hidden;
+  box-shadow: 0 32px 72px -28px rgba(20, 22, 18, 0.28), 0 0 0 1px rgba(232, 213, 255, 0.16);
+}
+
+.showcase-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  background: var(--bg-soft);
+  border-bottom: 1px solid var(--border);
+}
+
+.showcase-meta {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.showcase-top-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.showcase-video-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #fdfbf2;
+  overflow: hidden;
+}
+
+.showcase-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  cursor: pointer;
+}
+
+.showcase-progress {
+  position: relative;
+  width: 100%;
+  height: 5px;
+  background: var(--bg-stone);
+  cursor: pointer;
+}
+
+.showcase-progress-fill {
+  width: 0%;
+  height: 100%;
+  background: linear-gradient(90deg, var(--teal), #34a884, var(--lilac));
+  transition: width 0.12s linear;
+}
+
+.showcase-chapters {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px 16px;
+  background: var(--bg-soft);
+  border-top: 1px solid var(--border);
+}
+
+.chapter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--ink-muted);
+  font-family: var(--font-ui);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.14s ease, background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+}
+
+.chapter-pill:hover {
+  transform: translateY(-1px);
+  color: var(--ink);
+  border-color: var(--border-strong);
+}
+
+.chapter-pill.active {
+  background: var(--teal);
+  color: #fdfbf2;
+  border-color: var(--teal);
+}
+
+.chapter-time {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.chapter-pill.active .chapter-time {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fdfbf2;
+}
+
+@media (max-width: 640px) {
+  .showcase-meta {
+    display: none;
+  }
+  .showcase-chapters {
+    justify-content: flex-start;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding: 12px;
+  }
+  .chapter-pill {
+    flex-shrink: 0;
+  }
+}

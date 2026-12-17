@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Live dictation lifecycle state mirrored across Hub, Flow Bar, and Mobile Bubble.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -70,6 +71,8 @@ pub struct HistoryItem {
     pub is_archived: bool,
     pub has_audio_blob: bool,
     pub feedback: Option<String>,
+    #[serde(default)]
+    pub translated_text: Option<String>,
 }
 
 /// Entry in `dictionary` table (supports both Vocabulary entries and Snippets).
@@ -184,6 +187,12 @@ pub struct TodoItem {
     pub sort_order: i32,
     pub created_at: DateTime<Utc>,
     pub modified_at: DateTime<Utc>,
+    #[serde(default)]
+    pub due_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub remind_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub fired_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +252,51 @@ pub enum ModelKind {
     AsrWhisper,
     VadSilero,
     LlmGguf,
+    Embedding,
+}
+
+/// Chunk stored in the Personal Knowledge Base (`kb_chunks` + `kb_fts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbChunk {
+    pub id: String,
+    pub source_type: String,
+    pub source_id: String,
+    #[serde(default)]
+    pub source_title: String,
+    pub chunk_index: i32,
+    pub chunk_text: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub is_deleted: bool,
+}
+
+/// Ranked result returned by Personal Knowledge Base hybrid (FTS5 + Cosine) retrieval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KbSearchResult {
+    pub chunk_id: String,
+    pub source_type: String,
+    pub source_id: String,
+    pub source_title: String,
+    pub snippet: String,
+    pub created_at: String,
+    pub score: f32,
+}
+
+/// Summary statistics shown in Settings -> Knowledge Base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct KbStats {
+    pub total_chunks: usize,
+    pub embedded_chunks: usize,
+    pub index_bytes: u64,
+    pub embedding_model_ready: bool,
+}
+
+/// Response returned by Ask Anything (`This meeting` or `Everything` RAG scope).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AskNotetakerResponse {
+    pub answer: String,
+    #[serde(default)]
+    pub citations: Vec<KbSearchResult>,
 }
 
 /// Live download status for the currently active offline model transfer.
@@ -265,6 +319,49 @@ pub struct AndroidPermissionStatus {
     pub overlay: bool,
 }
 
+/// Post-dictation refinement bar state displayed temporarily under the Flow Bar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LastDictation {
+    pub history_id: String,
+    pub original: String,
+    pub current: String,
+    #[serde(default)]
+    pub previous: Option<String>,
+    #[serde(default)]
+    pub active_chip: Option<String>,
+    #[serde(default)]
+    pub can_undo: bool,
+    pub chips_hidden_until: i64,
+}
+
+/// Lock-free monotonic generation counter ensuring stale in-flight action chip requests are discarded.
+#[derive(Debug, Default)]
+pub struct ChipGenerationTracker {
+    gen: AtomicU64,
+}
+
+impl ChipGenerationTracker {
+    pub fn new() -> Self {
+        Self {
+            gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Issue a new ticket, invalidating all earlier in-flight chip tasks.
+    pub fn next_ticket(&self) -> u64 {
+        self.gen.fetch_add(1, Ordering::SeqCst).saturating_add(1)
+    }
+
+    /// Cancel any in-flight chip task (e.g. on Undo, Dismiss, or new dictation).
+    pub fn invalidate(&self) {
+        self.gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn is_current(&self, ticket: u64) -> bool {
+        self.gen.load(Ordering::SeqCst) == ticket
+    }
+}
+
 /// Shared multi-window reactive state broadcast from Tauri host to all WebViews.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SharedAppState {
@@ -281,4 +378,31 @@ pub struct SharedAppState {
     pub active_download: Option<ModelDownloadProgress>,
     #[serde(default)]
     pub active_model_ready: bool,
+    #[serde(default)]
+    pub is_translating: bool,
+    #[serde(default)]
+    pub flow_bar_notice: Option<String>,
+    #[serde(default)]
+    pub last_dictation: Option<LastDictation>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChipGenerationTracker;
+
+    #[test]
+    fn generation_tracker_discards_superseded_and_undone_tickets() {
+        let tracker = ChipGenerationTracker::new();
+        let t1 = tracker.next_ticket();
+        assert!(tracker.is_current(t1));
+
+        // Rapid double-click: second click issues t2, invalidating t1 immediately
+        let t2 = tracker.next_ticket();
+        assert!(!tracker.is_current(t1));
+        assert!(tracker.is_current(t2));
+
+        // Clicking Undo / Dismiss invalidates t2 as well
+        tracker.invalidate();
+        assert!(!tracker.is_current(t2));
+    }
 }

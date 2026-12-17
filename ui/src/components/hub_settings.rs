@@ -2,9 +2,10 @@ use crate::components::hub_models::ModelManager;
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{
-    default_shortcuts, AiModelProfile, AiProfileRole, AndroidPermissionStatus, AsrProviderConfig,
-    DockEdge, LlmProviderConfig, LocalDataPolicy, SharedAppState, ShortcutAction, ShortcutEntry,
-    ThemeMode, UserPrefs,
+    default_action_chips, default_shortcuts, AiModelProfile, AiProfileRole,
+    AndroidPermissionStatus, AsrProviderConfig, DockEdge, KbStats, LlmProviderConfig,
+    LocalDataPolicy, SharedAppState, ShortcutAction, ShortcutEntry, ThemeMode,
+    TranslationDirection, UserPrefs,
 };
 use serde::Serialize;
 
@@ -43,6 +44,11 @@ struct AndroidBubbleArg {
     enabled: bool,
 }
 
+#[derive(Serialize)]
+struct DlModelArg {
+    model_id: String,
+}
+
 fn describe_llm(p: &LlmProviderConfig) -> String {
     match p {
         LlmProviderConfig::DeterministicOnly => "Offline Extractive & Deterministic".to_string(),
@@ -70,6 +76,7 @@ fn action_title(action: ShortcutAction) -> &'static str {
         ShortcutAction::Polish => "Transform: Polish Selected",
         ShortcutAction::PolishPrompt1 => "Transform: Prompt Engineer",
         ShortcutAction::ViewDiff => "Open Hub / Recent Activity",
+        ShortcutAction::ToggleTranslation => "Toggle Live Translate (বাংলা ⇄ EN)",
     }
 }
 
@@ -232,6 +239,18 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
         });
     };
 
+    let (kb_stats, set_kb_stats) = signal::<Option<KbStats>>(None);
+    let refresh_kb_stats = move || {
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(st) = tauri_bridge::invoke_empty::<KbStats>("get_kb_stats").await {
+                set_kb_stats.set(Some(st));
+            }
+        });
+    };
+    Effect::new(move |_| {
+        refresh_kb_stats();
+    });
+
     let save_prefs = move |prefs: UserPrefs| {
         wasm_bindgen_futures::spawn_local(async move {
             let _ = tauri_bridge::invoke::<_, ()>("update_prefs", &UpdatePrefsArg { prefs }).await;
@@ -270,6 +289,7 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 {[
                     ("general", "General"),
                     ("models", "AI Engines & Models"),
+                    ("kb", "Knowledge Base"),
                     ("system", "System & Flow Bar"),
                     ("vibe", "Vibe Coding"),
                     ("notetaker", "Notetaker"),
@@ -381,6 +401,113 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                             />
                             <div style="font-size:0.77rem;color:var(--ink-muted);margin-top:5px;">
                                 "Tip: For clearest বাংলা + English mixed dictation, download Whisper Small (190 MB) or Large v3 Turbo in Models, or select 'বাংলা (Bengali)' when speaking pure Bangla."
+                            </div>
+                        </div>
+
+                        <div class="card-stone" style="display:flex;flex-direction:column;gap:10px;padding:12px;">
+                            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                                <div>
+                                    <div class="stat-label">"Live Translate Dictation (বাংলা ⇄ English) & বাংলা শুদ্ধি"</div>
+                                    <div style="font-size:0.78rem;color:var(--ink-muted);margin-top:2px;">
+                                        "100% offline via local Qwen3 / Gemma 3 AI (or Ollama / BYOK)."
+                                    </div>
+                                </div>
+                                <div class="segmented">
+                                    {[
+                                        (TranslationDirection::Auto, "Auto"),
+                                        (TranslationDirection::BnToEn, "বাংলা → EN"),
+                                        (TranslationDirection::EnToBn, "EN → বাংলা"),
+                                    ].into_iter().map(|(dir, lbl)| view! {
+                                        <button
+                                            class=move || if state.get().prefs.translation_direction == dir { "seg-btn active" } else { "seg-btn" }
+                                            on:click=move |_| {
+                                                let mut p = state.get().prefs;
+                                                p.translation_direction = dir;
+                                                save_prefs(p);
+                                            }
+                                        >{lbl}</button>
+                                    }).collect_view()}
+                                </div>
+                            </div>
+
+                            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                                <input
+                                    type="checkbox"
+                                    prop:checked=move || state.get().prefs.translation_enabled
+                                    on:change=move |ev| {
+                                        let mut p = state.get().prefs;
+                                        p.translation_enabled = event_target_checked(&ev);
+                                        save_prefs(p);
+                                    }
+                                />
+                                "Enable Live Translate (বাংলা ⇄ English) after dictation"
+                            </label>
+
+                            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                                <input
+                                    type="checkbox"
+                                    prop:checked=move || state.get().prefs.translate_before_paste
+                                    on:change=move |ev| {
+                                        let mut p = state.get().prefs;
+                                        p.translate_before_paste = event_target_checked(&ev);
+                                        save_prefs(p);
+                                    }
+                                />
+                                "Translate before pasting (Off = paste original instantly, translate in background)"
+                            </label>
+
+                            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                                <input
+                                    type="checkbox"
+                                    prop:checked=move || state.get().prefs.proofread_bn_auto
+                                    on:change=move |ev| {
+                                        let mut p = state.get().prefs;
+                                        p.proofread_bn_auto = event_target_checked(&ev);
+                                        save_prefs(p);
+                                    }
+                                />
+                                "Auto-proofread বাংলা spelling & grammar (বাংলা শুদ্ধি)"
+                            </label>
+                        </div>
+
+                        <div class="card-stone" style="display:flex;flex-direction:column;gap:8px;padding:12px;">
+                            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600;">
+                                <input
+                                    type="checkbox"
+                                    prop:checked=move || state.get().prefs.action_chips_enabled
+                                    on:change=move |ev| {
+                                        let mut p = state.get().prefs;
+                                        p.action_chips_enabled = event_target_checked(&ev);
+                                        save_prefs(p);
+                                    }
+                                />
+                                "Show Post-Dictation Action Chips under Flow Bar (8s, Desktop)"
+                            </label>
+                            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                                {default_action_chips().into_iter().map(|chip| {
+                                    let chip_lbl = chip.clone();
+                                    let chip_chk = chip.clone();
+                                    view! {
+                                        <button
+                                            class=move || {
+                                                if state.get().prefs.action_chips.iter().any(|c| c == &chip_chk) {
+                                                    "seg-btn active"
+                                                } else {
+                                                    "seg-btn"
+                                                }
+                                            }
+                                            on:click=move |_| {
+                                                let mut p = state.get().prefs;
+                                                if let Some(pos) = p.action_chips.iter().position(|c| c == &chip) {
+                                                    p.action_chips.remove(pos);
+                                                } else {
+                                                    p.action_chips.push(chip.clone());
+                                                }
+                                                save_prefs(p);
+                                            }
+                                        >{chip_lbl}</button>
+                                    }
+                                }).collect_view()}
                             </div>
                         </div>
 
@@ -751,6 +878,8 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                 {move || match ai_kind.get().as_str() {
                                     "local_gguf" => view! {
                                         <select class="select" prop:value=ai_local_model_id on:change=move |e| set_ai_local_model_id.set(event_target_value(&e))>
+                                            <option value="qwen3-1.7b-instruct-q4">"Qwen3 1.7B Instruct (1.05 GB · বাংলা + EN)"</option>
+                                            <option value="gemma-3-4b-it-q4">"Gemma 3 4B Instruct (2.37 GB · Strong বাংলা + EN)"</option>
                                             <option value="qwen2.5-0.5b-instruct-q4">"Qwen 2.5 0.5B Instruct (469 MB · Fast)"</option>
                                             <option value="qwen2.5-1.5b-instruct-q4">"Qwen 2.5 1.5B Instruct (986 MB · Balanced)"</option>
                                             <option value="llama3.2-1b-instruct-q4">"Llama 3.2 1B Instruct (770 MB)"</option>
@@ -900,6 +1029,84 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                     </div>
                 }.into_any(),
 
+                "kb" => view! {
+                    <div class="card" style="display:flex;flex-direction:column;gap:14px;">
+                        <div>
+                            <div style="font-weight:600;font-size:1.02rem;">"Personal Knowledge Base (Offline RAG + Semantic Search)"</div>
+                            <div style="font-size:0.84rem;color:var(--ink-muted);margin-top:2px;">
+                                "Indexes all dictations, Scratchpad notes, and meetings locally in SQLite FTS5 + Multilingual E5 Small embeddings (100% offline)."
+                            </div>
+                        </div>
+                        {move || {
+                            let st = kb_stats.get().unwrap_or_default();
+                            let kb_size = st.index_bytes / 1024;
+                            view! {
+                                <div class="grid-3">
+                                    <div class="card-stone">
+                                        <div class="stat-label">"Indexed Chunks"</div>
+                                        <div class="stat-value" style="font-size:1.4rem;">{st.total_chunks}</div>
+                                    </div>
+                                    <div class="card-stone">
+                                        <div class="stat-label">"Semantic Vectors"</div>
+                                        <div class="stat-value" style="font-size:1.4rem;">{st.embedded_chunks}</div>
+                                    </div>
+                                    <div class="card-stone">
+                                        <div class="stat-label">"Index Size"</div>
+                                        <div class="stat-value" style="font-size:1.4rem;">{format!("{kb_size} KB")}</div>
+                                    </div>
+                                </div>
+                                <div class="history-row" style="padding:10px 14px;align-items:center;flex-wrap:wrap;gap:10px;">
+                                    <div style="flex:1;">
+                                        <div style="font-weight:600;font-size:0.92rem;">"Multilingual E5 Small (126 MB · বাংলা + EN)"</div>
+                                        <div style="font-size:0.8rem;color:var(--ink-muted);">
+                                            {if st.embedding_model_ready {
+                                                "Ready ✓ — Hybrid FTS5 + semantic vector search active."
+                                            } else {
+                                                "Optional: FTS5 keyword search works immediately; download E5 (126 MB) for meaning-based RAG."
+                                            }}
+                                        </div>
+                                    </div>
+                                    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                                        <Show when=move || !st.embedding_model_ready>
+                                            <button
+                                                class="btn btn-sm btn-lilac"
+                                                on:click=move |_| {
+                                                    set_download_status.set(Some("Downloading Multilingual E5 Small (126 MB)…".into()));
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        match tauri_bridge::invoke::<_, String>(
+                                                            "download_model",
+                                                            &DlModelArg { model_id: "multilingual-e5-small-q8".into() },
+                                                        ).await {
+                                                            Ok(msg) => set_download_status.set(Some(msg)),
+                                                            Err(e) => set_download_status.set(Some(format!("Error: {e}"))),
+                                                        }
+                                                        refresh_kb_stats();
+                                                    });
+                                                }
+                                            >"Download E5 Model"</button>
+                                        </Show>
+                                        <button
+                                            class="btn btn-sm btn-teal"
+                                            on:click=move |_| {
+                                                set_download_status.set(Some("Rebuilding Knowledge Base index…".into()));
+                                                wasm_bindgen_futures::spawn_local(async move {
+                                                    match tauri_bridge::invoke_empty::<KbStats>("rebuild_kb_index").await {
+                                                        Ok(st) => {
+                                                            set_kb_stats.set(Some(st.clone()));
+                                                            set_download_status.set(Some(format!("Rebuilt KB index ({} chunks) ✓", st.total_chunks)));
+                                                        }
+                                                        Err(e) => set_download_status.set(Some(e)),
+                                                    }
+                                                });
+                                            }
+                                        >"Rebuild Index"</button>
+                                    </div>
+                                </div>
+                            }
+                        }}
+                    </div>
+                }.into_any(),
+
                 "system" => view! {
                     <div class="card" style="display:flex;flex-direction:column;gap:12px;">
                         <label style="display:flex;align-items:center;gap:8px;">
@@ -913,6 +1120,10 @@ pub fn HubSettingsView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         <label style="display:flex;align-items:center;gap:8px;">
                             <input type="checkbox" prop:checked=move || state.get().prefs.command_mode_enabled on:change=move |e| { let mut p = state.get().prefs; p.command_mode_enabled = event_target_checked(&e); save_prefs(p); } />
                             "Enable Experimental Command Mode (Ctrl+Alt+Win)"
+                        </label>
+                        <label style="display:flex;align-items:center;gap:8px;">
+                            <input type="checkbox" prop:checked=move || state.get().prefs.notifications.reminders on:change=move |e| { let mut p = state.get().prefs; p.notifications.reminders = event_target_checked(&e); save_prefs(p); } />
+                            "Enable Desktop Action Item Reminder Notifications"
                         </label>
                         <div>
                             <div class="stat-label">"Flow Bar Edge Dock"</div>

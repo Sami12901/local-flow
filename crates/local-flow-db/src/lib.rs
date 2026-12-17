@@ -1,8 +1,9 @@
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use local_flow_core::{
-    DictionaryEntry, FolderItem, HeatmapDay, HistoryItem, LocalDataPolicy, LocalFlowError,
-    MeetingItem, NoteImageMeta, NoteItem, NoteVersion, NotetakerChatMessage, NotificationItem,
-    Result, TodoItem, TranscriptSegment, UsageStats, UserPrefs,
+    DictionaryEntry, FolderItem, HeatmapDay, HistoryItem, KbChunk, KbSearchResult, KbStats,
+    LocalDataPolicy, LocalFlowError, MeetingItem, NoteImageMeta, NoteItem, NoteVersion,
+    NotetakerChatMessage, NotificationItem, Result, TodoItem, TranscriptSegment, UsageStats,
+    UserPrefs,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -12,6 +13,9 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
+const MIGRATION_0002: &str = include_str!("../migrations/0002_history_translation.sql");
+const MIGRATION_0003: &str = include_str!("../migrations/0003_knowledge_base.sql");
+const MIGRATION_0004: &str = include_str!("../migrations/0004_todo_reminders.sql");
 
 /// Thread-safe SQLite database handle with WAL enabled.
 pub struct Database {
@@ -65,6 +69,101 @@ impl Database {
             )
             .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
         }
+
+        let applied_v2: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 2",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        if applied_v2.is_none() {
+            let mut has_col = false;
+            let mut pragma = conn
+                .prepare("PRAGMA table_info(history)")
+                .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+            let cols = pragma
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+            for c in cols.flatten() {
+                if c == "translated_text" {
+                    has_col = true;
+                    break;
+                }
+            }
+            if !has_col {
+                conn.execute_batch(MIGRATION_0002)
+                    .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+            }
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        }
+
+        let applied_v3: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 3",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        if applied_v3.is_none() {
+            conn.execute_batch(MIGRATION_0003)
+                .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        }
+
+        let applied_v4: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 4",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        if applied_v4.is_none() {
+            let mut existing_cols = HashSet::new();
+            let mut pragma = conn
+                .prepare("PRAGMA table_info(todos)")
+                .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+            let cols = pragma
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+            for c in cols.flatten() {
+                existing_cols.insert(c);
+            }
+            if !existing_cols.contains("due_at")
+                && !existing_cols.contains("remind_at")
+                && !existing_cols.contains("fired_at")
+            {
+                conn.execute_batch(MIGRATION_0004)
+                    .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+            } else {
+                for (col, sql) in [
+                    ("due_at", "ALTER TABLE todos ADD COLUMN due_at TEXT;"),
+                    ("remind_at", "ALTER TABLE todos ADD COLUMN remind_at TEXT;"),
+                    ("fired_at", "ALTER TABLE todos ADD COLUMN fired_at TEXT;"),
+                ] {
+                    if !existing_cols.contains(col) {
+                        conn.execute_batch(sql)
+                            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+                    }
+                }
+            }
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -82,12 +181,12 @@ impl Database {
                 transcript_entity_id, asr_text, formatted_text, edited_text, tone_matched_text,
                 timestamp, audio_opus, duration, speech_duration, num_words, app, url, platform,
                 e2e_latency, language, detected_language, transcript_command, has_reverted_ai,
-                num_words_corrected, num_dictionary_replacements, is_archived, feedback
+                num_words_corrected, num_dictionary_replacements, is_archived, feedback, translated_text
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22
+                ?19, ?20, ?21, ?22, ?23
             )",
             params![
                 item.transcript_entity_id,
@@ -112,6 +211,7 @@ impl Database {
                 item.num_dictionary_replacements,
                 item.is_archived as i32,
                 item.feedback,
+                item.translated_text,
             ],
         )
         .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
@@ -129,7 +229,7 @@ impl Database {
                         timestamp, duration, speech_duration, num_words, app, url, platform,
                         e2e_latency, language, detected_language, transcript_command, has_reverted_ai,
                         num_words_corrected, num_dictionary_replacements, is_archived,
-                        audio_opus IS NOT NULL AS has_audio, feedback
+                        audio_opus IS NOT NULL AS has_audio, feedback, translated_text
                  FROM history
                  WHERE is_archived = 0
                  ORDER BY timestamp DESC
@@ -166,6 +266,7 @@ impl Database {
                     is_archived: row.get::<_, i32>(19)? != 0,
                     has_audio_blob: row.get::<_, i32>(20)? != 0,
                     feedback: row.get(21)?,
+                    translated_text: row.get(22)?,
                 })
             })
             .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
@@ -206,6 +307,19 @@ impl Database {
         }
         let items = self.list_history(200, 0)?;
         Ok(items.into_iter().find(|h| h.transcript_entity_id == id))
+    }
+
+    pub fn update_history_translation(&self, id: &str, translated_text: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        conn.execute(
+            "UPDATE history SET translated_text = ?2 WHERE transcript_entity_id = ?1",
+            params![id, translated_text],
+        )
+        .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     pub fn delete_history_item(&self, id: &str) -> Result<()> {
@@ -843,13 +957,16 @@ impl Database {
             .lock()
             .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
         conn.execute(
-            "INSERT INTO todos (id, meeting_id, title, status, sort_order, created_at, modified_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO todos (id, meeting_id, title, status, sort_order, created_at, modified_at, due_at, remind_at, fired_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                title = excluded.title,
                status = excluded.status,
                sort_order = excluded.sort_order,
-               modified_at = excluded.modified_at",
+               modified_at = excluded.modified_at,
+               due_at = COALESCE(excluded.due_at, todos.due_at),
+               remind_at = COALESCE(excluded.remind_at, todos.remind_at),
+               fired_at = COALESCE(excluded.fired_at, todos.fired_at)",
             params![
                 todo.id,
                 todo.meeting_id,
@@ -858,6 +975,9 @@ impl Database {
                 todo.sort_order,
                 todo.created_at.to_rfc3339(),
                 todo.modified_at.to_rfc3339(),
+                todo.due_at.map(|d| d.to_rfc3339()),
+                todo.remind_at.map(|d| d.to_rfc3339()),
+                todo.fired_at.map(|d| d.to_rfc3339()),
             ],
         )
         .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
@@ -871,10 +991,10 @@ impl Database {
             .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
         let mut out = Vec::new();
         let sql = if meeting_id.is_some() {
-            "SELECT id, meeting_id, title, status, sort_order, created_at, modified_at
+            "SELECT id, meeting_id, title, status, sort_order, created_at, modified_at, due_at, remind_at, fired_at
              FROM todos WHERE meeting_id = ?1 ORDER BY sort_order ASC, created_at DESC"
         } else {
-            "SELECT id, meeting_id, title, status, sort_order, created_at, modified_at
+            "SELECT id, meeting_id, title, status, sort_order, created_at, modified_at, due_at, remind_at, fired_at
              FROM todos ORDER BY sort_order ASC, created_at DESC"
         };
         let mut stmt = conn
@@ -886,6 +1006,10 @@ impl Database {
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now())
             };
+            let parse_opt_dt = |opt: Option<String>| {
+                opt.and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+            };
             Ok(TodoItem {
                 id: row.get(0)?,
                 meeting_id: row.get(1)?,
@@ -894,6 +1018,9 @@ impl Database {
                 sort_order: row.get(4)?,
                 created_at: parse_dt(row.get(5)?),
                 modified_at: parse_dt(row.get(6)?),
+                due_at: parse_opt_dt(row.get(7)?),
+                remind_at: parse_opt_dt(row.get(8)?),
+                fired_at: parse_opt_dt(row.get(9)?),
             })
         };
         if let Some(mid) = meeting_id {
@@ -937,6 +1064,650 @@ impl Database {
         conn.execute("DELETE FROM todos WHERE id = ?1", params![id])
             .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    /// Update `due_at` and/or `remind_at` on a task; resets `fired_at` so a new reminder time fires once cleanly.
+    pub fn update_todo_schedule(
+        &self,
+        id: &str,
+        due_at: Option<DateTime<Utc>>,
+        remind_at: Option<DateTime<Utc>>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        conn.execute(
+            "UPDATE todos SET due_at = ?2, remind_at = ?3, fired_at = NULL, modified_at = ?4 WHERE id = ?1",
+            params![
+                id,
+                due_at.map(|d| d.to_rfc3339()),
+                remind_at.map(|r| r.to_rfc3339()),
+                now,
+            ],
+        )
+        .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// List open action items due within the next `days_ahead` days (for Hub Home Upcoming strip).
+    pub fn list_upcoming_todos(
+        &self,
+        now: DateTime<Utc>,
+        days_ahead: i64,
+    ) -> Result<Vec<(TodoItem, String)>> {
+        let horizon = (now + Duration::days(days_ahead)).to_rfc3339();
+        let floor = (now - Duration::hours(24)).to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.id, t.meeting_id, t.title, t.status, t.sort_order, t.created_at, t.modified_at,
+                        t.due_at, t.remind_at, t.fired_at, COALESCE(m.title, 'Meeting Note')
+                 FROM todos t
+                 LEFT JOIN meetings m ON m.id = t.meeting_id
+                 WHERE t.status != 'done'
+                   AND t.due_at IS NOT NULL
+                   AND t.due_at >= ?1
+                   AND t.due_at <= ?2
+                 ORDER BY t.due_at ASC
+                 LIMIT 25",
+            )
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![floor, horizon], |row| {
+                let parse_dt = |s: String| {
+                    DateTime::parse_from_rfc3339(&s)
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now())
+                };
+                let parse_opt_dt = |opt: Option<String>| {
+                    opt.and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                        .map(|dt| dt.with_timezone(&Utc))
+                };
+                let todo = TodoItem {
+                    id: row.get(0)?,
+                    meeting_id: row.get(1)?,
+                    title: row.get(2)?,
+                    status: row.get(3)?,
+                    sort_order: row.get(4)?,
+                    created_at: parse_dt(row.get(5)?),
+                    modified_at: parse_dt(row.get(6)?),
+                    due_at: parse_opt_dt(row.get(7)?),
+                    remind_at: parse_opt_dt(row.get(8)?),
+                    fired_at: parse_opt_dt(row.get(9)?),
+                };
+                let mtitle: String = row.get(10)?;
+                Ok((todo, mtitle))
+            })
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| LocalFlowError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically claim and mark reminders whose `remind_at <= now` and `fired_at IS NULL` so duplicate notifications never fire.
+    pub fn claim_due_reminders(&self, now: DateTime<Utc>) -> Result<Vec<(TodoItem, String)>> {
+        let now_rfc = now.to_rfc3339();
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT t.id, t.meeting_id, t.title, t.status, t.sort_order, t.created_at, t.modified_at,
+                            t.due_at, t.remind_at, t.fired_at, COALESCE(m.title, 'Meeting Note')
+                     FROM todos t
+                     LEFT JOIN meetings m ON m.id = t.meeting_id
+                     WHERE t.status != 'done'
+                       AND t.remind_at IS NOT NULL
+                       AND t.remind_at <= ?1
+                       AND t.fired_at IS NULL",
+                )
+                .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![now_rfc], |row| {
+                    let parse_dt = |s: String| {
+                        DateTime::parse_from_rfc3339(&s)
+                            .map(|dt| dt.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now())
+                    };
+                    let parse_opt_dt = |opt: Option<String>| {
+                        opt.and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                            .map(|dt| dt.with_timezone(&Utc))
+                    };
+                    let todo = TodoItem {
+                        id: row.get(0)?,
+                        meeting_id: row.get(1)?,
+                        title: row.get(2)?,
+                        status: row.get(3)?,
+                        sort_order: row.get(4)?,
+                        created_at: parse_dt(row.get(5)?),
+                        modified_at: parse_dt(row.get(6)?),
+                        due_at: parse_opt_dt(row.get(7)?),
+                        remind_at: parse_opt_dt(row.get(8)?),
+                        fired_at: parse_opt_dt(row.get(9)?),
+                    };
+                    let mtitle: String = row.get(10)?;
+                    Ok((todo, mtitle))
+                })
+                .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+            for r in rows {
+                out.push(r.map_err(|e| LocalFlowError::Storage(e.to_string()))?);
+            }
+        }
+        for (todo, _) in &out {
+            tx.execute(
+                "UPDATE todos SET fired_at = ?2 WHERE id = ?1",
+                params![todo.id, now_rfc],
+            )
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Personal Knowledge Base (`kb_chunks` + `kb_fts` Hybrid Search)
+    // -------------------------------------------------------------------------
+
+    /// Replace all KB chunks for one source entity cleanly inside a single transaction.
+    pub fn replace_kb_chunks_for_source(
+        &self,
+        source_type: &str,
+        source_id: &str,
+        source_title: &str,
+        chunks: &[(i32, String, Option<Vec<f32>>)],
+        created_at: &str,
+    ) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM kb_chunks WHERE source_type = ?1 AND source_id = ?2",
+            params![source_type, source_id],
+        )
+        .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        for (idx, txt, emb_opt) in chunks {
+            if txt.trim().is_empty() {
+                continue;
+            }
+            let blob = emb_opt.as_deref().map(encode_embedding_blob);
+            tx.execute(
+                "INSERT INTO kb_chunks (id, source_type, source_id, source_title, chunk_index, chunk_text, embedding, created_at, is_deleted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    source_type,
+                    source_id,
+                    source_title,
+                    idx,
+                    txt,
+                    blob,
+                    created_at,
+                ],
+            )
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn soft_delete_kb_source(&self, source_type: &str, source_id: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM kb_chunks WHERE source_type = ?1 AND source_id = ?2",
+            params![source_type, source_id],
+        )
+        .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Re-index all history dictations, scratchpad notes, and meeting summaries/transcripts in one fast transaction.
+    pub fn rebuild_kb_text_from_sources(&self) -> Result<usize> {
+        let history = self.list_history(10_000, 0)?;
+        let notes = self.list_notes()?;
+        let meetings = self.list_meetings()?;
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+
+        // Preserve any previously computed embeddings where text stayed identical
+        let mut cached_embs: HashMap<(String, String, String), Vec<u8>> = HashMap::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT source_type, source_id, chunk_text, embedding FROM kb_chunks WHERE embedding IS NOT NULL AND is_deleted = 0")
+                .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+            for r in rows.flatten() {
+                cached_embs.insert((r.0, r.1, r.2), r.3);
+            }
+        }
+
+        tx.execute("DELETE FROM kb_chunks", [])
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+
+        let mut count = 0usize;
+        for h in history {
+            let mut body = h.formatted_text.clone();
+            if let Some(ref tr) = h.translated_text {
+                if !tr.trim().is_empty() {
+                    body.push('\n');
+                    body.push_str(tr);
+                }
+            }
+            if body.trim().is_empty() {
+                continue;
+            }
+            let title = h.app.clone().unwrap_or_else(|| "Dictation".to_string());
+            let emb = cached_embs.get(&(
+                "history".into(),
+                h.transcript_entity_id.clone(),
+                body.clone(),
+            ));
+            tx.execute(
+                "INSERT INTO kb_chunks (id, source_type, source_id, source_title, chunk_index, chunk_text, embedding, created_at, is_deleted)
+                 VALUES (?1, 'history', ?2, ?3, 0, ?4, ?5, ?6, 0)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    h.transcript_entity_id,
+                    title,
+                    body,
+                    emb,
+                    h.timestamp.to_rfc3339(),
+                ],
+            )
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+            count += 1;
+        }
+
+        for n in notes {
+            let full = format!("{}\n\n{}", n.title, n.content);
+            for (idx, chunk) in chunk_text_for_kb(&full, 1600, 180).into_iter().enumerate() {
+                let emb = cached_embs.get(&("note".into(), n.id.clone(), chunk.clone()));
+                tx.execute(
+                    "INSERT INTO kb_chunks (id, source_type, source_id, source_title, chunk_index, chunk_text, embedding, created_at, is_deleted)
+                     VALUES (?1, 'note', ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        n.id,
+                        n.title,
+                        idx as i32,
+                        chunk,
+                        emb,
+                        n.modified_at.to_rfc3339(),
+                    ],
+                )
+                .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+                count += 1;
+            }
+        }
+
+        for m in meetings {
+            let mut full = format!("Meeting: {}\n", m.title);
+            if !m.summary.trim().is_empty() {
+                full.push_str(&m.summary);
+                full.push('\n');
+            }
+            if !m.notes.trim().is_empty() {
+                full.push_str(&m.notes);
+                full.push('\n');
+            }
+            for s in &m.transcript {
+                let mins = s.start_ms / 60_000;
+                let secs = (s.start_ms % 60_000) / 1000;
+                full.push_str(&format!(
+                    "[{mins:02}:{secs:02}] {}: {}\n",
+                    s.speaker_name, s.text
+                ));
+            }
+            for (idx, chunk) in chunk_text_for_kb(&full, 1600, 180).into_iter().enumerate() {
+                let emb = cached_embs.get(&("meeting".into(), m.id.clone(), chunk.clone()));
+                tx.execute(
+                    "INSERT INTO kb_chunks (id, source_type, source_id, source_title, chunk_index, chunk_text, embedding, created_at, is_deleted)
+                     VALUES (?1, 'meeting', ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        m.id,
+                        m.title,
+                        idx as i32,
+                        chunk,
+                        emb,
+                        m.modified_at.to_rfc3339(),
+                    ],
+                )
+                .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+                count += 1;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        Ok(count)
+    }
+
+    pub fn list_kb_null_embedding_chunks(&self, limit: usize) -> Result<Vec<(String, String)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare("SELECT id, chunk_text FROM kb_chunks WHERE is_deleted = 0 AND embedding IS NULL LIMIT ?1")
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| LocalFlowError::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_kb_chunk_embedding(&self, id: &str, vec: &[f32]) -> Result<()> {
+        let blob = encode_embedding_blob(vec);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        conn.execute(
+            "UPDATE kb_chunks SET embedding = ?2 WHERE id = ?1",
+            params![id, blob],
+        )
+        .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Hybrid FTS5 BM25 + Cosine Vector search across History, Notes, and Meetings.
+    pub fn search_kb_hybrid(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<KbSearchResult>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() && query_embedding.is_none() {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+
+        #[derive(Clone)]
+        struct Candidate {
+            chunk_id: String,
+            source_type: String,
+            source_id: String,
+            source_title: String,
+            chunk_text: String,
+            created_at: String,
+            bm25_rank_bonus: f32,
+            cosine: Option<f32>,
+        }
+
+        let mut map: HashMap<String, Candidate> = HashMap::new();
+        let fts_q = sanitize_fts5_query(trimmed);
+
+        if !fts_q.is_empty() {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT c.id, c.source_type, c.source_id, c.source_title, c.chunk_text, c.created_at, bm25(kb_fts) AS rank
+                 FROM kb_fts
+                 JOIN kb_chunks c ON c.rowid = kb_fts.rowid
+                 WHERE c.is_deleted = 0 AND kb_fts MATCH ?1
+                 ORDER BY rank ASC
+                 LIMIT 20",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![fts_q], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, f64>(6).unwrap_or(0.0),
+                    ))
+                }) {
+                    for (idx, r) in rows.flatten().enumerate() {
+                        let bonus = 1.0 / (1.0 + idx as f32 * 0.12);
+                        map.insert(
+                            r.0.clone(),
+                            Candidate {
+                                chunk_id: r.0,
+                                source_type: r.1,
+                                source_id: r.2,
+                                source_title: r.3,
+                                chunk_text: r.4,
+                                created_at: r.5,
+                                bm25_rank_bonus: bonus,
+                                cosine: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // Substring fallback when tokenizer finds 0 exact prefix matches
+        if map.is_empty() && !trimmed.is_empty() {
+            let like_pat = format!("%{}%", trimmed);
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, source_type, source_id, source_title, chunk_text, created_at
+                 FROM kb_chunks
+                 WHERE is_deleted = 0 AND chunk_text LIKE ?1
+                 ORDER BY created_at DESC
+                 LIMIT 20",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![like_pat], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                }) {
+                    for (idx, r) in rows.flatten().enumerate() {
+                        map.insert(
+                            r.0.clone(),
+                            Candidate {
+                                chunk_id: r.0,
+                                source_type: r.1,
+                                source_id: r.2,
+                                source_title: r.3,
+                                chunk_text: r.4,
+                                created_at: r.5,
+                                bm25_rank_bonus: 0.7 / (1.0 + idx as f32 * 0.12),
+                                cosine: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // Cosine vector top-20 pass when query embedding is available
+        if let Some(qvec) = query_embedding {
+            if !qvec.is_empty() {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT id, source_type, source_id, source_title, chunk_text, created_at, embedding
+                     FROM kb_chunks
+                     WHERE is_deleted = 0 AND embedding IS NOT NULL",
+                ) {
+                    if let Ok(rows) = stmt.query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                            row.get::<_, Vec<u8>>(6)?,
+                        ))
+                    }) {
+                        let mut vec_hits: Vec<(f32, Candidate)> = Vec::new();
+                        for r in rows.flatten() {
+                            let emb = decode_embedding_blob(&r.6);
+                            let cos = cosine_similarity(qvec, &emb);
+                            vec_hits.push((
+                                cos,
+                                Candidate {
+                                    chunk_id: r.0,
+                                    source_type: r.1,
+                                    source_id: r.2,
+                                    source_title: r.3,
+                                    chunk_text: r.4,
+                                    created_at: r.5,
+                                    bm25_rank_bonus: 0.0,
+                                    cosine: Some(cos),
+                                },
+                            ));
+                        }
+                        vec_hits.sort_by(|a, b| {
+                            b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        for (cos, cand) in vec_hits.into_iter().take(20) {
+                            if let Some(existing) = map.get_mut(&cand.chunk_id) {
+                                existing.cosine = Some(cos);
+                            } else if cos > 0.18 || map.len() < limit {
+                                map.insert(cand.chunk_id.clone(), cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<KbSearchResult> = map
+            .into_values()
+            .map(|c| {
+                let score = match c.cosine {
+                    Some(cos) => cos * 0.8 + c.bm25_rank_bonus * 0.2,
+                    None => c.bm25_rank_bonus,
+                };
+                let snippet: String = c.chunk_text.chars().take(220).collect();
+                KbSearchResult {
+                    chunk_id: c.chunk_id,
+                    source_type: c.source_type,
+                    source_id: c.source_id,
+                    source_title: c.source_title,
+                    snippet,
+                    created_at: c.created_at,
+                    score,
+                }
+            })
+            .collect();
+
+        ranked.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        ranked.truncate(limit);
+        Ok(ranked)
+    }
+
+    pub fn kb_stats(&self, embedding_model_ready: bool) -> Result<KbStats> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM kb_chunks WHERE is_deleted = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let embedded: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM kb_chunks WHERE is_deleted = 0 AND embedding IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let text_bytes: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(CAST(chunk_text AS BLOB))), 0) + COALESCE(SUM(LENGTH(embedding)), 0) FROM kb_chunks WHERE is_deleted = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        Ok(KbStats {
+            total_chunks: total.max(0) as usize,
+            embedded_chunks: embedded.max(0) as usize,
+            index_bytes: text_bytes.max(0) as u64,
+            embedding_model_ready,
+        })
+    }
+
+    fn list_kb_chunks_for_backup(&self) -> Result<Vec<KbChunk>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, source_type, source_id, source_title, chunk_index, chunk_text, created_at, is_deleted
+                 FROM kb_chunks WHERE is_deleted = 0",
+            )
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(KbChunk {
+                    id: row.get(0)?,
+                    source_type: row.get(1)?,
+                    source_id: row.get(2)?,
+                    source_title: row.get(3)?,
+                    chunk_index: row.get(4)?,
+                    chunk_text: row.get(5)?,
+                    created_at: row.get(6)?,
+                    is_deleted: row.get::<_, i32>(7)? != 0,
+                })
+            })
+            .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| LocalFlowError::Storage(e.to_string()))?);
+        }
+        Ok(out)
     }
 
     pub fn append_notetaker_chat(
@@ -1195,6 +1966,7 @@ impl Database {
         let meetings = self.list_meetings()?;
         let folders = self.list_folders()?;
         let todos = self.list_todos(None)?;
+        let kb_chunks = self.list_kb_chunks_for_backup().unwrap_or_default();
 
         #[derive(serde::Serialize)]
         struct BackupManifest<'a> {
@@ -1207,11 +1979,12 @@ impl Database {
             meetings: Vec<MeetingItem>,
             folders: Vec<FolderItem>,
             todos: Vec<TodoItem>,
+            kb_chunks: Vec<KbChunk>,
         }
 
         let sanitized_prefs = prefs.redacted_for_backup();
         let manifest = BackupManifest {
-            schema_version: 2,
+            schema_version: 3,
             exported_at: Utc::now(),
             prefs: &sanitized_prefs,
             history,
@@ -1220,6 +1993,7 @@ impl Database {
             meetings,
             folders,
             todos,
+            kb_chunks,
         };
         let json = serde_json::to_vec_pretty(&manifest)
             .map_err(|e| LocalFlowError::Storage(e.to_string()))?;
@@ -1270,6 +2044,8 @@ impl Database {
             meetings: Vec<MeetingItem>,
             folders: Vec<FolderItem>,
             todos: Vec<TodoItem>,
+            #[serde(default)]
+            kb_chunks: Vec<KbChunk>,
         }
 
         let manifest: BackupManifest =
@@ -1298,6 +2074,19 @@ impl Database {
         }
         for h in &manifest.history {
             let _ = self.insert_history(h, None);
+        }
+        if manifest.kb_chunks.is_empty() {
+            let _ = self.rebuild_kb_text_from_sources();
+        } else {
+            for kc in &manifest.kb_chunks {
+                let _ = self.replace_kb_chunks_for_source(
+                    &kc.source_type,
+                    &kc.source_id,
+                    &kc.source_title,
+                    &[(kc.chunk_index, kc.chunk_text.clone(), None)],
+                    &kc.created_at,
+                );
+            }
         }
 
         Ok(manifest.prefs)
@@ -1376,6 +2165,7 @@ mod tests {
                 is_archived: false,
                 has_audio_blob: false,
                 feedback: None,
+                translated_text: None,
             },
             None,
         )
@@ -1423,6 +2213,9 @@ mod tests {
             sort_order: 0,
             created_at: now,
             modified_at: now,
+            due_at: None,
+            remind_at: None,
+            fired_at: None,
         };
         db.upsert_todo(&t).unwrap();
         db.toggle_todo_status("t1", true).unwrap();
@@ -1432,5 +2225,282 @@ mod tests {
 
         db.soft_delete_meeting("m1").unwrap();
         assert!(db.list_meetings().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_0002_and_history_translation_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        db.migrate().unwrap();
+
+        let id = Uuid::new_v4().to_string();
+        db.insert_history(
+            &HistoryItem {
+                transcript_entity_id: id.clone(),
+                asr_text: "আজকে মিটিং হবে।".into(),
+                formatted_text: "আজকে মিটিং হবে।".into(),
+                edited_text: None,
+                tone_matched_text: None,
+                timestamp: Utc::now(),
+                duration_secs: 2.0,
+                speech_duration_secs: 2.0,
+                num_words: 3,
+                app: Some("Slack".into()),
+                url: None,
+                platform: "windows".into(),
+                e2e_latency_ms: 90.0,
+                language: Some("bn".into()),
+                detected_language: Some("bn".into()),
+                transcript_command: None,
+                has_reverted_ai: false,
+                num_words_corrected: 0,
+                num_dictionary_replacements: 0,
+                is_archived: false,
+                has_audio_blob: false,
+                feedback: None,
+                translated_text: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        db.update_history_translation(&id, "There will be a meeting today.")
+            .unwrap();
+
+        let list = db.list_history(10, 0).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list[0].translated_text.as_deref(),
+            Some("There will be a meeting today.")
+        );
+
+        let zip_path = std::env::temp_dir().join(format!("lf_tr_bak_{}.zip", Uuid::new_v4()));
+        db.export_backup_zip(&zip_path, &UserPrefs::default())
+            .unwrap();
+        let db2 = Database::open_in_memory().unwrap();
+        db2.import_backup_zip(&zip_path).unwrap();
+        let _ = std::fs::remove_file(&zip_path);
+        let restored = db2.list_history(10, 0).unwrap();
+        assert_eq!(
+            restored[0].translated_text.as_deref(),
+            Some("There will be a meeting today.")
+        );
+    }
+
+    #[test]
+    fn kb_fts5_hybrid_search_and_synthetic_1000_rebuild_work_offline() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        for idx in 0..3 {
+            let txt = match idx {
+                0 => "Rust async server latency optimization with Tokioscheduler.",
+                1 => "আজকে বিকেলে ক্লায়েন্টের সাথে ডিজাইন রিভিউ মিটিং আছে।",
+                _ => "Ordered coffee beans and almond milk for the studio.",
+            };
+            db.insert_history(
+                &HistoryItem {
+                    transcript_entity_id: format!("h-{idx}"),
+                    asr_text: txt.into(),
+                    formatted_text: txt.into(),
+                    edited_text: None,
+                    tone_matched_text: None,
+                    timestamp: now,
+                    duration_secs: 2.0,
+                    speech_duration_secs: 2.0,
+                    num_words: 6,
+                    app: Some("Code".into()),
+                    url: None,
+                    platform: "windows".into(),
+                    e2e_latency_ms: 80.0,
+                    language: None,
+                    detected_language: None,
+                    transcript_command: None,
+                    has_reverted_ai: false,
+                    num_words_corrected: 0,
+                    num_dictionary_replacements: 0,
+                    is_archived: false,
+                    has_audio_blob: false,
+                    feedback: None,
+                    translated_text: None,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        db.upsert_note(
+            &NoteItem {
+                id: "n-1".into(),
+                title: "Deployment Checklist".into(),
+                content_preview: "Verify SQLite WAL backup before shipping.".into(),
+                content: "Verify SQLite WAL backup before shipping Tauri build.".into(),
+                pinned: false,
+                finalized: false,
+                created_at: now,
+                modified_at: now,
+                is_deleted: false,
+            },
+            None,
+        )
+        .unwrap();
+
+        let total = db.rebuild_kb_text_from_sources().unwrap();
+        assert_eq!(total, 4);
+
+        // Zero-model FTS5 keyword search (English + Bengali)
+        let hits_en = db.search_kb_hybrid("SQLite backup", None, 10).unwrap();
+        assert!(!hits_en.is_empty());
+        assert_eq!(hits_en[0].source_type, "note");
+
+        let hits_bn = db.search_kb_hybrid("মিটিং", None, 10).unwrap();
+        assert!(!hits_bn.is_empty());
+        assert_eq!(hits_bn[0].source_id, "h-1");
+
+        // Semantic embedding cosine search where keywords differ
+        let coffee_id = db
+            .search_kb_hybrid("almond", None, 5)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .chunk_id;
+        db.set_kb_chunk_embedding(&coffee_id, &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        let sem_hits = db
+            .search_kb_hybrid("espresso beverage", Some(&[0.98, 0.05, 0.0, 0.0]), 5)
+            .unwrap();
+        assert!(!sem_hits.is_empty());
+        assert_eq!(sem_hits[0].chunk_id, coffee_id);
+
+        // 1000-row fast background rebuild benchmark check
+        for i in 0..1000 {
+            db.insert_history(
+                &HistoryItem {
+                    transcript_entity_id: format!("bulk-{i}"),
+                    asr_text: format!("Synthetic dictation item {i} for knowledge base"),
+                    formatted_text: format!("Synthetic dictation item {i} for knowledge base"),
+                    edited_text: None,
+                    tone_matched_text: None,
+                    timestamp: now,
+                    duration_secs: 1.0,
+                    speech_duration_secs: 1.0,
+                    num_words: 6,
+                    app: None,
+                    url: None,
+                    platform: "windows".into(),
+                    e2e_latency_ms: 40.0,
+                    language: None,
+                    detected_language: None,
+                    transcript_command: None,
+                    has_reverted_ai: false,
+                    num_words_corrected: 0,
+                    num_dictionary_replacements: 0,
+                    is_archived: false,
+                    has_audio_blob: false,
+                    feedback: None,
+                    translated_text: None,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let bulk_count = db.rebuild_kb_text_from_sources().unwrap();
+        assert!(bulk_count >= 1004);
+    }
+
+    #[test]
+    fn todo_reminders_claim_once_and_never_duplicate_fire() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let past = now - Duration::minutes(5);
+        db.upsert_todo(&TodoItem {
+            id: "rem-1".into(),
+            meeting_id: None,
+            title: "Send sprint report".into(),
+            status: "open".into(),
+            sort_order: 0,
+            created_at: now,
+            modified_at: now,
+            due_at: Some(past),
+            remind_at: Some(past),
+            fired_at: None,
+        })
+        .unwrap();
+
+        let first = db.claim_due_reminders(now).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0.id, "rem-1");
+
+        // Second tick must claim zero items (duplicate fire prevented)
+        let second = db.claim_due_reminders(now + Duration::seconds(60)).unwrap();
+        assert!(second.is_empty());
+    }
+}
+
+/// Pure-Rust UTF-8 character-safe text chunker for Personal Knowledge Base indexing.
+pub fn chunk_text_for_kb(text: &str, max_chars: usize, overlap: usize) -> Vec<String> {
+    let chars: Vec<char> = text.trim().chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let step = max_chars.saturating_sub(overlap).max(1);
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let end = (start + max_chars).min(chars.len());
+        let piece: String = chars[start..end].iter().collect();
+        if !piece.trim().is_empty() {
+            out.push(piece.trim().to_string());
+        }
+        if end >= chars.len() {
+            break;
+        }
+        start += step;
+    }
+    out
+}
+
+fn sanitize_fts5_query(query: &str) -> String {
+    let tokens: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && !('\u{0980}'..='\u{09FF}').contains(&c))
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 2)
+        .take(12)
+        .map(|tok| format!("\"{}\"", tok.replace('"', "")))
+        .collect();
+    tokens.join(" OR ")
+}
+
+fn encode_embedding_blob(vec: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vec.len() * 4);
+    for v in vec {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_embedding_blob(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for (x, y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom > 1e-8 {
+        dot / denom
+    } else {
+        0.0
     }
 }

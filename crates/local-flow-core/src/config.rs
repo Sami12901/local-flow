@@ -31,6 +31,16 @@ pub enum CleanupLevel {
     Medium,
 }
 
+/// Direction for offline Live Translate Dictation (বাংলা ⇄ English).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationDirection {
+    BnToEn,
+    EnToBn,
+    #[default]
+    Auto,
+}
+
 /// Active application context categories (6 priority levels matching Wispr Flow).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -245,6 +255,8 @@ pub struct NotificationPrefs {
     pub announcements: bool,
     pub milestones: bool,
     pub updates: bool,
+    #[serde(default = "default_true")]
+    pub reminders: bool,
 }
 
 /// Audio source captured during live Video/Meeting Notetaker recording.
@@ -284,6 +296,7 @@ impl Default for NotificationPrefs {
             announcements: true,
             milestones: true,
             updates: true,
+            reminders: true,
         }
     }
 }
@@ -296,6 +309,19 @@ pub struct ShortcutEntry {
     pub label: String,
     /// Virtual/symbolic key tokens in press order.
     pub keys: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn default_action_chips() -> Vec<String> {
+    vec![
+        "Make shorter".to_string(),
+        "Make formal".to_string(),
+        "বাংলা⇄EN Translate".to_string(),
+        "Extract todos".to_string(),
+    ]
 }
 
 /// Complete user configuration persisted locally in `config.json`.
@@ -334,6 +360,18 @@ pub struct UserPrefs {
     pub ide_file_tagging: bool,
     pub command_mode_enabled: bool,
     pub local_data_policy: LocalDataPolicy,
+    #[serde(default)]
+    pub translation_enabled: bool,
+    #[serde(default)]
+    pub translation_direction: TranslationDirection,
+    #[serde(default)]
+    pub translate_before_paste: bool,
+    #[serde(default)]
+    pub proofread_bn_auto: bool,
+    #[serde(default = "default_true")]
+    pub action_chips_enabled: bool,
+    #[serde(default = "default_action_chips")]
+    pub action_chips: Vec<String>,
 
     // Styles per app category
     pub category_styles: HashMap<StyleTab, FlowStyle>,
@@ -446,11 +484,31 @@ impl Default for UserPrefs {
             ai_profiles: default_ai_profiles(),
             active_ai_profile_id: None,
             summarizer_ai_profile_id: None,
+            translation_enabled: false,
+            translation_direction: TranslationDirection::Auto,
+            translate_before_paste: false,
+            proofread_bn_auto: false,
+            action_chips_enabled: true,
+            action_chips: default_action_chips(),
         }
     }
 }
 
 impl UserPrefs {
+    /// Merge any newly introduced built-in Transform cards or shortcut actions into
+    /// configs deserialized from earlier releases without overwriting user edits.
+    pub fn ensure_migrations_and_defaults(&mut self) {
+        for builtin in default_transform_cards() {
+            if !self.transform_cards.iter().any(|c| c.id == builtin.id) {
+                self.transform_cards.push(builtin);
+            }
+        }
+        for shortcut in default_shortcuts() {
+            if !self.shortcuts.iter().any(|s| s.action == shortcut.action) {
+                self.shortcuts.push(shortcut);
+            }
+        }
+    }
     /// Returns the primary AI engine chosen for Dictation polish, Transforms & Command Mode.
     pub fn effective_general_provider(&self) -> &LlmProviderConfig {
         if let Some(id) = self.active_ai_profile_id.as_deref() {
@@ -567,6 +625,15 @@ pub fn default_transform_cards() -> Vec<TransformCard> {
             is_builtin: true,
             enabled: true,
         },
+        TransformCard {
+            id: "bn_proofread".to_string(),
+            name: "বাংলা শুদ্ধি".to_string(),
+            prompt: "Correct Bengali spelling, kar (ি ী ু ূ ে ো), yuktakshar, punctuation and grammar. Keep the original meaning, register/tone, proper nouns, English words and technical terms written in Banglish exactly as they are. Do NOT translate. Do NOT add or remove information. Output ONLY the corrected Bengali text.".to_string(),
+            shortcut: None,
+            writing_samples: Vec::new(),
+            is_builtin: true,
+            enabled: true,
+        },
     ]
 }
 
@@ -623,12 +690,18 @@ pub fn default_shortcuts() -> Vec<ShortcutEntry> {
             label: "Alt+O".to_string(),
             keys: vec!["Alt".into(), "KeyO".into()],
         },
+        ShortcutEntry {
+            action: ToggleTranslation,
+            label: "Not assigned".to_string(),
+            keys: Vec::new(),
+        },
     ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ShortcutAction;
 
     #[test]
     fn redacted_backup_strips_all_byok_keys_and_restore_preserves_existing() {
@@ -662,5 +735,37 @@ mod tests {
         redacted.restore_empty_secrets_from(&prefs);
         assert_eq!(redacted.asr_provider, prefs.asr_provider);
         assert_eq!(redacted.llm_provider, prefs.llm_provider);
+    }
+
+    #[test]
+    fn phase1_prefs_defaults_and_migrations_stay_backwards_compatible() {
+        let mut val = serde_json::to_value(UserPrefs::default()).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("translation_enabled");
+        obj.remove("translation_direction");
+        obj.remove("translate_before_paste");
+        obj.remove("proofread_bn_auto");
+
+        let mut parsed: UserPrefs = serde_json::from_value(val).unwrap();
+        assert!(!parsed.translation_enabled);
+        assert_eq!(parsed.translation_direction, TranslationDirection::Auto);
+        assert!(!parsed.translate_before_paste);
+        assert!(!parsed.proofread_bn_auto);
+        assert!(parsed.action_chips_enabled);
+        assert_eq!(parsed.action_chips, default_action_chips());
+
+        parsed.transform_cards.retain(|c| c.id != "bn_proofread");
+        parsed
+            .shortcuts
+            .retain(|s| s.action != ShortcutAction::ToggleTranslation);
+        parsed.ensure_migrations_and_defaults();
+        assert!(parsed
+            .transform_cards
+            .iter()
+            .any(|c| c.id == "bn_proofread"));
+        assert!(parsed
+            .shortcuts
+            .iter()
+            .any(|s| s.action == ShortcutAction::ToggleTranslation));
     }
 }

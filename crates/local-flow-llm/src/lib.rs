@@ -1,6 +1,7 @@
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Utc, Weekday};
 use local_flow_core::{
     ActiveWindowContext, CleanupLevel, DictionaryEntry, FlowStyle, LlmProviderConfig,
-    LocalFlowError, Result, StyleTab, TranscriptSegment,
+    LocalFlowError, Result, StyleTab, TodoItem, TranscriptSegment, TranslationDirection,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -537,6 +538,207 @@ pub async fn run_transform(
     Ok(out.trim().to_string())
 }
 
+/// Exact system directive for the `বাংলা শুদ্ধি` (Bangla Proofreader) transform and auto-proofread mode.
+pub const BN_PROOFREAD_DIRECTIVE: &str = "Correct Bengali spelling, kar (ি ী ু ূ ে ো), yuktakshar, punctuation and grammar. Keep the original meaning, register/tone, proper nouns, English words and technical terms written in Banglish exactly as they are. Do NOT translate. Do NOT add or remove information. Output ONLY the corrected Bengali text.";
+
+/// Returns `true` when an offline GGUF weight is present on disk, Ollama has a model, or BYOK has an API key.
+pub fn has_usable_llm(llm_provider: &LlmProviderConfig) -> bool {
+    match llm_provider {
+        LlmProviderConfig::DeterministicOnly => false,
+        LlmProviderConfig::LocalLlamaCpp { model_id } => {
+            #[cfg(target_os = "android")]
+            {
+                let _ = model_id;
+                false
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                get_models_dir()
+                    .and_then(|d| resolve_gguf_model_path(&d, model_id))
+                    .is_some()
+            }
+        }
+        LlmProviderConfig::LocalOllama { model, .. } => !model.trim().is_empty(),
+        LlmProviderConfig::ByokOpenAiCompatible { api_key, .. }
+        | LlmProviderConfig::ByokAnthropic { api_key, .. }
+        | LlmProviderConfig::ByokGemini { api_key, .. } => !api_key.trim().is_empty(),
+    }
+}
+
+/// Detect whether text is primarily Bengali (`\u{0980}..=\u{09FF}`) including Banglish/mixed tech terms.
+pub fn is_predominantly_bengali(text: &str) -> bool {
+    let mut bn = 0usize;
+    let mut en = 0usize;
+    for c in text.chars() {
+        if ('\u{0980}'..='\u{09FF}').contains(&c) {
+            bn += 1;
+        } else if c.is_ascii_alphabetic() {
+            en += 1;
+        }
+    }
+    bn >= 2 && (bn * 2 >= en || bn >= 6)
+}
+
+/// Resolve `TranslationDirection::Auto` into `BnToEn` or `EnToBn` using script heuristics.
+pub fn resolve_translation_direction(
+    input: &str,
+    direction: TranslationDirection,
+) -> TranslationDirection {
+    match direction {
+        TranslationDirection::Auto => {
+            if is_predominantly_bengali(input) {
+                TranslationDirection::BnToEn
+            } else {
+                TranslationDirection::EnToBn
+            }
+        }
+        explicit => explicit,
+    }
+}
+
+/// Build the dedicated offline translation directive preserving tone, code, URLs, numbers, and Banglish terms.
+pub fn build_translation_system_prompt(
+    direction: TranslationDirection,
+    style: FlowStyle,
+) -> String {
+    let dir_line = match direction {
+        TranslationDirection::BnToEn => {
+            "Translate the user's Bengali (or mixed Banglish) text into natural, fluent English."
+        }
+        TranslationDirection::EnToBn => {
+            "Translate the user's English text into natural, fluent Bengali (বাংলা)."
+        }
+        TranslationDirection::Auto => {
+            "Translate between Bengali (বাংলা) and English (auto-detect source language and output the other)."
+        }
+    };
+    let tone_line = match style {
+        FlowStyle::Formal => "Use a clear, polite, formal register.",
+        FlowStyle::Casual => "Use a friendly, conversational tone.",
+        FlowStyle::VeryCasual => "Keep the phrasing concise and relaxed.",
+        FlowStyle::Excited => "Keep energetic phrasing natural without overdoing punctuation.",
+    };
+    format!(
+        "{dir_line} {tone_line} Preserve exact meaning, proper nouns, code identifiers, URLs, numbers, and technical English words naturally used in Banglish where appropriate. Output ONLY the translated text with zero explanations or quotes."
+    )
+}
+
+/// Offline-first Live Translate Dictation (`বাংলা ⇄ English`) powered by the configured LLM.
+pub async fn translate_text(
+    input: &str,
+    direction: TranslationDirection,
+    style: FlowStyle,
+    llm_provider: &LlmProviderConfig,
+) -> Result<String> {
+    if input.trim().is_empty() {
+        return Ok(String::new());
+    }
+    if !has_usable_llm(llm_provider) {
+        return Err(LocalFlowError::Config(
+            "Download an AI model in Settings -> Models (or configure Ollama/BYOK) to enable translation."
+                .into(),
+        ));
+    }
+    let resolved = resolve_translation_direction(input, direction);
+    let sys = build_translation_system_prompt(resolved, style);
+    let out = run_llm_prompt(llm_provider, &sys, input).await?;
+    Ok(out.trim().to_string())
+}
+
+/// Offline-first `বাংলা শুদ্ধি` (Bangla spelling, কার, যুক্তাক্ষর, grammar) proofreader.
+pub async fn proofread_bengali_text(
+    input: &str,
+    llm_provider: &LlmProviderConfig,
+) -> Result<String> {
+    if input.trim().is_empty() {
+        return Ok(String::new());
+    }
+    if !has_usable_llm(llm_provider) {
+        return Err(LocalFlowError::Config(
+            "Download a local AI model in Settings -> Models to enable বাংলা শুদ্ধি proofreading."
+                .into(),
+        ));
+    }
+    let out = run_llm_prompt(llm_provider, BN_PROOFREAD_DIRECTIVE, input).await?;
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        Ok(input.to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+/// Execute one post-dictation Action Chip (`Make shorter`, `Make formal`, `বাংলা⇄EN Translate`, `Extract todos`).
+pub async fn run_post_dictation_chip(
+    chip: &str,
+    input: &str,
+    llm_provider: &LlmProviderConfig,
+) -> Result<String> {
+    if input.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let key = chip.trim();
+    if key.eq_ignore_ascii_case("Make shorter") {
+        if !has_usable_llm(llm_provider) {
+            return Ok(apply_deterministic_cleanup(input, CleanupLevel::Medium));
+        }
+        return run_transform(
+            llm_provider,
+            "Make this text concise and crisp while keeping key meaning and the original language (do NOT translate Bengali/English).",
+            &[],
+            input,
+        )
+        .await;
+    }
+    if key.eq_ignore_ascii_case("Make formal") {
+        if !has_usable_llm(llm_provider) {
+            let cleaned = apply_deterministic_cleanup(input, CleanupLevel::Medium);
+            return Ok(apply_flow_style(&cleaned, FlowStyle::Formal));
+        }
+        return run_transform(
+            llm_provider,
+            "Rewrite this text in a polite, clear, professional tone preserving exact meaning and original language (do NOT translate Bengali/English).",
+            &[],
+            input,
+        )
+        .await;
+    }
+    if key.contains("Translate") || key == "বাংলা⇄EN Translate" {
+        return translate_text(
+            input,
+            TranslationDirection::Auto,
+            FlowStyle::Formal,
+            llm_provider,
+        )
+        .await;
+    }
+    if key.eq_ignore_ascii_case("Extract todos") {
+        if !has_usable_llm(llm_provider) {
+            let mut items = Vec::new();
+            for part in input.split(['.', '!', '?', '।', '\n']) {
+                let p = part.trim();
+                if !p.is_empty() {
+                    items.push(format!("- [ ] {p}"));
+                }
+            }
+            return Ok(if items.is_empty() {
+                format!("- [ ] {}", input.trim())
+            } else {
+                items.join("\n")
+            });
+        }
+        let sys = "Extract concrete action items and next steps from the text. Output ONLY markdown checkboxes formatted strictly one per line as '- [ ] <task>'. Preserve English or Bengali language naturally with no intro or extra commentary.";
+        let out = run_llm_prompt(llm_provider, sys, input).await?;
+        let trimmed = out.trim();
+        return Ok(if trimmed.is_empty() {
+            format!("- [ ] {}", input.trim())
+        } else {
+            trimmed.to_string()
+        });
+    }
+    run_transform(llm_provider, key, &[], input).await
+}
+
 /// Output language preference when generating or regenerating Video/Meeting notes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SummaryOutputLang {
@@ -592,10 +794,10 @@ impl SummaryStyle {
 
     fn system_instruction(self) -> &'static str {
         match self {
-            Self::Balanced => "You create crisp, executive-grade notes from meeting or video transcripts. Output clean Markdown with exact sections:\n'## Overview'\n'### Key Takeaways'\n'### Timeline Highlights' (prefix bullets with `[MM:SS]`)\n'### Decisions & Important Points'\n'### Action Items' (use `- [ ] ` checkboxes).\nUse ONLY facts grounded in the transcript and user notes. Preserve the speaker's language (English, Bengali বাংলা, or bilingual Banglish) naturally.",
-            Self::Chapters => "You convert videos, lectures, and long meetings into structured chapter-by-chapter study notes. Output Markdown with exact sections:\n'## Overview'\n'### Chapter Breakdown' (chronological `[MM:SS]` timestamped topic headings & concise bullets)\n'### Core Concepts & Definitions'\n'### Action Items' (use `- [ ] ` checkboxes).\nOnly use facts from the transcript and notes. Preserve English/Bengali wording where natural.",
-            Self::ActionFocused => "You extract concrete commitments, owners, blockers, and decisions from meeting or video transcripts. Output Markdown with exact sections:\n'## Overview'\n'### Action Items' (every task as `- [ ] [Owner/Context] Task — timeline if stated`)\n'### Decisions Made'\n'### Open Questions & Follow-Ups'.\nOnly use facts from the transcript and notes.",
-            Self::Concise => "You produce a fast TL;DR briefing from meeting or video audio. Output Markdown with exact sections:\n'## Overview' (2-3 tight sentences)\n'### Top Takeaways' (max 5 high-signal bullets with `[MM:SS]` timestamps)\n'### Action Items' (only concrete `- [ ] ` tasks).\nOnly use facts from the transcript and notes.",
+            Self::Balanced => "You create crisp, executive-grade notes from meeting or video transcripts. Output clean Markdown with exact sections:\n'## Overview'\n'### Key Takeaways'\n'### Timeline Highlights' (prefix bullets with `[MM:SS]`)\n'### Decisions & Important Points'\n'### Action Items' (use `- [ ] ` checkboxes; if a deadline/time like tomorrow 10am, Friday 3pm, or কাল সকাল ৯টা is stated, append ` · due: YYYY-MM-DDTHH:MM:00Z` otherwise omit `· due:`).\nUse ONLY facts grounded in the transcript and user notes. Preserve the speaker's language (English, Bengali বাংলা, or bilingual Banglish) naturally.",
+            Self::Chapters => "You convert videos, lectures, and long meetings into structured chapter-by-chapter study notes. Output Markdown with exact sections:\n'## Overview'\n'### Chapter Breakdown' (chronological `[MM:SS]` timestamped topic headings & concise bullets)\n'### Core Concepts & Definitions'\n'### Action Items' (use `- [ ] ` checkboxes; append ` · due: YYYY-MM-DDTHH:MM:00Z` ONLY when a deadline is explicitly stated).\nOnly use facts from the transcript and notes. Preserve English/Bengali wording where natural.",
+            Self::ActionFocused => "You extract concrete commitments, owners, blockers, and decisions from meeting or video transcripts. Output Markdown with exact sections:\n'## Overview'\n'### Action Items' (every task as `- [ ] [Owner/Context] Task`, appending ` · due: YYYY-MM-DDTHH:MM:00Z` only when a deadline/time is stated)\n'### Decisions Made'\n'### Open Questions & Follow-Ups'.\nOnly use facts from the transcript and notes.",
+            Self::Concise => "You produce a fast TL;DR briefing from meeting or video audio. Output Markdown with exact sections:\n'## Overview' (2-3 tight sentences)\n'### Top Takeaways' (max 5 high-signal bullets with `[MM:SS]` timestamps)\n'### Action Items' (only concrete `- [ ] ` tasks; append ` · due: YYYY-MM-DDTHH:MM:00Z` only if a deadline was spoken).\nOnly use facts from the transcript and notes.",
         }
     }
 }
@@ -1270,6 +1472,184 @@ impl Drop for WarmLlamaServer {
 static WARM_LLAMA_SERVER: tokio::sync::OnceCell<tokio::sync::Mutex<Option<WarmLlamaServer>>> =
     tokio::sync::OnceCell::const_new();
 
+#[cfg(not(target_os = "android"))]
+static WARM_EMBED_SERVER: tokio::sync::OnceCell<tokio::sync::Mutex<Option<WarmLlamaServer>>> =
+    tokio::sync::OnceCell::const_new();
+
+/// Locate downloaded offline `multilingual-e5-small` embedding GGUF model if present.
+pub fn resolve_embedding_model_path(models_dir: &Path) -> Option<PathBuf> {
+    for name in [
+        "multilingual-e5-small-Q8_0.gguf",
+        "multilingual-e5-small-q8_0.gguf",
+        "multilingual-e5-small.gguf",
+    ] {
+        let p = models_dir.join(name);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Compute a normalized 384-d multilingual semantic vector (`query:` / `passage:`) using `llama-server --embeddings`.
+pub async fn compute_embedding(models_dir: &Path, text: &str, is_query: bool) -> Result<Vec<f32>> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (models_dir, text, is_query);
+        Err(LocalFlowError::Llm(
+            "Embedding model execution runs on desktop PC; FTS5 search remains active.".into(),
+        ))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let Some(model_path) = resolve_embedding_model_path(models_dir) else {
+            return Err(LocalFlowError::Config(
+                "Embedding model not downloaded yet.".into(),
+            ));
+        };
+        let bins = resolve_or_bootstrap_llama_bins(models_dir)
+            .await
+            .ok_or_else(|| LocalFlowError::Llm("llama-server runtime unavailable.".into()))?;
+        let server_bin = bins
+            .server_bin
+            .ok_or_else(|| LocalFlowError::Llm("llama-server binary unavailable.".into()))?;
+
+        let port = ensure_warm_embed_server(&server_bin, &bins.bin_dir, &model_path)
+            .await
+            .map_err(LocalFlowError::Llm)?;
+
+        let prefixed = if is_query {
+            format!("query: {}", text.trim())
+        } else {
+            format!("passage: {}", text.trim())
+        };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| LocalFlowError::Network(e.to_string()))?;
+        let url = format!("http://127.0.0.1:{port}/v1/embeddings");
+        let resp = client
+            .post(&url)
+            .json(&serde_json::json!({ "input": prefixed }))
+            .send()
+            .await
+            .map_err(|e| LocalFlowError::Network(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(LocalFlowError::Llm(format!(
+                "Embedding HTTP {}",
+                resp.status()
+            )));
+        }
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| LocalFlowError::Llm(e.to_string()))?;
+        let arr = json["data"][0]["embedding"]
+            .as_array()
+            .ok_or_else(|| LocalFlowError::Llm("Missing embedding vector array".into()))?;
+        let mut vec: Vec<f32> = arr
+            .iter()
+            .filter_map(|v| v.as_f64().map(|x| x as f32))
+            .collect();
+        let norm: f32 = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 1e-8 {
+            for v in &mut vec {
+                *v /= norm;
+            }
+        }
+        Ok(vec)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn ensure_warm_embed_server(
+    server_bin: &Path,
+    bin_dir: &Path,
+    model_path: &Path,
+) -> std::result::Result<u16, String> {
+    let mutex = WARM_EMBED_SERVER
+        .get_or_init(|| async { tokio::sync::Mutex::new(None) })
+        .await;
+    let mut guard = mutex.lock().await;
+    if let Some(existing) = guard.as_mut() {
+        let alive = matches!(existing.child.try_wait(), Ok(None));
+        if alive && existing.model_path == model_path {
+            return Ok(existing.port);
+        }
+    }
+    *guard = None;
+
+    let port = {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("port bind: {e}"))?;
+        listener
+            .local_addr()
+            .map_err(|e| format!("port addr: {e}"))?
+            .port()
+    };
+
+    let threads = optimal_llm_threads().to_string();
+    let mut cmd = std::process::Command::new(server_bin);
+    if bin_dir.is_dir() {
+        cmd.current_dir(bin_dir);
+    }
+    cmd.arg("-m")
+        .arg(model_path)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--embeddings",
+            "--pooling",
+            "mean",
+            "-c",
+            "512",
+            "-t",
+            &threads,
+            "--no-webui",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn embed llama-server: {e}"))?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let health_url = format!("http://127.0.0.1:{port}/health");
+    for _ in 0..160 {
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(format!("embed llama-server exited early with {st}"));
+        }
+        if let Ok(resp) = client.get(&health_url).send().await {
+            if resp.status().is_success() {
+                *guard = Some(WarmLlamaServer {
+                    model_path: model_path.to_path_buf(),
+                    port,
+                    child,
+                });
+                return Ok(port);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err("embed llama-server health timeout".to_string())
+}
+
 /// Warm up the desktop `llama-server` in RAM with the selected GGUF model.
 pub async fn prewarm_local_llm(models_dir: &Path, model_id: &str) {
     #[cfg(not(target_os = "android"))]
@@ -1940,4 +2320,405 @@ mod tests {
             .prompt_directive()
             .contains("Bengali (বাংলা)"));
     }
+
+    #[test]
+    fn translation_direction_auto_and_prompts_preserve_constraints() {
+        assert_eq!(
+            resolve_translation_direction(
+                "আজকে আমার API endpoint ডিপ্লয় করতে হবে",
+                TranslationDirection::Auto
+            ),
+            TranslationDirection::BnToEn
+        );
+        assert_eq!(
+            resolve_translation_direction(
+                "Let us review the pull request tomorrow morning",
+                TranslationDirection::Auto
+            ),
+            TranslationDirection::EnToBn
+        );
+        let p_en = build_translation_system_prompt(TranslationDirection::BnToEn, FlowStyle::Formal);
+        assert!(p_en.contains("English"));
+        assert!(p_en.contains("code identifiers"));
+        assert!(p_en.contains("URLs"));
+        assert!(!has_usable_llm(&LlmProviderConfig::DeterministicOnly));
+    }
+
+    #[test]
+    fn bn_proofread_handles_five_bad_bangla_sentences_safely_offline() {
+        let bad_cases = [
+            // Wrong kar + missing yuktakshar
+            "আমী কালকে অভিস যাব এবং মিতিং করব।",
+            // Missing yuktakshar + spelling mistake
+            "বিজ্ঞান আর পযুক্তি আমাদের জিবন সহজ করছে।",
+            // Wrong anusvara / chandrabindu + verb spelling
+            "আপনারা সবাই ভলো থাকবেন আশা কোরি।",
+            // English-mix punctuation & spacing
+            "আজকে Rust এবং GitHub দিয়ে ভয়েস অ্যাপ আপডেট করব কমা ঠিক আছে দাঁড়ি",
+            // Spoken mixed Banglish grammar
+            "দয়া করে ডাটাবেস ব্যাকআপ টা চ্যাক করো এবং আমাকে জানায়ো।",
+        ];
+
+        assert!(BN_PROOFREAD_DIRECTIVE.contains("Do NOT translate"));
+        assert!(BN_PROOFREAD_DIRECTIVE.contains("yuktakshar"));
+        assert!(BN_PROOFREAD_DIRECTIVE.contains("Banglish"));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for sample in bad_cases {
+            // Confirm spoken punctuation & Bengali detection work without corrupting Banglish script
+            let cleaned = apply_spoken_punctuation(sample);
+            assert!(is_predominantly_bengali(&cleaned));
+            // Without an LLM model downloaded, proofread gracefully returns Config error instead of hanging/panicking
+            let res = rt.block_on(proofread_bengali_text(
+                &cleaned,
+                &LlmProviderConfig::DeterministicOnly,
+            ));
+            assert!(res.is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local GGUF model on disk"]
+    async fn integration_local_gguf_proofread_and_translate() {
+        let Some(dir) = get_models_dir() else {
+            return;
+        };
+        let Some(model_id) = ["qwen3-1.7b-instruct-q4", "gemma-3-4b-it-q4"]
+            .into_iter()
+            .find(|id| resolve_gguf_model_path(&dir, id).is_some())
+        else {
+            return;
+        };
+        let cfg = LlmProviderConfig::LocalLlamaCpp {
+            model_id: model_id.into(),
+        };
+        let proof = proofread_bengali_text("আমী কালকে অফিসে যাব এবং মিটিং করব।", &cfg)
+            .await
+            .unwrap();
+        assert!(!proof.trim().is_empty());
+        let tr = translate_text(
+            "আজকে বিকেল চারটায় মিটিং আছে।",
+            TranslationDirection::BnToEn,
+            FlowStyle::Formal,
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert!(tr.is_ascii() || !tr.is_empty());
+    }
+
+    #[test]
+    fn post_dictation_chips_offline_fallbacks_work_and_preserve_todos() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let det = LlmProviderConfig::DeterministicOnly;
+
+        let formal = rt
+            .block_on(run_post_dictation_chip(
+                "Make formal",
+                "um let us deploy tomorrow",
+                &det,
+            ))
+            .unwrap();
+        assert_eq!(formal, "Let us deploy tomorrow.");
+
+        let shorter = rt
+            .block_on(run_post_dictation_chip(
+                "Make shorter",
+                "um I mean let us ship today.",
+                &det,
+            ))
+            .unwrap();
+        assert_eq!(shorter, "Let us ship today.");
+
+        let todos = rt
+            .block_on(run_post_dictation_chip(
+                "Extract todos",
+                "Check build logs। Update readme.",
+                &det,
+            ))
+            .unwrap();
+        assert!(todos.contains("- [ ] Check build logs"));
+        assert!(todos.contains("- [ ] Update readme"));
+
+        let tr_err = rt.block_on(run_post_dictation_chip(
+            "বাংলা⇄EN Translate",
+            "আজকে মিটিং আছে।",
+            &det,
+        ));
+        assert!(tr_err.is_err());
+    }
+
+    #[test]
+    fn parses_english_and_bengali_relative_due_dates_without_guessing() {
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc); // Thursday
+
+        let (t1, d1) = parse_action_item_with_due("- [ ] Finish the report by Friday 3pm", base);
+        assert_eq!(t1, "Finish the report by Friday 3pm");
+        assert_eq!(d1.unwrap().to_rfc3339(), "2026-12-18T15:00:00+00:00");
+
+        let (t2, d2) = parse_action_item_with_due("- [ ] কাল সকাল ৯টায় ক্লায়েন্ট কল", base);
+        assert!(t2.contains("কাল সকাল"));
+        assert_eq!(d2.unwrap().to_rfc3339(), "2026-12-18T09:00:00+00:00");
+
+        let (_, d3) = parse_action_item_with_due("- [ ] পরশু বিকাল ৪টায় ডিপ্লয়", base);
+        assert_eq!(d3.unwrap().to_rfc3339(), "2026-12-19T16:00:00+00:00");
+
+        let (t4, d4) =
+            parse_action_item_with_due("- [ ] Submit tax audit · due: 2026-12-22T14:30:00Z", base);
+        assert_eq!(t4, "Submit tax audit");
+        assert_eq!(d4.unwrap().to_rfc3339(), "2026-12-22T14:30:00+00:00");
+
+        let (t5, d5) = parse_action_item_with_due("- [ ] Review architecture docs", base);
+        assert_eq!(t5, "Review architecture docs");
+        assert!(d5.is_none());
+    }
+
+    #[test]
+    fn generates_valid_rfc5545_ics_with_vtodo_and_valarm() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let due = chrono::DateTime::parse_from_rfc3339("2026-12-18T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let todos = vec![TodoItem {
+            id: "todo-42".into(),
+            meeting_id: Some("meet-7".into()),
+            title: "Ship release, check notes".into(),
+            status: "open".into(),
+            sort_order: 0,
+            created_at: now,
+            modified_at: now,
+            due_at: Some(due),
+            remind_at: Some(due),
+            fired_at: None,
+        }];
+        let ics = generate_meeting_ics("Weekly Sync", "meet-7", &todos, now);
+        assert!(ics.contains("BEGIN:VCALENDAR"));
+        assert!(ics.contains("BEGIN:VTODO"));
+        assert!(ics.contains("UID:todo-42@localflow.app"));
+        assert!(ics.contains("DUE:20261218T150000Z"));
+        assert!(ics.contains("BEGIN:VALARM"));
+        assert!(ics.contains("TRIGGER:-PT0M"));
+        assert!(ics.contains("END:VTODO"));
+        assert!(ics.contains("END:VCALENDAR"));
+    }
+}
+
+fn normalize_bengali_digits(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '০' => '0',
+            '১' => '1',
+            '২' => '2',
+            '৩' => '3',
+            '৪' => '4',
+            '৫' => '5',
+            '৬' => '6',
+            '৭' => '7',
+            '৮' => '8',
+            '৯' => '9',
+            other => other,
+        })
+        .collect()
+}
+
+fn extract_time_hint(text: &str) -> Option<NaiveTime> {
+    let norm = normalize_bengali_digits(text).to_ascii_lowercase();
+    static RE_BN_TIME: OnceLock<Regex> = OnceLock::new();
+    let re_bn = RE_BN_TIME.get_or_init(|| {
+        Regex::new(r"(সকাল|দুপুর|বিকাল|বিকেল|সন্ধ্যা|রাত)\s*(\d{1,2})(?::(\d{2}))?\s*টা").unwrap()
+    });
+    if let Some(caps) = re_bn.captures(&norm) {
+        let period = &caps[1];
+        let mut h: u32 = caps[2].parse().ok()?;
+        let m: u32 = caps
+            .get(3)
+            .and_then(|v| v.as_str().parse().ok())
+            .unwrap_or(0);
+        if matches!(period, "বিকাল" | "বিকেল" | "সন্ধ্যা" | "রাত" | "দুপুর")
+            && h >= 1
+            && h < 12
+        {
+            h += 12;
+        }
+        if let Some(t) = NaiveTime::from_hms_opt(h.min(23), m.min(59), 0) {
+            return Some(t);
+        }
+    }
+
+    static RE_EN_TIME: OnceLock<Regex> = OnceLock::new();
+    let re_en =
+        RE_EN_TIME.get_or_init(|| Regex::new(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b").unwrap());
+    if let Some(caps) = re_en.captures(&norm) {
+        let mut h: u32 = caps[1].parse().ok()?;
+        let m: u32 = caps
+            .get(2)
+            .and_then(|v| v.as_str().parse().ok())
+            .unwrap_or(0);
+        let ap = &caps[3];
+        if ap == "pm" && h < 12 {
+            h += 12;
+        } else if ap == "am" && h == 12 {
+            h = 0;
+        }
+        if let Some(t) = NaiveTime::from_hms_opt(h.min(23), m.min(59), 0) {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// Parse an extracted action item (`- [ ] Task · due: <ISO>` or explicit EN/বাংলা deadline keywords).
+/// Unknown dates strictly return `None` without guessing.
+pub fn parse_action_item_with_due(
+    raw_line: &str,
+    reference: DateTime<Utc>,
+) -> (String, Option<DateTime<Utc>>) {
+    let stripped = raw_line
+        .trim()
+        .trim_start_matches("- [ ] ")
+        .trim_start_matches("* [ ] ")
+        .trim();
+
+    if let Some(pos) = stripped.to_ascii_lowercase().find("· due:") {
+        let clean_title = stripped[..pos].trim().to_string();
+        let raw_date = stripped[pos + "· due:".len()..].trim();
+        let parsed = DateTime::parse_from_rfc3339(raw_date)
+            .map(|dt| dt.with_timezone(&Utc))
+            .ok()
+            .or_else(|| {
+                NaiveDate::parse_from_str(raw_date, "%Y-%m-%d")
+                    .ok()
+                    .and_then(|d| d.and_hms_opt(9, 0, 0))
+                    .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+            })
+            .or_else(|| {
+                NaiveDateTime::parse_from_str(raw_date, "%Y-%m-%dT%H:%M:%S")
+                    .ok()
+                    .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+            });
+        if !clean_title.is_empty() {
+            return (clean_title, parsed);
+        }
+    }
+
+    let time =
+        extract_time_hint(stripped).unwrap_or_else(|| NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+    let low = stripped.to_ascii_lowercase();
+    let ref_date = reference.date_naive();
+
+    // Explicit YYYY-MM-DD in line
+    static RE_ISO_DATE: OnceLock<Regex> = OnceLock::new();
+    let re_iso = RE_ISO_DATE.get_or_init(|| Regex::new(r"\b(20\d{2}-\d{2}-\d{2})\b").unwrap());
+    if let Some(caps) = re_iso.captures(&low) {
+        if let Ok(d) = NaiveDate::parse_from_str(&caps[1], "%Y-%m-%d") {
+            let dt = DateTime::<Utc>::from_naive_utc_and_offset(d.and_time(time), Utc);
+            return (stripped.to_string(), Some(dt));
+        }
+    }
+
+    // Relative days (EN + বাংলা)
+    let day_offset = if stripped.contains("পরশু") || low.contains("day after tomorrow") {
+        Some(2)
+    } else if stripped.contains("আগামীকাল") || stripped.contains("কাল") || low.contains("tomorrow")
+    {
+        Some(1)
+    } else if stripped.contains("আজকে") || stripped.contains("আজ") || low.contains("today")
+    {
+        Some(0)
+    } else {
+        None
+    };
+    if let Some(days) = day_offset {
+        let target = ref_date + chrono::Duration::days(days);
+        let dt = DateTime::<Utc>::from_naive_utc_and_offset(target.and_time(time), Utc);
+        return (stripped.to_string(), Some(dt));
+    }
+
+    // Weekday names (Monday..Sunday)
+    let weekdays = [
+        ("monday", Weekday::Mon),
+        ("tuesday", Weekday::Tue),
+        ("wednesday", Weekday::Wed),
+        ("thursday", Weekday::Thu),
+        ("friday", Weekday::Fri),
+        ("saturday", Weekday::Sat),
+        ("sunday", Weekday::Sun),
+    ];
+    for (name, wd) in weekdays {
+        if low.contains(name) {
+            let force_next = low.contains(&format!("next {name}"));
+            let cur_num = ref_date.weekday().num_days_from_monday() as i64;
+            let tgt_num = wd.num_days_from_monday() as i64;
+            let mut delta = (tgt_num - cur_num).rem_euclid(7);
+            if delta == 0 || force_next {
+                delta += 7;
+            }
+            let target = ref_date + chrono::Duration::days(delta);
+            let dt = DateTime::<Utc>::from_naive_utc_and_offset(target.and_time(time), Utc);
+            return (stripped.to_string(), Some(dt));
+        }
+    }
+
+    (stripped.to_string(), None)
+}
+
+fn escape_ics_text(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+}
+
+/// Generate a valid RFC 5545 `.ics` calendar file with `VTODO` + `VALARM` items for a meeting.
+pub fn generate_meeting_ics(
+    meeting_title: &str,
+    meeting_id: &str,
+    todos: &[TodoItem],
+    now: DateTime<Utc>,
+) -> String {
+    let dtstamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let desc = escape_ics_text(&format!("Meeting: {meeting_title} ({meeting_id})"));
+    let mut lines = vec![
+        "BEGIN:VCALENDAR".to_string(),
+        "VERSION:2.0".to_string(),
+        "PRODID:-//Local Flow//Meeting Action Items//EN".to_string(),
+        "CALSCALE:GREGORIAN".to_string(),
+    ];
+
+    for t in todos {
+        let status = if t.status == "done" {
+            "COMPLETED"
+        } else {
+            "NEEDS-ACTION"
+        };
+        let summary = escape_ics_text(&t.title);
+        lines.push("BEGIN:VTODO".to_string());
+        lines.push(format!("UID:{}@localflow.app", t.id));
+        lines.push(format!("DTSTAMP:{dtstamp}"));
+        lines.push(format!("SUMMARY:{summary}"));
+        lines.push(format!("DESCRIPTION:{desc}"));
+        lines.push(format!("STATUS:{status}"));
+
+        let effective_due = t.due_at.or(t.remind_at);
+        if let Some(due) = effective_due {
+            let formatted = due.format("%Y%m%dT%H%M%SZ").to_string();
+            lines.push(format!("DTSTART:{formatted}"));
+            lines.push(format!("DUE:{formatted}"));
+        }
+        if t.remind_at.is_some() {
+            lines.push("BEGIN:VALARM".to_string());
+            lines.push("ACTION:DISPLAY".to_string());
+            lines.push(format!("DESCRIPTION:Reminder: {summary}"));
+            lines.push("TRIGGER:-PT0M".to_string());
+            lines.push("END:VALARM".to_string());
+        }
+        lines.push("END:VTODO".to_string());
+    }
+
+    lines.push("END:VCALENDAR".to_string());
+    lines.join("\r\n") + "\r\n"
 }

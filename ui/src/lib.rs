@@ -16,7 +16,8 @@ use crate::components::onboarding::OnboardingView;
 use crate::components::overlay::{ContextMenuView, OverlayView};
 use leptos::prelude::*;
 use local_flow_core::{
-    AndroidPermissionStatus, DictationPhase, NotificationItem, SharedAppState, ThemeMode, UserPrefs,
+    AndroidPermissionStatus, DictationPhase, KbSearchResult, NotificationItem, SharedAppState,
+    ThemeMode, UserPrefs,
 };
 use serde::Serialize;
 use wasm_bindgen::closure::Closure;
@@ -25,6 +26,12 @@ use wasm_bindgen::JsCast;
 #[derive(Serialize)]
 struct UpdatePrefsArg {
     prefs: UserPrefs,
+}
+
+#[derive(Serialize)]
+struct KbSearchArg {
+    query: String,
+    limit: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -187,6 +194,31 @@ fn HubShell(
     let (sidebar_collapsed, set_sidebar_collapsed) = signal(false);
     let (notif_open, set_notif_open) = signal(false);
     let (notifs, set_notifs) = signal::<Vec<NotificationItem>>(Vec::new());
+    let (kb_query, set_kb_query) = signal(String::new());
+    let (kb_results, set_kb_results) = signal::<Vec<KbSearchResult>>(Vec::new());
+    let (kb_open, set_kb_open) = signal(false);
+
+    let run_kb_search = move |q: String| {
+        if q.trim().is_empty() {
+            set_kb_results.set(Vec::new());
+            set_kb_open.set(false);
+            return;
+        }
+        set_kb_open.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(hits) = tauri_bridge::invoke::<_, Vec<KbSearchResult>>(
+                "search_knowledge_base",
+                &KbSearchArg {
+                    query: q,
+                    limit: Some(15),
+                },
+            )
+            .await
+            {
+                set_kb_results.set(hits);
+            }
+        });
+    };
 
     let set_quick_lang = move |mode: &'static str| {
         let mut p = state.get().prefs;
@@ -433,6 +465,24 @@ fn HubShell(
                                     }
                                 }}
                             </button>
+                            <div class="desktop-only" style="position:relative;flex:1;max-width:300px;margin-left:6px;">
+                                <input
+                                    class="input"
+                                    style="height:32px;padding:4px 10px;font-size:0.82rem;"
+                                    placeholder="Search all notes, history & meetings…"
+                                    prop:value=kb_query
+                                    on:input=move |ev| {
+                                        let q = event_target_value(&ev);
+                                        set_kb_query.set(q.clone());
+                                        run_kb_search(q);
+                                    }
+                                    on:focus=move |_| {
+                                        if !kb_query.get_untracked().trim().is_empty() {
+                                            set_kb_open.set(true);
+                                        }
+                                    }
+                                />
+                            </div>
                         </div>
 
                         <div class="header-actions">
@@ -487,6 +537,56 @@ fn HubShell(
                             </button>
                         </div>
                     </header>
+
+                    <Show when=move || kb_open.get()>
+                        <div style="position:fixed;top:62px;left:240px;right:24px;max-width:540px;max-height:420px;overflow-y:auto;z-index:55;" class="card">
+                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                                <span style="font-weight:600;font-size:0.88rem;">"Knowledge Base Search"</span>
+                                <button class="btn btn-sm btn-ghost" on:click=move |_| set_kb_open.set(false)><IconClose size=13 /></button>
+                            </div>
+                            <Show
+                                when=move || !kb_results.get().is_empty()
+                                fallback=|| view! { <div style="color:var(--ink-muted);font-size:0.84rem;">"No matches found across History, Notes, or Meetings."</div> }
+                            >
+                                {move || {
+                                    let all = kb_results.get();
+                                    [("history", "Dictation History", "home"), ("note", "Scratchpad Notes", "scratchpad"), ("meeting", "Meetings & Videos", "notetaker")]
+                                        .into_iter()
+                                        .filter_map(|(st, heading, target_tab)| {
+                                            let items: Vec<_> = all.iter().filter(|r| r.source_type == st).cloned().collect();
+                                            if items.is_empty() {
+                                                None
+                                            } else {
+                                                Some(view! {
+                                                    <div style="margin-bottom:10px;">
+                                                        <div class="stat-label" style="margin-bottom:4px;">{heading}</div>
+                                                        {items.into_iter().map(|hit| {
+                                                            let ts: String = hit.created_at.chars().take(16).collect();
+                                                            view! {
+                                                                <button
+                                                                    style="display:block;width:100%;text-align:left;padding:7px 9px;margin-bottom:4px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--bg-elevated);cursor:pointer;"
+                                                                    on:click=move |_| {
+                                                                        set_kb_open.set(false);
+                                                                        navigate_to(target_tab);
+                                                                    }
+                                                                >
+                                                                    <div style="display:flex;justify-content:space-between;gap:8px;font-size:0.78rem;color:var(--ink-muted);">
+                                                                        <strong>{hit.source_title}</strong>
+                                                                        <span>{ts}</span>
+                                                                    </div>
+                                                                    <div style="font-size:0.83rem;margin-top:2px;color:var(--ink-primary);">{hit.snippet}</div>
+                                                                </button>
+                                                            }
+                                                        }).collect_view()}
+                                                    </div>
+                                                })
+                                            }
+                                        })
+                                        .collect_view()
+                                }}
+                            </Show>
+                        </div>
+                    </Show>
 
                     <Show when=move || notif_open.get()>
                         <div style="position:fixed;top:64px;right:24px;width:320px;z-index:50;" class="card">

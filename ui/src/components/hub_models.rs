@@ -143,9 +143,9 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 }
                 set_notice.set(Some(format!("Activated Offline AI model '{id}' ✓")));
             }
-            ModelKind::VadSilero => {
+            ModelKind::VadSilero | ModelKind::Embedding => {
                 set_notice.set(Some(
-                    "Silero VAD is active automatically whenever speech is captured ✓".into(),
+                    "Model is active automatically once downloaded ✓".into(),
                 ));
                 return;
             }
@@ -238,18 +238,20 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                 }
                             }
                             ModelKind::VadSilero => Some(("VAD Engine", "")),
+                            ModelKind::Embedding => Some(("বাংলা + EN KB", "chip-active")),
                         };
                         let kind_label = match kind {
                             ModelKind::AsrWhisper => "Speech",
                             ModelKind::VadSilero => "VAD",
                             ModelKind::LlmGguf => "AI",
+                            ModelKind::Embedding => "KB Embed",
                         };
                         view! {
                             <div class=move || {
                                 let is_active = match kind {
                                     ModelKind::AsrWhisper => active_asr_id().as_deref() == Some(model_id.as_str()),
                                     ModelKind::LlmGguf => active_llm_id().as_deref() == Some(model_id.as_str()),
-                                    ModelKind::VadSilero => false,
+                                    ModelKind::VadSilero | ModelKind::Embedding => false,
                                 };
                                 if is_active {
                                     "model-row is-active"
@@ -324,10 +326,10 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                             let is_active = match kind {
                                                 ModelKind::AsrWhisper => active_asr_id().as_deref() == Some(id_b.as_str()),
                                                 ModelKind::LlmGguf => active_llm_id().as_deref() == Some(id_b.as_str()),
-                                                ModelKind::VadSilero => true,
+                                                ModelKind::VadSilero | ModelKind::Embedding => true,
                                             };
                                             if is_active {
-                                                let badge_text = if matches!(kind, ModelKind::VadSilero) {
+                                                let badge_text = if matches!(kind, ModelKind::VadSilero | ModelKind::Embedding) {
                                                     "Ready ✓"
                                                 } else {
                                                     "Active ✓"

@@ -15,6 +15,7 @@ pub enum ShortcutAction {
     Polish,
     PolishPrompt1,
     ViewDiff,
+    ToggleTranslation,
 }
 
 /// Events emitted by the shortcut state machine to the orchestrator.
@@ -32,6 +33,7 @@ pub enum ShortcutEvent {
     TriggerPolish,
     TriggerCustomPolish,
     ViewDiff,
+    ToggleTranslation,
 }
 
 /// Pure deterministic state machine supporting:
@@ -148,6 +150,10 @@ impl ShortcutStateMachine {
         }
         if self.matches_exact(ShortcutAction::ViewDiff) {
             events.push(ShortcutEvent::ViewDiff);
+            return events;
+        }
+        if self.matches_exact(ShortcutAction::ToggleTranslation) {
+            events.push(ShortcutEvent::ToggleTranslation);
             return events;
         }
 
@@ -311,6 +317,24 @@ mod tests {
         assert_eq!(
             sm.on_key_down("Super", 360),
             vec![ShortcutEvent::ToggleHandsFree]
+        );
+    }
+
+    #[test]
+    fn toggle_translation_shortcut_fires_when_assigned() {
+        let mut entries = default_shortcuts();
+        if let Some(t) = entries
+            .iter_mut()
+            .find(|e| e.action == ShortcutAction::ToggleTranslation)
+        {
+            t.keys = vec!["Alt".into(), "KeyT".into()];
+            t.label = "Alt+T".into();
+        }
+        let mut sm = ShortcutStateMachine::new(&entries, true);
+        assert!(sm.on_key_down("Alt", 100).is_empty());
+        assert_eq!(
+            sm.on_key_down("KeyT", 120),
+            vec![ShortcutEvent::ToggleTranslation]
         );
     }
 }

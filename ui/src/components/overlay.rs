@@ -16,6 +16,11 @@ struct OverlaySizeArgs {
     height: f64,
 }
 
+#[derive(Serialize)]
+struct RunChipArgs {
+    chip: String,
+}
+
 /// Keep the transparent overlay window glued to its content so no dead
 /// transparent padding is ever left floating on the desktop.
 fn sync_overlay_size(width: f64, height: f64) {
@@ -31,12 +36,28 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
     let meeting = move || state.get().meeting_phase;
     let levels = move || state.get().audio_levels;
     let show_always = move || state.get().prefs.show_flow_bar_always;
+    let is_translating = move || state.get().is_translating;
+    let flow_notice = move || state.get().flow_bar_notice;
+    let chips_visible = move || {
+        let s = state.get();
+        matches!(s.dictation_phase, DictationPhase::Idle)
+            && s.prefs.action_chips_enabled
+            && !s.prefs.action_chips.is_empty()
+            && s.last_dictation.is_some()
+    };
 
-    // Re-fit the OS window whenever the visible pill changes shape.
+    // Re-fit the OS window whenever the visible pill or action chips change shape.
     Effect::new(move |_| {
+        let has_chips = chips_visible();
         let (w, h) = match phase() {
             DictationPhase::Idle => {
-                if matches!(meeting(), MeetingPhase::Recording { .. }) {
+                if has_chips {
+                    (520.0, 92.0)
+                } else if is_translating() {
+                    (184.0, 44.0)
+                } else if flow_notice().is_some() {
+                    (260.0, 44.0)
+                } else if matches!(meeting(), MeetingPhase::Recording { .. }) {
                     (214.0, 44.0)
                 } else if show_always() {
                     (170.0, 44.0)
@@ -44,7 +65,13 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                     (86.0, 46.0)
                 }
             }
-            DictationPhase::Processing => (164.0, 44.0),
+            DictationPhase::Processing => {
+                if is_translating() {
+                    (184.0, 44.0)
+                } else {
+                    (164.0, 44.0)
+                }
+            }
             DictationPhase::Error(_) => (324.0, 46.0),
             _ => (212.0, 44.0),
         };
@@ -89,15 +116,54 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
         });
     };
 
+    let dismiss_notice = move |ev: web_sys::MouseEvent| {
+        ev.stop_propagation();
+        wasm_bindgen_futures::spawn_local(async {
+            let _ = tauri_bridge::invoke_empty::<()>("dismiss_flow_bar_notice").await;
+        });
+    };
+
+    let dismiss_chips = move |ev: web_sys::MouseEvent| {
+        ev.stop_propagation();
+        wasm_bindgen_futures::spawn_local(async {
+            let _ = tauri_bridge::invoke_empty::<()>("dismiss_action_chips").await;
+        });
+    };
+
+    let undo_chip = move |ev: web_sys::MouseEvent| {
+        ev.stop_propagation();
+        wasm_bindgen_futures::spawn_local(async {
+            let _ = tauri_bridge::invoke_empty::<()>("undo_action_chip").await;
+        });
+    };
+
     // The collapsed orb and the idle pill are click targets, so dragging is
     // exposed through the tray menu instead of a drag region that would eat
     // the click that starts dictation.
 
     view! {
         <div class="overlay-stage" on:contextmenu=open_context_menu>
+            <div class="overlay-stack">
             {move || match phase() {
                 DictationPhase::Idle => {
-                    if let MeetingPhase::Recording { elapsed_secs, .. } = meeting() {
+                    if is_translating() {
+                        view! {
+                            <div class="flow-bar is-processing" title="Translating in background…">
+                                <span class="flow-bar-spin"></span>
+                                <span class="flow-bar-label">"🌐 Translating…"</span>
+                            </div>
+                        }.into_any()
+                    } else if let Some(notice) = flow_notice() {
+                        let notice_title = notice.clone();
+                        view! {
+                            <div class="flow-bar is-notice" title=notice_title on:click=dismiss_notice>
+                                <span class="flow-bar-notice-text">{notice}</span>
+                                <button class="bar-btn bar-btn-ghost" title="Dismiss" on:click=dismiss_notice>
+                                    <IconClose size=11 />
+                                </button>
+                            </div>
+                        }.into_any()
+                    } else if let MeetingPhase::Recording { elapsed_secs, .. } = meeting() {
                         let mins = elapsed_secs / 60;
                         let secs = elapsed_secs % 60;
                         view! {
@@ -229,7 +295,9 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 DictationPhase::Processing => view! {
                     <div class="flow-bar is-processing">
                         <span class="flow-bar-spin"></span>
-                        <span class="flow-bar-label">"Transcribing…"</span>
+                        <span class="flow-bar-label">
+                            {move || if is_translating() { "🌐 Translating…" } else { "Transcribing…" }}
+                        </span>
                     </div>
                 }.into_any(),
                 DictationPhase::Error(msg) => view! {
@@ -239,6 +307,65 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                     </div>
                 }.into_any(),
             }}
+            {move || {
+                if !chips_visible() {
+                    return view! { <span></span> }.into_any();
+                }
+                let s = state.get();
+                let chips = s.prefs.action_chips;
+                let ld = s.last_dictation.unwrap_or_default();
+                let active_chip = ld.active_chip;
+                let can_undo = ld.can_undo;
+                view! {
+                    <div class="action-chips-bar" on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()>
+                        {chips.into_iter().map(|chip| {
+                            let chip_click = chip.clone();
+                            let chip_title = format!("Apply {chip} and re-paste");
+                            let is_busy = active_chip.as_deref() == Some(chip.as_str());
+                            view! {
+                                <button
+                                    class=if is_busy { "chip-btn is-busy" } else { "chip-btn" }
+                                    title=chip_title
+                                    on:click=move |ev: web_sys::MouseEvent| {
+                                        ev.stop_propagation();
+                                        let c = chip_click.clone();
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            let _ = tauri_bridge::invoke::<_, ()>(
+                                                "run_action_chip",
+                                                &RunChipArgs { chip: c },
+                                            ).await;
+                                        });
+                                    }
+                                >
+                                    {if is_busy {
+                                        view! { <span class="chip-spin"></span> }.into_any()
+                                    } else {
+                                        view! { <span></span> }.into_any()
+                                    }}
+                                    <span>{chip}</span>
+                                </button>
+                            }
+                        }).collect_view()}
+                        {if can_undo {
+                            view! {
+                                <button
+                                    class="chip-btn chip-undo"
+                                    title="Restore previous text and re-paste"
+                                    on:click=undo_chip
+                                >
+                                    "✓ Undo"
+                                </button>
+                            }.into_any()
+                        } else {
+                            view! { <span></span> }.into_any()
+                        }}
+                        <button class="chip-close" title="Dismiss action chips" on:click=dismiss_chips>
+                            <IconClose size=10 />
+                        </button>
+                    </div>
+                }.into_any()
+            }}
+            </div>
         </div>
     }
 }

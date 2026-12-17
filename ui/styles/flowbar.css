@@ -26,6 +26,99 @@ body.overlay-body {
   padding: 0;
 }
 
+.overlay-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.action-chips-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  border-radius: 999px;
+  background: rgba(16, 18, 20, 0.94);
+  border: 1px solid rgba(232, 213, 255, 0.24);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.34);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  animation: flow-bar-in 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  max-width: 508px;
+  overflow: hidden;
+}
+
+.chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8f5ff;
+  font-family: var(--font-ui);
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+
+.chip-btn:hover {
+  background: rgba(232, 213, 255, 0.22);
+  border-color: rgba(232, 213, 255, 0.45);
+}
+
+.chip-btn:active {
+  transform: scale(0.95);
+}
+
+.chip-btn.is-busy {
+  background: rgba(232, 213, 255, 0.26);
+  border-color: #e8d5ff;
+}
+
+.chip-btn.chip-undo {
+  background: rgba(52, 168, 132, 0.26);
+  border-color: rgba(52, 168, 132, 0.65);
+  color: #a7f3d0;
+}
+
+.chip-btn.chip-undo:hover {
+  background: rgba(52, 168, 132, 0.42);
+}
+
+.chip-spin {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(253, 251, 242, 0.3);
+  border-top-color: #e8d5ff;
+  animation: flow-spin 0.7s linear infinite;
+}
+
+.chip-close {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(253, 251, 242, 0.7);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.chip-close:hover {
+  background: rgba(239, 68, 68, 0.85);
+  color: #fff;
+}
+
 /* ---- the pill -------------------------------------------------- */
 
 .flow-bar {
@@ -217,6 +310,23 @@ body.overlay-body {
 
 .flow-bar.is-processing {
   padding: 0 16px;
+}
+
+.flow-bar.is-notice {
+  max-width: 256px;
+  border-color: rgba(52, 168, 132, 0.55);
+  padding: 0 6px 0 12px;
+  gap: 6px;
+}
+
+.flow-bar-notice-text {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #a7f3d0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 202px;
 }
 
 .flow-bar.is-error {

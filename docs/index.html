@@ -110,7 +110,7 @@
         <a href="#top" class="brand-link" aria-label="Local Flow Home">
           <img src="assets/svg/local-flow-logo.svg" width="32" height="32" alt="Local Flow Logo" />
           <span class="brand-wordmark">Local Flow</span>
-          <span class="version-chip" id="nav-version-chip">v0.2.9</span>
+          <span class="version-chip" id="nav-version-chip">v0.3.0</span>
         </a>
 
         <nav class="site-nav" aria-label="Main navigation">
@@ -280,7 +280,7 @@
               <text class="wf-curve-text-raw">
                 <textPath href="#lfCurveRaw" startOffset="0%">
                   <animate attributeName="startOffset" from="-100%" to="0%" dur="26s" repeatCount="indefinite" />
-                  উম্ম আজকে বিকাল চারটায় মিটিং, wait না — পাঁচটায় সেট করো &middot; um let's ship v0.2.9 &middot; বাংলা ও English অডিও থেকে অটো সামারি &middot;
+                  উম্ম আজকে বিকাল চারটায় মিটিং, wait না — পাঁচটায় সেট করো &middot; um let's ship v0.3.0 &middot; বাংলা ও English অডিও থেকে অটো সামারি &middot;
                 </textPath>
               </text>
             </svg>
@@ -299,7 +299,7 @@
               <text class="wf-curve-text-clean">
                 <textPath href="#lfCurveClean" startOffset="0%">
                   <animate attributeName="startOffset" from="0%" to="-100%" dur="24s" repeatCount="indefinite" />
-                  আজকে ৫:০০ PM-এ আমাদের মিটিং — ভিডিও নোটস ও Action Items তৈরি। &middot; Ship v0.2.9 — 100% Local &amp; Open Source. &middot; আজকে ৫:০০ PM-এ আমাদের মিটিং &middot;
+                  আজকে ৫:০০ PM-এ আমাদের মিটিং — ভিডিও নোটস ও Action Items তৈরি। &middot; Ship v0.3.0 — 100% Local &amp; Open Source. &middot; আজকে ৫:০০ PM-এ আমাদের মিটিং &middot;
                 </textPath>
               </text>
             </svg>
@@ -380,6 +380,38 @@
               <h3>100% Rust &amp; Android Native</h3>
               <p>Zero telemetry, local SQLite WAL storage with ZIP export/import, plus Android Floating Orb, Accessibility paste, and built-in CMake Whisper.</p>
             </article>
+
+            <article class="feature-card" data-reveal>
+              <div class="feature-icon teal">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l6 6" /><path d="M4 14l6-6 2-3" /><path d="M2 5h12" /><path d="M7 2h1" /><path d="M22 22l-5-10-5 10" /><path d="M14 18h6" /></svg>
+              </div>
+              <h3>Live Translate (বাংলা ⇄ English)</h3>
+              <p>Dictate in বাংলা and paste fluent English (or vice versa) 100% offline with zero paste delay, custom hotkey toggle, and dual history logs.</p>
+            </article>
+
+            <article class="feature-card" data-reveal>
+              <div class="feature-icon lilac">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg>
+              </div>
+              <h3>বাংলা শুদ্ধি (Bangla Proofreader)</h3>
+              <p>One-click transform &amp; auto-proofread fixing বাংলা spelling, কার, যুক্তাক্ষর &amp; grammar while preserving Banglish tech terms cleanly.</p>
+            </article>
+
+            <article class="feature-card" data-reveal>
+              <div class="feature-icon teal">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.65" y2="16.65" /><path d="M8 11h6M11 8v6" /></svg>
+              </div>
+              <h3>Personal Knowledge Base RAG</h3>
+              <p>Global search across all dictations, notes &amp; meetings via SQLite FTS5 + Multilingual E5 semantic vectors, plus cited <em>Ask Everything</em> Q&amp;A.</p>
+            </article>
+
+            <article class="feature-card" data-reveal>
+              <div class="feature-icon lilac">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="17" rx="2.5" /><line x1="16" y1="2" x2="16" y2="6" /><line x1="8" y1="2" x2="8" y2="6" /><line x1="3" y1="10" x2="21" y2="10" /><path d="M9 15l2 2 4-4" /></svg>
+              </div>
+              <h3>Action Chips &amp; Calendar (.ics)</h3>
+              <p>One-tap Flow Bar refinement chips with Undo, EN/বাংলা deadline parsing (<code>কাল</code>, <code>Friday 3pm</code>), OS reminders &amp; RFC 5545 <code>.ics</code> export.</p>
+            </article>
           </div>
         </div>
       </section>
@@ -426,7 +458,7 @@
                 <div class="gm-connector"></div>
                 <div class="gm-output-card">
                   <div class="gm-output-meta" id="guide-output-meta">Instant Cursor Paste</div>
-                  <div class="gm-output-text" id="guide-output-text">"হ্যালো, let's ship Local Flow v0.2.9 today।"</div>
+                  <div class="gm-output-text" id="guide-output-text">"হ্যালো, let's ship Local Flow v0.3.0 today।"</div>
                 </div>
               </div>
             </div>
@@ -671,7 +703,7 @@
               <text class="wf-curve-text-raw">
                 <textPath href="#lfCurveRaw" startOffset="0%">
                   <animate attributeName="startOffset" from="-100%" to="0%" dur="26s" repeatCount="indefinite" />
-                  উম্ম আজকে বিকাল চারটায় মিটিং, wait না — পাঁচটায় সেট করো &middot; um let's ship v0.2.9 &middot; বাংলা ও English অডিও থেকে অটো সামারি &middot;
+                  উম্ম আজকে বিকাল চারটায় মিটিং, wait না — পাঁচটায় সেট করো &middot; um let's ship v0.3.0 &middot; বাংলা ও English অডিও থেকে অটো সামারি &middot;
                 </textPath>
               </text>
             </svg>
@@ -690,7 +722,7 @@
               <text class="wf-curve-text-clean">
                 <textPath href="#lfCurveClean" startOffset="0%">
                   <animate attributeName="startOffset" from="0%" to="-100%" dur="24s" repeatCount="indefinite" />
-                  আজকে ৫:০০ PM-এ আমাদের মিটিং — ভিডিও নোটস ও Action Items তৈরি। &middot; Ship v0.2.9 — 100% Local &amp; Open Source. &middot; আজকে ৫:০০ PM-এ আমাদের মিটিং &middot;
+                  আজকে ৫:০০ PM-এ আমাদের মিটিং — ভিডিও নোটস ও Action Items তৈরি। &middot; Ship v0.3.0 — 100% Local &amp; Open Source. &middot; আজকে ৫:০০ PM-এ আমাদের মিটিং &middot;
                 </textPath>
               </text>
             </svg>
@@ -742,7 +774,7 @@
               </div>
               <div class="form-field">
                 <label for="sup-message">Describe Your Problem</label>
-                <textarea id="sup-message" class="lf-textarea" rows="4" maxlength="4000" placeholder="Tell us your phone/PC model, app version (e.g. v0.2.9), and what happened…" required></textarea>
+                <textarea id="sup-message" class="lf-textarea" rows="4" maxlength="4000" placeholder="Tell us your phone/PC model, app version (e.g. v0.3.0), and what happened…" required></textarea>
               </div>
               <div class="support-actions">
                 <button type="submit" id="sup-submit-btn" class="btn btn-lilac">

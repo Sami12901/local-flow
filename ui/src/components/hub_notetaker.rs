@@ -5,8 +5,8 @@ use crate::components::icons::{
 use crate::tauri_bridge;
 use leptos::prelude::*;
 use local_flow_core::{
-    FolderItem, MeetingItem, MeetingPhase, NotetakerCaptureSource, SharedAppState, TodoItem,
-    UserPrefs,
+    AskNotetakerResponse, FolderItem, KbSearchResult, MeetingItem, MeetingPhase,
+    NotetakerCaptureSource, SharedAppState, TodoItem, UserPrefs,
 };
 use serde::Serialize;
 use wasm_bindgen::JsCast;
@@ -15,6 +15,7 @@ use wasm_bindgen::JsCast;
 struct AskArg {
     meeting_id: Option<String>,
     question: String,
+    scope: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -97,6 +98,20 @@ struct SaveMeetingNotesArg {
 struct AddTodoArg {
     meeting_id: Option<String>,
     title: String,
+    due_at: Option<String>,
+    remind_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct UpdateTodoScheduleArg {
+    id: String,
+    due_at: Option<String>,
+    remind_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ExportIcsArg {
+    meeting_id: String,
 }
 
 fn is_timestamp_token(s: &str) -> bool {
@@ -304,8 +319,11 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
     let (folder_filter, set_folder_filter) = signal::<Option<String>>(None);
     let (detail_tab, set_detail_tab) = signal("summary");
     let (ask_input, set_ask_input) = signal(String::new());
+    let (ask_scope, set_ask_scope) = signal("meeting");
     let (ask_answer, set_ask_answer) = signal::<Option<String>>(None);
+    let (ask_citations, set_ask_citations) = signal::<Vec<KbSearchResult>>(Vec::new());
     let (is_asking, set_is_asking) = signal(false);
+    let (ics_notice, set_ics_notice) = signal::<Option<String>>(None);
     let (new_folder_name, set_new_folder_name) = signal(String::new());
     let (transcript_search, set_transcript_search) = signal(String::new());
     let (new_todo, set_new_todo) = signal(String::new());
@@ -438,19 +456,27 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
             return;
         }
         let mid = selected_id.get();
+        let scope = Some(ask_scope.get().to_string());
         set_is_asking.set(true);
         wasm_bindgen_futures::spawn_local(async move {
-            match tauri_bridge::invoke::<_, String>(
+            match tauri_bridge::invoke::<_, AskNotetakerResponse>(
                 "ask_notetaker",
                 &AskArg {
                     meeting_id: mid,
                     question: q,
+                    scope,
                 },
             )
             .await
             {
-                Ok(ans) => set_ask_answer.set(Some(ans)),
-                Err(err) => set_ask_answer.set(Some(err)),
+                Ok(resp) => {
+                    set_ask_answer.set(Some(resp.answer));
+                    set_ask_citations.set(resp.citations);
+                }
+                Err(err) => {
+                    set_ask_answer.set(Some(err));
+                    set_ask_citations.set(Vec::new());
+                }
             }
             set_is_asking.set(false);
         });
@@ -655,12 +681,25 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 </Show>
             </div>
 
-            // Ask Anything Bar
+            // Ask Anything Bar (Scoped: This Meeting or Everything Knowledge Base)
             <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <span class="stat-label">"Ask Anything (Local RAG + AI)"</span>
+                    <div class="segmented">
+                        <button
+                            class=move || if ask_scope.get() == "meeting" { "seg-btn active" } else { "seg-btn" }
+                            on:click=move |_| set_ask_scope.set("meeting")
+                        >"This Note / Meeting"</button>
+                        <button
+                            class=move || if ask_scope.get() == "everything" { "seg-btn active" } else { "seg-btn" }
+                            on:click=move |_| set_ask_scope.set("everything")
+                        >"Everything (KB)"</button>
+                    </div>
+                </div>
                 <div style="display:flex;gap:8px;">
                     <input
                         class="input"
-                        placeholder="Ask anything about your videos & meetings (English বা বাংলা)…"
+                        placeholder="Ask anything about your videos, notes & history (English বা বাংলা)…"
                         prop:value=ask_input
                         on:input=move |ev| set_ask_input.set(event_target_value(&ev))
                         on:keydown=move |ev: web_sys::KeyboardEvent| {
@@ -668,14 +707,21 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                 let q = ask_input.get();
                                 if !q.trim().is_empty() && !is_asking.get() {
                                     let mid = selected_id.get();
+                                    let scope = Some(ask_scope.get().to_string());
                                     set_is_asking.set(true);
                                     wasm_bindgen_futures::spawn_local(async move {
-                                        match tauri_bridge::invoke::<_, String>(
+                                        match tauri_bridge::invoke::<_, AskNotetakerResponse>(
                                             "ask_notetaker",
-                                            &AskArg { meeting_id: mid, question: q },
+                                            &AskArg { meeting_id: mid, question: q, scope },
                                         ).await {
-                                            Ok(ans) => set_ask_answer.set(Some(ans)),
-                                            Err(err) => set_ask_answer.set(Some(err)),
+                                            Ok(resp) => {
+                                                set_ask_answer.set(Some(resp.answer));
+                                                set_ask_citations.set(resp.citations);
+                                            }
+                                            Err(err) => {
+                                                set_ask_answer.set(Some(err));
+                                                set_ask_citations.set(Vec::new());
+                                            }
                                         }
                                         set_is_asking.set(false);
                                     });
@@ -693,6 +739,31 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 <Show when=move || ask_answer.get().is_some()>
                     <div class="card-stone" style="font-size:0.92rem;">
                         {move || render_summary_markdown(&ask_answer.get().unwrap_or_default())}
+                        <Show when=move || !ask_citations.get().is_empty()>
+                            <div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border-subtle);display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                                <span style="font-size:0.75rem;color:var(--ink-muted);font-weight:600;">"Sources:"</span>
+                                {move || ask_citations.get().into_iter().map(|cit| {
+                                    let ts: String = cit.created_at.chars().take(10).collect();
+                                    let lbl = format!("[{} · {} · {}]", cit.source_type, cit.source_title, ts);
+                                    let sid = cit.source_id.clone();
+                                    let stype = cit.source_type.clone();
+                                    view! {
+                                        <button
+                                            class="btn btn-sm btn-ghost"
+                                            style="font-size:0.74rem;padding:2px 8px;"
+                                            on:click=move |_| {
+                                                if stype == "meeting" {
+                                                    set_selected_id.set(Some(sid.clone()));
+                                                    set_detail_tab.set("summary");
+                                                }
+                                            }
+                                        >
+                                            {lbl}
+                                        </button>
+                                    }
+                                }).collect_view()}
+                            </div>
+                        </Show>
                     </div>
                 </Show>
             </div>
@@ -1068,6 +1139,7 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                     },
                                     _ => {
                                         let mid_add = mid_todo.clone();
+                                        let mid_ics = mid_todo.clone();
                                         let visible_todos = move || {
                                             let all = todo_scope_all.get();
                                             let sid = selected_id.get();
@@ -1077,11 +1149,11 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                         };
                                         view! {
                                         <div style="display:flex;flex-direction:column;gap:10px;">
-                                            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                                            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
                                                 <input
                                                     class="input"
                                                     style="flex:1;min-width:180px;"
-                                                    placeholder="Add action item…"
+                                                    placeholder="Add action item (e.g. Review PR tomorrow 3pm)…"
                                                     prop:value=new_todo
                                                     on:input=move |ev| set_new_todo.set(event_target_value(&ev))
                                                 />
@@ -1094,7 +1166,12 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                                         wasm_bindgen_futures::spawn_local(async move {
                                                             let _ = tauri_bridge::invoke::<_, ()>(
                                                                 "add_todo",
-                                                                &AddTodoArg { meeting_id: Some(mid), title: t },
+                                                                &AddTodoArg {
+                                                                    meeting_id: Some(mid),
+                                                                    title: t,
+                                                                    due_at: None,
+                                                                    remind_at: None,
+                                                                },
                                                             ).await;
                                                             set_new_todo.set(String::new());
                                                             refresh();
@@ -1109,17 +1186,65 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                                 >
                                                     {move || if todo_scope_all.get() { "Showing: All Tasks" } else { "Showing: This Note" }}
                                                 </button>
+                                                <button
+                                                    class="btn btn-sm btn-lilac"
+                                                    title="Export Action Items as RFC 5545 .ics calendar file"
+                                                    on:click=move |_| {
+                                                        let mid = mid_ics.clone();
+                                                        wasm_bindgen_futures::spawn_local(async move {
+                                                            match tauri_bridge::invoke::<_, (String, String)>(
+                                                                "export_meeting_ics",
+                                                                &ExportIcsArg { meeting_id: mid },
+                                                            ).await {
+                                                                Ok((path, ics_text)) => {
+                                                                    set_ics_notice.set(Some(format!("Exported .ics calendar file to {path}")));
+                                                                    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                                                                        if let Ok(el) = doc.create_element("a") {
+                                                                            if let Ok(a) = el.dyn_into::<web_sys::HtmlAnchorElement>() {
+                                                                                let encoded = js_sys::encode_uri_component(&ics_text);
+                                                                                a.set_href(&format!("data:text/calendar;charset=utf-8,{encoded}"));
+                                                                                a.set_download("local-flow-todos.ics");
+                                                                                a.click();
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                Err(e) => set_ics_notice.set(Some(format!("Export failed: {e}"))),
+                                                            }
+                                                        });
+                                                    }
+                                                >
+                                                    <IconDownload size=13 /> "Export .ics"
+                                                </button>
                                             </div>
+                                            <Show when=move || ics_notice.get().is_some()>
+                                                <div class="card-stone" style="font-size:0.82rem;padding:7px 10px;">
+                                                    {move || ics_notice.get().unwrap_or_default()}
+                                                </div>
+                                            </Show>
                                             <For
                                                 each=visible_todos
-                                                key=|t| format!("{}:{}", t.id, t.status)
+                                                key=|t| format!("{}:{}:{:?}:{:?}", t.id, t.status, t.due_at, t.remind_at)
                                                 children=move |t| {
                                                     let is_done = t.status == "done";
                                                     let tid_tog = t.id.clone();
                                                     let tid_del = t.id.clone();
+                                                    let tid_due = t.id.clone();
+                                                    let tid_rem = t.id.clone();
+                                                    let due_input_val = t
+                                                        .due_at
+                                                        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%dT%H:%M").to_string())
+                                                        .unwrap_or_default();
+                                                    let rem_cur = t.remind_at.map(|r| r.to_rfc3339());
+                                                    let due_cur_for_rem = t.due_at.map(|d| d.to_rfc3339());
+                                                    let has_remind = t.remind_at.is_some();
+                                                    let min_remind = (chrono::Utc::now() + chrono::Duration::minutes(1))
+                                                        .with_timezone(&chrono::Local)
+                                                        .format("%Y-%m-%dT%H:%M")
+                                                        .to_string();
                                                     view! {
-                                                        <div class="history-row" style="padding:10px 14px;align-items:center;">
-                                                            <label style="display:flex;align-items:center;gap:10px;cursor:pointer;flex:1;">
+                                                        <div class="history-row" style="padding:10px 14px;align-items:center;flex-wrap:wrap;gap:8px;">
+                                                            <label style="display:flex;align-items:center;gap:10px;cursor:pointer;flex:1;min-width:190px;">
                                                                 <input
                                                                     type="checkbox"
                                                                     prop:checked=is_done
@@ -1138,22 +1263,83 @@ pub fn HubNotetakerView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                                                     {t.title.clone()}
                                                                 </span>
                                                             </label>
-                                                            <button
-                                                                class="btn btn-sm btn-ghost"
-                                                                title="Delete action item"
-                                                                on:click=move |_| {
-                                                                    let id = tid_del.clone();
-                                                                    wasm_bindgen_futures::spawn_local(async move {
-                                                                        let _ = tauri_bridge::invoke::<_, ()>(
-                                                                            "delete_todo",
-                                                                            &MeetingIdOnlyArg { id },
-                                                                        ).await;
-                                                                        refresh();
-                                                                    });
-                                                                }
-                                                            >
-                                                                <IconTrash size=13 />
-                                                            </button>
+                                                            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                                                {t.due_at.map(|d| view! {
+                                                                    <span class="mono-badge" title="Due Date">
+                                                                        {d.with_timezone(&chrono::Local).format("%b %d · %H:%M").to_string()}
+                                                                    </span>
+                                                                })}
+                                                                <input
+                                                                    type="datetime-local"
+                                                                    class="input"
+                                                                    style="padding:3px 7px;font-size:0.76rem;width:auto;"
+                                                                    title="Set due date & time"
+                                                                    min=min_remind
+                                                                    prop:value=due_input_val.clone()
+                                                                    on:change=move |ev| {
+                                                                        let v = event_target_value(&ev);
+                                                                        let id = tid_due.clone();
+                                                                        let rem = if has_remind { rem_cur.clone() } else { None };
+                                                                        wasm_bindgen_futures::spawn_local(async move {
+                                                                            let _ = tauri_bridge::invoke::<_, ()>(
+                                                                                "update_todo_schedule",
+                                                                                &UpdateTodoScheduleArg {
+                                                                                    id,
+                                                                                    due_at: if v.is_empty() { None } else { Some(v) },
+                                                                                    remind_at: rem,
+                                                                                },
+                                                                            ).await;
+                                                                            refresh();
+                                                                        });
+                                                                    }
+                                                                />
+                                                                <button
+                                                                    class=if has_remind { "btn btn-sm btn-teal" } else { "btn btn-sm" }
+                                                                    title=if has_remind { "Reminder scheduled (click to clear)" } else { "Schedule desktop reminder" }
+                                                                    on:click=move |_| {
+                                                                        let id = tid_rem.clone();
+                                                                        let due_s = due_cur_for_rem.clone();
+                                                                        let next_rem = if has_remind {
+                                                                            None
+                                                                        } else {
+                                                                            Some(
+                                                                                due_s.clone().unwrap_or_else(|| {
+                                                                                    (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339()
+                                                                                }),
+                                                                            )
+                                                                        };
+                                                                        wasm_bindgen_futures::spawn_local(async move {
+                                                                            let _ = tauri_bridge::invoke::<_, ()>(
+                                                                                "update_todo_schedule",
+                                                                                &UpdateTodoScheduleArg {
+                                                                                    id,
+                                                                                    due_at: due_s,
+                                                                                    remind_at: next_rem,
+                                                                                },
+                                                                            ).await;
+                                                                            refresh();
+                                                                        });
+                                                                    }
+                                                                >
+                                                                    {if has_remind { "🔔 On" } else { "🔔 Remind" }}
+                                                                </button>
+                                                                <button
+                                                                    class="btn btn-sm btn-ghost"
+                                                                    title="Delete action item"
+                                                                    on:click=move |_| {
+                                                                        let id = tid_del.clone();
+                                                                        wasm_bindgen_futures::spawn_local(async move {
+                                                                            let _ = tauri_bridge::invoke::<_, ()>(
+                                                                                "delete_todo",
+                                                                                &MeetingIdOnlyArg { id },
+                                                                            ).await;
+                                                                            refresh();
+                                                                        });
+                                                                    }
+                                                                >
+                                                                    <IconTrash size=13 />
+                                                                </button>
+                                                            </div>
                                                         </div>
                                                     }
                                                 }

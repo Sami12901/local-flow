@@ -2,7 +2,7 @@ use crate::components::brand::{FlowMark, MicMark, SparkleMark};
 use crate::components::icons::{IconAlert, IconCheck, IconClose, IconDownload};
 use crate::tauri_bridge;
 use leptos::prelude::*;
-use local_flow_core::{DictationPhase, HistoryItem, SharedAppState, ShortcutAction};
+use local_flow_core::{DictationPhase, HistoryItem, SharedAppState, ShortcutAction, TodoItem};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -21,12 +21,18 @@ struct StartDictationArg {
     mode: String,
 }
 
+#[derive(Serialize)]
+struct UpcomingArg {
+    days: Option<i64>,
+}
+
 #[component]
 pub fn HubHomeView(
     state: ReadSignal<SharedAppState>,
     on_navigate: Callback<&'static str>,
 ) -> impl IntoView {
     let (history, set_history) = signal::<Vec<HistoryItem>>(Vec::new());
+    let (upcoming, set_upcoming) = signal::<Vec<(TodoItem, String)>>(Vec::new());
     let (search, set_search) = signal(String::new());
     let (copied_id, set_copied_id) = signal::<Option<String>>(None);
     let (action_error, set_action_error) = signal::<Option<String>>(None);
@@ -36,6 +42,14 @@ pub fn HubHomeView(
             if let Ok(items) = tauri_bridge::invoke_empty::<Vec<HistoryItem>>("list_history").await
             {
                 set_history.set(items);
+            }
+            if let Ok(due) = tauri_bridge::invoke::<_, Vec<(TodoItem, String)>>(
+                "list_upcoming_todos",
+                &UpcomingArg { days: Some(7) },
+            )
+            .await
+            {
+                set_upcoming.set(due);
             }
         });
     };
@@ -74,6 +88,11 @@ pub fn HubHomeView(
             .filter(|h| {
                 q.is_empty()
                     || h.formatted_text.to_lowercase().contains(&q)
+                    || h.translated_text
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&q)
                     || h.asr_text.to_lowercase().contains(&q)
                     || h.app.as_deref().unwrap_or("").to_lowercase().contains(&q)
             })
@@ -309,6 +328,30 @@ pub fn HubHomeView(
                 </div>
             </div>
 
+            <Show when=move || !upcoming.get().is_empty()>
+                <div class="card" style="display:flex;flex-direction:column;gap:8px;padding:12px 14px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;">
+                        <span class="stat-label">"Upcoming Action Items (Next 7 Days)"</span>
+                        <button class="btn btn-sm btn-ghost" on:click=move |_| on_navigate.run("notetaker")>"Open Notetaker →"</button>
+                    </div>
+                    {move || upcoming.get().into_iter().take(5).map(|(todo, meeting_title)| {
+                        let due_str = todo
+                            .due_at
+                            .map(|d| d.format("%b %d · %H:%M UTC").to_string())
+                            .unwrap_or_default();
+                        view! {
+                            <button
+                                style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--bg-elevated);cursor:pointer;text-align:left;"
+                                on:click=move |_| on_navigate.run("notetaker")
+                            >
+                                <span style="font-size:0.86rem;font-weight:500;">{todo.title}</span>
+                                <span class="mono-badge" style="flex-shrink:0;">{format!("{meeting_title} · {due_str}")}</span>
+                            </button>
+                        }
+                    }).collect_view()}
+                </div>
+            </Show>
+
             <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
                 <h2 style="font-family:var(--font-display);font-size:1.5rem;font-weight:400;margin:0;">
                     "Recent Activity"
@@ -380,6 +423,35 @@ pub fn HubHomeView(
                                         <div style="font-size:0.96rem;line-height:1.45;white-space:pre-wrap;">
                                             {display_text}
                                         </div>
+                                        {item.translated_text.clone().map(|tr| {
+                                            let badge = if item.detected_language.as_deref() == Some("bn") {
+                                                "বাংলা→EN"
+                                            } else {
+                                                "Translated"
+                                            };
+                                            let tr_copy = tr.clone();
+                                            view! {
+                                                <div style="margin-top:8px;padding:8px 10px;border-radius:10px;background:var(--bg-elevated);border:1px solid var(--border-subtle);display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                                                    <div style="min-width:0;flex:1;">
+                                                        <span class="mono-badge" style="margin-right:6px;">{badge}</span>
+                                                        <span style="font-size:0.9rem;line-height:1.4;white-space:pre-wrap;">{tr}</span>
+                                                    </div>
+                                                    <button
+                                                        class="btn btn-sm btn-ghost"
+                                                        on:click=move |_| {
+                                                            let txt = tr_copy.clone();
+                                                            wasm_bindgen_futures::spawn_local(async move {
+                                                                #[derive(Serialize)]
+                                                                struct CopyArg { text: String }
+                                                                let _ = tauri_bridge::invoke::<_, ()>("copy_text", &CopyArg { text: txt }).await;
+                                                            });
+                                                        }
+                                                    >
+                                                        "Copy Tr"
+                                                    </button>
+                                                </div>
+                                            }
+                                        })}
                                     </div>
                                     <div class="history-actions">
                                         <button

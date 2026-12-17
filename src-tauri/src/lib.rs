@@ -1,25 +1,33 @@
-use chrono::Utc;
+use chrono::{TimeZone, Utc};
+#[cfg(desktop)]
+use local_flow_asr::prewarm_local_asr;
 use local_flow_asr::{
-    builtin_model_catalog, delete_model, download_model_resumable, prewarm_local_asr,
-    transcribe_audio, transcribe_long_audio_chunked,
+    builtin_model_catalog, delete_model, download_model_resumable, transcribe_audio,
+    transcribe_long_audio_chunked,
 };
 use local_flow_audio::{
     decode_media_bytes_to_mono_16k, decode_media_to_mono_16k, encode_wav_16k,
     estimate_speech_duration_secs, play_chime_async, ChimeKind, RecordingSession,
 };
 use local_flow_core::{
-    ActiveWindowContext, AndroidPermissionStatus, AsrProviderConfig, DictationPhase,
-    DictionaryEntry, FolderItem, HistoryItem, LlmProviderConfig, MeetingItem, MeetingPhase,
+    ActiveWindowContext, AndroidPermissionStatus, AskNotetakerResponse, AsrProviderConfig,
+    ChipGenerationTracker, DictationPhase, DictionaryEntry, FlowStyle, FolderItem, HistoryItem,
+    KbSearchResult, KbStats, LastDictation, LlmProviderConfig, MeetingItem, MeetingPhase,
     ModelCatalogEntry, ModelDownloadProgress, ModelKind, NoteItem, NoteVersion,
-    NotetakerCaptureSource, NotificationItem, SharedAppState, ShortcutStateMachine, TodoItem,
-    TranscriptSegment, UserPrefs,
+    NotetakerCaptureSource, NotificationItem, SharedAppState, ShortcutAction, ShortcutStateMachine,
+    TodoItem, TranscriptSegment, UserPrefs,
 };
 #[cfg(desktop)]
 use local_flow_core::{DockEdge, ShortcutEvent};
-use local_flow_db::Database;
+use local_flow_db::{chunk_text_for_kb, Database};
+#[cfg(desktop)]
+use local_flow_llm::prewarm_local_llm;
 use local_flow_llm::{
-    execute_command_mode, prewarm_local_llm, process_dictation, run_llm_prompt, run_transform,
-    summarize_meeting_with_options, CommandOutcome, SummaryOutputLang, SummaryStyle,
+    compute_embedding, execute_command_mode, generate_meeting_ics, has_usable_llm,
+    is_predominantly_bengali, parse_action_item_with_due, process_dictation,
+    proofread_bengali_text, resolve_embedding_model_path, run_llm_prompt, run_post_dictation_chip,
+    run_transform, summarize_meeting_with_options, translate_text, CommandOutcome,
+    SummaryOutputLang, SummaryStyle,
 };
 use local_flow_platform::{create_platform_bridge, prefers_shift_insert, PlatformBridge};
 use std::collections::HashMap;
@@ -56,6 +64,12 @@ pub struct AppController {
     pub shortcuts_paused: Arc<AtomicBool>,
     /// One cancellation flag per in-flight model download.
     pub downloads: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// Guard so missing-LLM hint notifications only fire once per app run.
+    pub translation_hint_shown: AtomicBool,
+    /// Monotonic generation tracker preventing stale post-dictation chip results from applying.
+    pub chip_gen: Arc<ChipGenerationTracker>,
+    /// Stores pre-expansion Flow Bar position so it glides back after chips auto-hide.
+    pub overlay_pre_chip_pos: Mutex<Option<(i32, i32)>>,
 }
 
 fn resolve_meeting_languages(audio_language: Option<&str>, fallback: &[String]) -> Vec<String> {
@@ -137,11 +151,174 @@ impl AppController {
 
 fn load_prefs_from_disk(path: &PathBuf) -> UserPrefs {
     if let Ok(raw) = std::fs::read_to_string(path) {
-        if let Ok(parsed) = serde_json::from_str::<UserPrefs>(&raw) {
+        if let Ok(mut parsed) = serde_json::from_str::<UserPrefs>(&raw) {
+            parsed.ensure_migrations_and_defaults();
             return parsed;
         }
     }
     UserPrefs::default()
+}
+
+fn paste_last_shortcut_label(prefs: &UserPrefs) -> String {
+    prefs
+        .shortcuts
+        .iter()
+        .find(|s| s.action == ShortcutAction::PasteLastText && !s.keys.is_empty())
+        .map(|s| s.label.clone())
+        .unwrap_or_else(|| "Alt+Shift+Z".to_string())
+}
+
+fn schedule_clear_flow_bar_notice(
+    app: AppHandle,
+    ctrl: Arc<AppController>,
+    expected: String,
+    secs: u64,
+) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        let cleared = if let Ok(mut guard) = ctrl.shared.lock() {
+            if guard.flow_bar_notice.as_deref() == Some(expected.as_str()) {
+                guard.flow_bar_notice = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if cleared {
+            ctrl.broadcast_state(&app);
+        }
+    });
+}
+
+fn spawn_kb_index_source(
+    ctrl: Arc<AppController>,
+    source_type: &'static str,
+    source_id: String,
+    source_title: String,
+    full_text: String,
+    created_at: String,
+) {
+    tauri::async_runtime::spawn(async move {
+        let chunks_text: Vec<String> = if source_type == "history" {
+            if full_text.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![full_text.trim().to_string()]
+            }
+        } else {
+            chunk_text_for_kb(&full_text, 1600, 180)
+        };
+        let initial: Vec<(i32, String, Option<Vec<f32>>)> = chunks_text
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| (i as i32, s, None))
+            .collect();
+        let _ = ctrl.db.replace_kb_chunks_for_source(
+            source_type,
+            &source_id,
+            &source_title,
+            &initial,
+            &created_at,
+        );
+        if resolve_embedding_model_path(&ctrl.models_dir).is_some() {
+            spawn_kb_backfill_embeddings(ctrl);
+        }
+    });
+}
+
+fn spawn_kb_backfill_embeddings(ctrl: Arc<AppController>) {
+    tauri::async_runtime::spawn(async move {
+        if resolve_embedding_model_path(&ctrl.models_dir).is_none() {
+            return;
+        }
+        for _ in 0..10 {
+            let pending = ctrl
+                .db
+                .list_kb_null_embedding_chunks(64)
+                .unwrap_or_default();
+            if pending.is_empty() {
+                break;
+            }
+            let mut updated_any = false;
+            for (chunk_id, text) in pending {
+                if let Ok(vec) = compute_embedding(&ctrl.models_dir, &text, false).await {
+                    if !vec.is_empty() && ctrl.db.set_kb_chunk_embedding(&chunk_id, &vec).is_ok() {
+                        updated_any = true;
+                    }
+                }
+            }
+            if !updated_any {
+                break;
+            }
+        }
+    });
+}
+
+fn parse_flexible_datetime(raw: &str) -> Option<chrono::DateTime<Utc>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in ["%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            if let Some(local_dt) = chrono::Local.from_local_datetime(&naive).single() {
+                return Some(local_dt.with_timezone(&Utc));
+            }
+            return Some(chrono::DateTime::<Utc>::from_naive_utc_and_offset(
+                naive, Utc,
+            ));
+        }
+    }
+    None
+}
+
+fn maybe_notify_missing_llm(app: &AppHandle, ctrl: &Arc<AppController>) {
+    if !ctrl
+        .translation_hint_shown
+        .swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        let _ = ctrl.db.push_notification(
+            "suggestion",
+            "Download an AI model in Settings -> Models to enable translation",
+            "Download Qwen3 1.7B or Gemma 3 4B in Settings -> Models (or configure Ollama/BYOK) for offline Live Translate & বাংলা শুদ্ধি.",
+        );
+        let msg = "Need AI model in Models tab".to_string();
+        if let Ok(mut guard) = ctrl.shared.lock() {
+            guard.flow_bar_notice = Some(msg.clone());
+        }
+        ctrl.refresh_stats();
+        ctrl.broadcast_state(app);
+        schedule_clear_flow_bar_notice(app.clone(), Arc::clone(ctrl), msg, 4);
+    }
+}
+
+fn schedule_hide_action_chips(app: AppHandle, ctrl: Arc<AppController>, delay_ms: u64) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        let now_ms = Utc::now().timestamp_millis();
+        let cleared = if let Ok(mut guard) = ctrl.shared.lock() {
+            if let Some(ref ld) = guard.last_dictation {
+                if ld.active_chip.is_none() && now_ms >= ld.chips_hidden_until {
+                    guard.last_dictation = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if cleared {
+            ctrl.broadcast_state(&app);
+        }
+    });
 }
 
 // -----------------------------------------------------------------------------
@@ -169,13 +346,15 @@ async fn start_dictation_internal(
     mode: &str,
 ) -> Result<(), String> {
     {
-        let guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
+        let mut guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
         if !matches!(
             guard.dictation_phase,
             DictationPhase::Idle | DictationPhase::Error(_)
         ) {
             return Ok(());
         }
+        ctrl.chip_gen.invalidate();
+        guard.last_dictation = None;
     }
 
     let (_device_id, sounds_on, asr_missing) = {
@@ -285,7 +464,10 @@ async fn stop_and_discard_to_idle(app: &AppHandle, ctrl: &AppController) {
     ctrl.broadcast_state(app);
 }
 
-async fn stop_and_transcribe_internal(app: &AppHandle, ctrl: &AppController) -> Result<(), String> {
+async fn stop_and_transcribe_internal(
+    app: &AppHandle,
+    ctrl: &Arc<AppController>,
+) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
         local_flow_platform::android::stop_android_audio_capture();
@@ -347,10 +529,12 @@ async fn stop_and_transcribe_internal(app: &AppHandle, ctrl: &AppController) -> 
         return Ok(());
     }
 
-    let final_text: String;
+    let mut final_text: String;
     let mut command_label: Option<String> = None;
     let mut num_corrected = 0;
     let mut num_dict_rep = 0;
+    let mut applied_style = FlowStyle::Formal;
+    let mut is_web_search = false;
 
     if was_command {
         let selected = ctrl.platform.read_selected_text();
@@ -370,6 +554,7 @@ async fn stop_and_transcribe_internal(app: &AppHandle, ctrl: &AppController) -> 
                     }
                 }
                 final_text = output.text.clone();
+                is_web_search = true;
             }
             Ok(CommandOutcome::InsertText(txt)) => {
                 final_text = txt;
@@ -400,14 +585,71 @@ async fn stop_and_transcribe_internal(app: &AppHandle, ctrl: &AppController) -> 
             .record_dictionary_usage(&outcome.matched_dictionary_ids);
         num_corrected = outcome.num_words_corrected;
         num_dict_rep = outcome.num_dictionary_replacements;
+        applied_style = outcome.applied_style;
         final_text = outcome.formatted_text;
     }
 
-    if !ctx.is_sensitive_field && !final_text.is_empty() {
+    let llm_provider = prefs.effective_general_provider().clone();
+    let should_proofread_bn = !is_web_search
+        && prefs.proofread_bn_auto
+        && (output.detected_language.as_deref() == Some("bn")
+            || is_predominantly_bengali(&final_text));
+    let should_translate = !is_web_search && prefs.translation_enabled;
+    let llm_ready = has_usable_llm(&llm_provider);
+
+    let mut pre_translated_text: Option<String> = None;
+    let mut text_to_paste = final_text.clone();
+
+    if prefs.translate_before_paste
+        && (should_proofread_bn || should_translate)
+        && !final_text.trim().is_empty()
+    {
+        if !llm_ready {
+            maybe_notify_missing_llm(app, ctrl);
+        } else {
+            if let Ok(mut guard) = ctrl.shared.lock() {
+                guard.is_translating = true;
+            }
+            ctrl.broadcast_state(app);
+
+            let mut working = final_text.clone();
+            if should_proofread_bn {
+                if let Ok(proofed) = proofread_bengali_text(&working, &llm_provider).await {
+                    if !proofed.trim().is_empty() {
+                        working = proofed;
+                        if !should_translate {
+                            text_to_paste = working.clone();
+                            final_text = working.clone();
+                        }
+                    }
+                }
+            }
+            if should_translate {
+                if let Ok(tr) = translate_text(
+                    &working,
+                    prefs.translation_direction,
+                    applied_style,
+                    &llm_provider,
+                )
+                .await
+                {
+                    if !tr.trim().is_empty() {
+                        text_to_paste = tr.clone();
+                        pre_translated_text = Some(tr);
+                    }
+                }
+            }
+            if let Ok(mut guard) = ctrl.shared.lock() {
+                guard.is_translating = false;
+            }
+        }
+    }
+
+    if !ctx.is_sensitive_field && !text_to_paste.is_empty() {
         let shift_ins = prefers_shift_insert(&ctx.app_name);
         let _ = ctrl
             .platform
-            .paste_text_into_active_app(&final_text, shift_ins);
+            .paste_text_into_active_app(&text_to_paste, shift_ins);
         #[cfg(target_os = "android")]
         {
             local_flow_platform::android::set_android_overlay_status("copied", 0.0, "Copied ✓");
@@ -447,21 +689,146 @@ async fn stop_and_transcribe_internal(app: &AppHandle, ctrl: &AppController) -> 
         is_archived: false,
         has_audio_blob: wav_blob.is_some(),
         feedback: None,
+        translated_text: pre_translated_text.clone(),
     };
 
-    if !matches!(
+    let persist_history = !matches!(
         prefs.local_data_policy,
         local_flow_core::LocalDataPolicy::NeverStore
-    ) {
+    );
+    if persist_history {
         let _ = ctrl.db.insert_history(&item, wav_blob.as_deref());
         let _ = ctrl.db.enforce_retention_policy(prefs.local_data_policy);
+        let mut kb_txt = item.formatted_text.clone();
+        if let Some(ref tr) = item.translated_text {
+            kb_txt.push('\n');
+            kb_txt.push_str(tr);
+        }
+        spawn_kb_index_source(
+            Arc::clone(ctrl),
+            "history",
+            item.transcript_entity_id.clone(),
+            item.app.clone().unwrap_or_else(|| "Dictation".to_string()),
+            kb_txt,
+            item.timestamp.to_rfc3339(),
+        );
     }
+
+    #[cfg(desktop)]
+    let show_chips = !was_command
+        && !is_web_search
+        && prefs.action_chips_enabled
+        && !prefs.action_chips.is_empty()
+        && !text_to_paste.trim().is_empty();
+    #[cfg(not(desktop))]
+    let show_chips = false;
 
     if let Ok(mut guard) = ctrl.shared.lock() {
         guard.dictation_phase = DictationPhase::Idle;
-        guard.last_transcript_id = Some(id);
-        guard.last_transcript_text = Some(final_text);
+        guard.last_transcript_id = Some(id.clone());
+        guard.last_transcript_text = Some(text_to_paste.clone());
+        if pre_translated_text.is_some() {
+            guard.flow_bar_notice = Some("🌐 Translated ✓".to_string());
+        }
+        if show_chips {
+            ctrl.chip_gen.invalidate();
+            guard.last_dictation = Some(LastDictation {
+                history_id: id.clone(),
+                original: text_to_paste.clone(),
+                current: text_to_paste.clone(),
+                previous: None,
+                active_chip: None,
+                can_undo: false,
+                chips_hidden_until: Utc::now().timestamp_millis() + 8_000,
+            });
+        }
     }
+    if show_chips {
+        schedule_hide_action_chips(app.clone(), Arc::clone(ctrl), 8_200);
+    }
+    if pre_translated_text.is_some() {
+        schedule_clear_flow_bar_notice(
+            app.clone(),
+            Arc::clone(ctrl),
+            "🌐 Translated ✓".to_string(),
+            4,
+        );
+    }
+
+    if !prefs.translate_before_paste
+        && (should_proofread_bn || should_translate)
+        && !final_text.trim().is_empty()
+    {
+        if !llm_ready {
+            ctrl.refresh_stats();
+            ctrl.broadcast_state(app);
+            maybe_notify_missing_llm(app, ctrl);
+            return Ok(());
+        }
+
+        if let Ok(mut guard) = ctrl.shared.lock() {
+            guard.is_translating = true;
+        }
+        ctrl.refresh_stats();
+        ctrl.broadcast_state(app);
+
+        let app_bg = app.clone();
+        let ctrl_bg = Arc::clone(ctrl);
+        let hist_id = id;
+        let orig_text = final_text;
+        let dir = prefs.translation_direction;
+        let paste_label = paste_last_shortcut_label(&prefs);
+
+        tauri::async_runtime::spawn(async move {
+            let mut working = orig_text.clone();
+            if should_proofread_bn {
+                if let Ok(proofed) = proofread_bengali_text(&working, &llm_provider).await {
+                    if !proofed.trim().is_empty() {
+                        working = proofed;
+                    }
+                }
+            }
+
+            let mut notice_msg: Option<String> = None;
+            if should_translate {
+                if let Ok(tr) = translate_text(&working, dir, applied_style, &llm_provider).await {
+                    if !tr.trim().is_empty() {
+                        if persist_history {
+                            let _ = ctrl_bg.db.update_history_translation(&hist_id, &tr);
+                        }
+                        let msg = format!("Translated ✓ — {paste_label}");
+                        if let Ok(mut guard) = ctrl_bg.shared.lock() {
+                            guard.last_transcript_text = Some(tr.clone());
+                            guard.flow_bar_notice = Some(msg.clone());
+                            if let Some(ref mut ld) = guard.last_dictation {
+                                if ld.active_chip.is_none() && !ld.can_undo {
+                                    ld.current = tr;
+                                }
+                            }
+                        }
+                        notice_msg = Some(msg);
+                    }
+                }
+            } else if should_proofread_bn && working != orig_text {
+                let msg = format!("বাংলা শুদ্ধি ✓ — {paste_label}");
+                if let Ok(mut guard) = ctrl_bg.shared.lock() {
+                    guard.last_transcript_text = Some(working);
+                    guard.flow_bar_notice = Some(msg.clone());
+                }
+                notice_msg = Some(msg);
+            }
+
+            if let Ok(mut guard) = ctrl_bg.shared.lock() {
+                guard.is_translating = false;
+            }
+            ctrl_bg.broadcast_state(&app_bg);
+            if let Some(msg) = notice_msg {
+                schedule_clear_flow_bar_notice(app_bg, ctrl_bg, msg, 5);
+            }
+        });
+        return Ok(());
+    }
+
     ctrl.refresh_stats();
     ctrl.broadcast_state(app);
     Ok(())
@@ -530,6 +897,135 @@ fn cancel_dictation(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Resu
     }
     if let Ok(mut guard) = ctrl.shared.lock() {
         guard.dictation_phase = DictationPhase::Idle;
+        guard.is_translating = false;
+    }
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn dismiss_flow_bar_notice(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<(), String> {
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.flow_bar_notice = None;
+    }
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn run_action_chip(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    chip: String,
+) -> Result<(), String> {
+    let (input_text, app_name, provider) = {
+        let mut guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
+        let app_name = guard.active_context.app_name.clone();
+        let provider = guard.prefs.effective_general_provider().clone();
+        let Some(ref mut ld) = guard.last_dictation else {
+            return Ok(());
+        };
+        let input = ld.current.clone();
+        ld.active_chip = Some(chip.clone());
+        ld.chips_hidden_until = Utc::now().timestamp_millis() + 12_000;
+        (input, app_name, provider)
+    };
+
+    let ticket = ctrl.chip_gen.next_ticket();
+    ctrl.broadcast_state(&app);
+
+    let app_bg = app.clone();
+    let ctrl_bg = Arc::clone(&ctrl);
+    tauri::async_runtime::spawn(async move {
+        let res = run_post_dictation_chip(&chip, &input_text, &provider).await;
+        if !ctrl_bg.chip_gen.is_current(ticket) {
+            return;
+        }
+        match res {
+            Ok(updated) if !updated.trim().is_empty() => {
+                let shift_ins = prefers_shift_insert(&app_name);
+                if let Ok(mut guard) = ctrl_bg.shared.lock() {
+                    if let Some(ref mut ld) = guard.last_dictation {
+                        ld.previous = Some(ld.current.clone());
+                        ld.current = updated.clone();
+                        ld.can_undo = true;
+                        ld.active_chip = None;
+                        ld.chips_hidden_until = Utc::now().timestamp_millis() + 8_000;
+                    }
+                    guard.last_transcript_text = Some(updated.clone());
+                }
+                ctrl_bg.broadcast_state(&app_bg);
+                let _ = ctrl_bg
+                    .platform
+                    .paste_text_into_active_app(&updated, shift_ins);
+                schedule_hide_action_chips(app_bg, ctrl_bg, 8_200);
+            }
+            Ok(_) => {
+                if let Ok(mut guard) = ctrl_bg.shared.lock() {
+                    if let Some(ref mut ld) = guard.last_dictation {
+                        ld.active_chip = None;
+                        ld.chips_hidden_until = Utc::now().timestamp_millis() + 8_000;
+                    }
+                }
+                ctrl_bg.broadcast_state(&app_bg);
+                schedule_hide_action_chips(app_bg, ctrl_bg, 8_200);
+            }
+            Err(err) => {
+                if let Ok(mut guard) = ctrl_bg.shared.lock() {
+                    if let Some(ref mut ld) = guard.last_dictation {
+                        ld.active_chip = None;
+                        ld.chips_hidden_until = Utc::now().timestamp_millis() + 5_000;
+                    }
+                }
+                if !has_usable_llm(&provider) {
+                    maybe_notify_missing_llm(&app_bg, &ctrl_bg);
+                } else {
+                    let msg = format!("{}", err);
+                    if let Ok(mut guard) = ctrl_bg.shared.lock() {
+                        guard.flow_bar_notice = Some(msg.clone());
+                    }
+                    ctrl_bg.broadcast_state(&app_bg);
+                    schedule_clear_flow_bar_notice(app_bg.clone(), Arc::clone(&ctrl_bg), msg, 4);
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn undo_action_chip(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    ctrl.chip_gen.invalidate();
+    let (restored, app_name) = {
+        let mut guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
+        let app_name = guard.active_context.app_name.clone();
+        let Some(ref mut ld) = guard.last_dictation else {
+            return Ok(());
+        };
+        let target = ld.previous.take().unwrap_or_else(|| ld.original.clone());
+        ld.current = target.clone();
+        ld.can_undo = false;
+        ld.active_chip = None;
+        ld.chips_hidden_until = Utc::now().timestamp_millis() + 8_000;
+        guard.last_transcript_text = Some(target.clone());
+        (target, app_name)
+    };
+    ctrl.broadcast_state(&app);
+    let _ = ctrl
+        .platform
+        .paste_text_into_active_app(&restored, prefers_shift_insert(&app_name));
+    schedule_hide_action_chips(app, Arc::clone(&ctrl), 8_200);
+    Ok(())
+}
+
+#[tauri::command]
+fn dismiss_action_chips(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    ctrl.chip_gen.invalidate();
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.last_dictation = None;
     }
     ctrl.broadcast_state(&app);
     Ok(())
@@ -657,7 +1153,21 @@ fn upsert_note(
 ) -> Result<(), String> {
     ctrl.db
         .upsert_note(&note, save_version_source.as_deref())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if note.is_deleted {
+        let _ = ctrl.db.soft_delete_kb_source("note", &note.id);
+    } else {
+        let full = format!("{}\n\n{}", note.title, note.content);
+        spawn_kb_index_source(
+            Arc::clone(&ctrl),
+            "note",
+            note.id,
+            note.title,
+            full,
+            note.modified_at.to_rfc3339(),
+        );
+    }
+    Ok(())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -769,19 +1279,98 @@ fn add_todo(
     ctrl: State<'_, Arc<AppController>>,
     meeting_id: Option<String>,
     title: String,
+    due_at: Option<String>,
+    remind_at: Option<String>,
 ) -> Result<(), String> {
     let now = Utc::now();
+    let (clean_title, parsed_due) = parse_action_item_with_due(&title, now);
+    let final_due = due_at
+        .as_deref()
+        .and_then(parse_flexible_datetime)
+        .or(parsed_due);
+    let final_rem = remind_at.as_deref().and_then(parse_flexible_datetime);
     ctrl.db
         .upsert_todo(&TodoItem {
             id: Uuid::new_v4().to_string(),
             meeting_id,
-            title,
+            title: clean_title,
             status: "open".into(),
             sort_order: 0,
             created_at: now,
             modified_at: now,
+            due_at: final_due,
+            remind_at: final_rem,
+            fired_at: None,
         })
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn update_todo_schedule(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+    due_at: Option<String>,
+    remind_at: Option<String>,
+) -> Result<(), String> {
+    let due_dt = due_at.as_deref().and_then(parse_flexible_datetime);
+    let rem_dt = remind_at.as_deref().and_then(parse_flexible_datetime);
+    ctrl.db
+        .update_todo_schedule(&id, due_dt, rem_dt)
+        .map_err(|e| e.to_string())?;
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn list_upcoming_todos(
+    ctrl: State<'_, Arc<AppController>>,
+    days: Option<i64>,
+) -> Result<Vec<(TodoItem, String)>, String> {
+    ctrl.db
+        .list_upcoming_todos(Utc::now(), days.unwrap_or(7).clamp(1, 30))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn export_meeting_ics(
+    ctrl: State<'_, Arc<AppController>>,
+    meeting_id: String,
+) -> Result<(String, String), String> {
+    let meetings = ctrl.db.list_meetings().map_err(|e| e.to_string())?;
+    let title = meetings
+        .iter()
+        .find(|m| m.id == meeting_id)
+        .map(|m| m.title.clone())
+        .unwrap_or_else(|| "Local Flow Meeting".to_string());
+    let todos = ctrl
+        .db
+        .list_todos(Some(&meeting_id))
+        .map_err(|e| e.to_string())?;
+    let ics = generate_meeting_ics(&title, &meeting_id, &todos, Utc::now());
+
+    let slug: String = title
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(36)
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let file_name = format!(
+        "{}-action-items.ics",
+        if slug.is_empty() { "local-flow" } else { &slug }
+    );
+    let downloads_dir = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let dest = downloads_dir.join(&file_name);
+    let saved_path = match std::fs::write(&dest, ics.as_bytes()) {
+        Ok(()) => dest.display().to_string(),
+        Err(_) => file_name,
+    };
+    Ok((saved_path, ics))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -948,6 +1537,18 @@ async fn stop_meeting_recording(
             .unwrap_or_default();
             let _ = ctrl.db.upsert_meeting(m);
             extract_todos_from_summary(&ctrl.db, Some(&m.id), &m.summary);
+            let mut kb_full = format!("Meeting: {}\n{}\n{}\n", m.title, m.summary, m.notes);
+            for s in &m.transcript {
+                kb_full.push_str(&format!("{}: {}\n", s.speaker_name, s.text));
+            }
+            spawn_kb_index_source(
+                Arc::clone(&ctrl),
+                "meeting",
+                m.id.clone(),
+                m.title.clone(),
+                kb_full,
+                m.modified_at.to_rfc3339(),
+            );
         }
     }
 
@@ -1044,6 +1645,18 @@ async fn process_decoded_media_into_meeting(
     };
     ctrl.db.upsert_meeting(&item).map_err(|e| e.to_string())?;
     extract_todos_from_summary(&ctrl.db, Some(&item.id), &summary);
+    let mut kb_full = format!("Meeting: {}\n{}\n", item.title, item.summary);
+    for s in &item.transcript {
+        kb_full.push_str(&format!("{}: {}\n", s.speaker_name, s.text));
+    }
+    spawn_kb_index_source(
+        Arc::clone(ctrl),
+        "meeting",
+        item.id.clone(),
+        item.title.clone(),
+        kb_full,
+        item.modified_at.to_rfc3339(),
+    );
 
     if let Ok(mut guard) = ctrl.shared.lock() {
         guard.meeting_phase = MeetingPhase::Idle;
@@ -1059,6 +1672,7 @@ fn extract_todos_from_summary(db: &Database, meeting_id: Option<&str>, summary: 
         .into_iter()
         .map(|t| t.title.to_lowercase())
         .collect();
+    let now = Utc::now();
     for line in summary.lines() {
         let trimmed = line.trim();
         let rest = if let Some(r) = trimmed.strip_prefix("- [ ] ") {
@@ -1068,9 +1682,8 @@ fn extract_todos_from_summary(db: &Database, meeting_id: Option<&str>, summary: 
         } else {
             continue;
         };
-        let clean = rest.trim();
+        let (clean, parsed_due) = parse_action_item_with_due(rest, now);
         if clean.len() >= 6 && !existing.contains(&clean.to_lowercase()) {
-            let now = Utc::now();
             let _ = db.upsert_todo(&TodoItem {
                 id: Uuid::new_v4().to_string(),
                 meeting_id: meeting_id.map(str::to_string),
@@ -1079,6 +1692,9 @@ fn extract_todos_from_summary(db: &Database, meeting_id: Option<&str>, summary: 
                 sort_order: 0,
                 created_at: now,
                 modified_at: now,
+                due_at: parsed_due,
+                remind_at: None,
+                fired_at: None,
             });
         }
     }
@@ -1205,6 +1821,18 @@ async fn regenerate_meeting_summary(
     m.modified_at = Utc::now();
     ctrl.db.upsert_meeting(m).map_err(|e| e.to_string())?;
     extract_todos_from_summary(&ctrl.db, Some(&m.id), &summary);
+    let mut kb_full = format!("Meeting: {}\n{}\n{}\n", m.title, m.summary, m.notes);
+    for s in &m.transcript {
+        kb_full.push_str(&format!("{}: {}\n", s.speaker_name, s.text));
+    }
+    spawn_kb_index_source(
+        Arc::clone(&ctrl),
+        "meeting",
+        m.id.clone(),
+        m.title.clone(),
+        kb_full,
+        m.modified_at.to_rfc3339(),
+    );
     Ok(summary)
 }
 
@@ -1242,73 +1870,127 @@ async fn ask_notetaker(
     ctrl: State<'_, Arc<AppController>>,
     meeting_id: Option<String>,
     question: String,
-) -> Result<String, String> {
+    scope: Option<String>,
+) -> Result<AskNotetakerResponse, String> {
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
-    let meetings = ctrl.db.list_meetings().map_err(|e| e.to_string())?;
-    let context_blob = meetings
-        .iter()
-        .filter(|m| meeting_id.as_ref().is_none_or(|id| id == &m.id))
-        .take(5)
-        .map(|m| {
-            let t = m
-                .transcript
-                .iter()
-                .map(|s| format!("[{}] {}", s.speaker_name, s.text))
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!(
-                "### {}\nSummary:\n{}\nNotes:\n{}\nTranscript:\n{}",
-                m.title, m.summary, m.notes, t
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n---\n\n");
+    let use_everything = scope.as_deref() == Some("everything");
+    let provider = prefs.effective_summarizer_provider().clone();
 
-    let provider = prefs.effective_summarizer_provider();
-    let answer = if matches!(provider, LlmProviderConfig::DeterministicOnly) {
-        let q_words: Vec<String> = question
-            .split_whitespace()
-            .map(|w| {
-                w.trim_matches(|c: char| !c.is_alphanumeric())
-                    .to_lowercase()
+    let (answer, citations) = if use_everything {
+        let q_vec = if resolve_embedding_model_path(&ctrl.models_dir).is_some() {
+            compute_embedding(&ctrl.models_dir, &question, true)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let mut hits = ctrl
+            .db
+            .search_kb_hybrid(&question, q_vec.as_deref(), 5)
+            .map_err(|e| e.to_string())?;
+        if hits.is_empty() {
+            let _ = ctrl.db.rebuild_kb_text_from_sources();
+            hits = ctrl
+                .db
+                .search_kb_hybrid(&question, q_vec.as_deref(), 5)
+                .map_err(|e| e.to_string())?;
+        }
+        let rag_ctx = hits
+            .iter()
+            .map(|h| {
+                let ts_short: String = h.created_at.chars().take(16).collect();
+                format!(
+                    "[{} · {} · {}]\n{}",
+                    h.source_type, h.source_title, ts_short, h.snippet
+                )
             })
-            .filter(|w| w.len() >= 3)
-            .collect();
-        let mut hits: Vec<String> = Vec::new();
-        for m in meetings
+            .collect::<Vec<_>>()
+            .join("\n\n---\n\n");
+
+        let ans = if hits.is_empty() {
+            "No matching records found across your dictations, Scratchpad notes, or meetings yet."
+                .to_string()
+        } else if !has_usable_llm(&provider) {
+            format!("Top matching sources across your Knowledge Base:\n\n{rag_ctx}")
+        } else {
+            let sys = "You are Local Flow Knowledge Base assistant. Answer concisely using ONLY the retrieved context blocks below, preserve English or বাংলা (Bengali), and cite exact sources inline in square brackets like `[history · Title · Time]` or `[note · Title]`.";
+            let user_msg = format!("Question: {question}\n\nRetrieved Context:\n{rag_ctx}");
+            run_llm_prompt(&provider, sys, &user_msg)
+                .await
+                .unwrap_or_else(|_| format!("Matching sources:\n\n{rag_ctx}"))
+        };
+        (ans, hits)
+    } else {
+        let meetings = ctrl.db.list_meetings().map_err(|e| e.to_string())?;
+        let context_blob = meetings
             .iter()
             .filter(|m| meeting_id.as_ref().is_none_or(|id| id == &m.id))
             .take(5)
-        {
-            for seg in &m.transcript {
-                let low = seg.text.to_lowercase();
-                if q_words.is_empty() || q_words.iter().any(|w| low.contains(w)) {
-                    let mins = seg.start_ms / 60_000;
-                    let secs = (seg.start_ms % 60_000) / 1000;
-                    hits.push(format!(
-                        "- **{}** [{mins:02}:{secs:02}]: {}",
-                        m.title, seg.text
-                    ));
-                    if hits.len() >= 6 {
-                        break;
+            .map(|m| {
+                let t = m
+                    .transcript
+                    .iter()
+                    .map(|s| format!("[{}] {}", s.speaker_name, s.text))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "### {}\nSummary:\n{}\nNotes:\n{}\nTranscript:\n{}",
+                    m.title, m.summary, m.notes, t
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n---\n\n");
+
+        let ans = if !has_usable_llm(&provider) {
+            let q_words: Vec<String> = question
+                .split_whitespace()
+                .map(|w| {
+                    w.trim_matches(|c: char| !c.is_alphanumeric())
+                        .to_lowercase()
+                })
+                .filter(|w| w.len() >= 3)
+                .collect();
+            let mut hits: Vec<String> = Vec::new();
+            for m in meetings
+                .iter()
+                .filter(|m| meeting_id.as_ref().is_none_or(|id| id == &m.id))
+                .take(5)
+            {
+                for seg in &m.transcript {
+                    let low = seg.text.to_lowercase();
+                    if q_words.is_empty() || q_words.iter().any(|w| low.contains(w)) {
+                        let mins = seg.start_ms / 60_000;
+                        let secs = (seg.start_ms % 60_000) / 1000;
+                        hits.push(format!(
+                            "- **{}** [{mins:02}:{secs:02}]: {}",
+                            m.title, seg.text
+                        ));
+                        if hits.len() >= 6 {
+                            break;
+                        }
                     }
                 }
             }
-        }
-        if hits.is_empty() {
-            "No exact keyword matches found in your recorded transcripts. Download a Local GGUF or configure Ollama/BYOK in Settings -> AI Engines for conversational Q&A.".into()
+            if hits.is_empty() {
+                "No exact keyword matches found in your recorded transcripts. Download a Local GGUF or configure Ollama/BYOK in Settings -> AI Engines for conversational Q&A.".into()
+            } else {
+                format!("Matching transcript excerpts:\n\n{}", hits.join("\n"))
+            }
         } else {
-            format!("Matching transcript excerpts:\n\n{}", hits.join("\n"))
-        }
-    } else {
-        let sys = "You are Local Flow Ask Anything. Answer concisely using ONLY the provided meeting or video records, preserving the user's language (English or Bengali বাংলা).";
-        let user_msg = format!("Question: {question}\n\nRecords:\n{context_blob}");
-        run_llm_prompt(provider, sys, &user_msg)
-            .await
-            .unwrap_or_else(|e| format!("AI Q&A fallback ({e}):\n\n{context_blob}"))
+            let sys = "You are Local Flow Ask Anything. Answer concisely using ONLY the provided meeting or video records, preserving the user's language (English or Bengali বাংলা).";
+            let user_msg = format!("Question: {question}\n\nRecords:\n{context_blob}");
+            run_llm_prompt(&provider, sys, &user_msg)
+                .await
+                .unwrap_or_else(|e| format!("AI Q&A fallback ({e}):\n\n{context_blob}"))
+        };
+        (ans, Vec::new())
     };
 
-    let chat_id = meeting_id.clone().unwrap_or_else(|| "global".into());
+    let chat_id = if use_everything {
+        "kb_global".to_string()
+    } else {
+        meeting_id.clone().unwrap_or_else(|| "global".into())
+    };
     let _ = ctrl.db.append_notetaker_chat(
         &chat_id,
         meeting_id.as_deref(),
@@ -1323,7 +2005,50 @@ async fn ask_notetaker(
         "assistant",
         &answer,
     );
-    Ok(answer)
+    Ok(AskNotetakerResponse { answer, citations })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn search_knowledge_base(
+    ctrl: State<'_, Arc<AppController>>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<KbSearchResult>, String> {
+    let stats = ctrl
+        .db
+        .kb_stats(resolve_embedding_model_path(&ctrl.models_dir).is_some())
+        .unwrap_or_default();
+    if stats.total_chunks == 0 {
+        let _ = ctrl.db.rebuild_kb_text_from_sources();
+    }
+    let q_vec = if resolve_embedding_model_path(&ctrl.models_dir).is_some() {
+        compute_embedding(&ctrl.models_dir, &query, true).await.ok()
+    } else {
+        None
+    };
+    ctrl.db
+        .search_kb_hybrid(&query, q_vec.as_deref(), limit.unwrap_or(18))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_kb_stats(ctrl: State<'_, Arc<AppController>>) -> Result<KbStats, String> {
+    ctrl.db
+        .kb_stats(resolve_embedding_model_path(&ctrl.models_dir).is_some())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn rebuild_kb_index(ctrl: State<'_, Arc<AppController>>) -> Result<KbStats, String> {
+    let _ = ctrl
+        .db
+        .rebuild_kb_text_from_sources()
+        .map_err(|e| e.to_string())?;
+    let ready = resolve_embedding_model_path(&ctrl.models_dir).is_some();
+    if ready {
+        spawn_kb_backfill_embeddings(Arc::clone(&ctrl));
+    }
+    ctrl.db.kb_stats(ready).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1448,6 +2173,11 @@ async fn download_model(
                 if let Some(p) = updated_prefs {
                     ctrl.save_prefs_to_disk(&p);
                 }
+            }
+
+            if model_id == "multilingual-e5-small-q8" {
+                let _ = ctrl.db.rebuild_kb_text_from_sources();
+                spawn_kb_backfill_embeddings(Arc::clone(&ctrl));
             }
 
             set_dl_state("completed", final_size, final_size, None);
@@ -1733,13 +2463,50 @@ fn close_context_menu(app: AppHandle) -> Result<(), String> {
 /// Without this the overlay keeps a fixed 250×58 window and the leftover
 /// transparent pixels read as a stray rectangle floating on the desktop.
 #[tauri::command(rename_all = "snake_case")]
-fn resize_overlay(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
+fn resize_overlay(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
     let Some(win) = app.get_webview_window("overlay") else {
         return Ok(());
     };
-    let width = width.clamp(40.0, 560.0);
-    let height = height.clamp(36.0, 140.0);
+    let width = width.clamp(40.0, 620.0);
+    let height = height.clamp(36.0, 160.0);
     let _ = win.set_size(tauri::LogicalSize::new(width, height));
+
+    #[cfg(desktop)]
+    if let (Ok(pos), Ok(scale)) = (win.outer_position(), win.scale_factor()) {
+        if let Some(rect) = ctrl.platform.cursor_monitor_work_area() {
+            if height > 54.0 {
+                let w_phys = (width * scale).round() as i32;
+                let h_phys = (height * scale).round() as i32;
+                let mut nx = pos.x;
+                let mut ny = pos.y;
+                if nx + w_phys > rect.x + rect.width - 6 {
+                    nx = (rect.x + rect.width - w_phys - 6).max(rect.x + 6);
+                }
+                if ny + h_phys > rect.y + rect.height - 6 {
+                    ny = (rect.y + rect.height - h_phys - 6).max(rect.y + 6);
+                }
+                if nx != pos.x || ny != pos.y {
+                    if let Ok(mut pre) = ctrl.overlay_pre_chip_pos.lock() {
+                        if pre.is_none() {
+                            *pre = Some((pos.x, pos.y));
+                        }
+                    }
+                    let _ = win.set_position(tauri::PhysicalPosition::new(nx, ny));
+                }
+            } else if let Ok(mut pre) = ctrl.overlay_pre_chip_pos.lock() {
+                if let Some((ox, oy)) = pre.take() {
+                    let _ = win.set_position(tauri::PhysicalPosition::new(ox, oy));
+                }
+            }
+        }
+    }
+    #[cfg(not(desktop))]
+    let _ = &ctrl;
     Ok(())
 }
 
@@ -1747,10 +2514,16 @@ fn resize_overlay(app: AppHandle, width: f64, height: f64) -> Result<(), String>
 #[tauri::command]
 fn start_drag_overlay(
     #[cfg_attr(not(desktop), allow(unused_variables))] app: AppHandle,
+    #[cfg_attr(not(desktop), allow(unused_variables))] ctrl: State<'_, Arc<AppController>>,
 ) -> Result<(), String> {
     #[cfg(desktop)]
-    if let Some(win) = app.get_webview_window("overlay") {
-        let _ = win.start_dragging();
+    {
+        if let Ok(mut pre) = ctrl.overlay_pre_chip_pos.lock() {
+            *pre = None;
+        }
+        if let Some(win) = app.get_webview_window("overlay") {
+            let _ = win.start_dragging();
+        }
     }
     Ok(())
 }
@@ -1906,6 +2679,9 @@ pub fn run() {
                 stats,
                 active_download: None,
                 active_model_ready,
+                is_translating: false,
+                flow_bar_notice: None,
+                last_dictation: None,
             }));
 
             let ctrl = Arc::new(AppController {
@@ -1919,9 +2695,54 @@ pub fn run() {
                 shortcut_sm,
                 shortcuts_paused: Arc::new(AtomicBool::new(false)),
                 downloads: Arc::new(Mutex::new(HashMap::new())),
+                translation_hint_shown: AtomicBool::new(false),
+                chip_gen: Arc::new(ChipGenerationTracker::new()),
+                overlay_pre_chip_pos: Mutex::new(None),
             });
             app.manage(Arc::clone(&ctrl));
             spawn_model_prewarm(ctrl.models_dir.clone(), prefs.clone());
+
+            // Background startup KB initial index/backfill + 60s desktop reminder ticker
+            let app_bg_loop = app.handle().clone();
+            let ctrl_bg_loop = Arc::clone(&ctrl);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                if let Ok(st) = ctrl_bg_loop
+                    .db
+                    .kb_stats(resolve_embedding_model_path(&ctrl_bg_loop.models_dir).is_some())
+                {
+                    if st.total_chunks == 0 {
+                        let _ = ctrl_bg_loop.db.rebuild_kb_text_from_sources();
+                    }
+                    if st.embedding_model_ready {
+                        spawn_kb_backfill_embeddings(Arc::clone(&ctrl_bg_loop));
+                    }
+                }
+                loop {
+                    let reminders_enabled = ctrl_bg_loop
+                        .shared
+                        .lock()
+                        .map(|g| g.prefs.notifications.reminders)
+                        .unwrap_or(true);
+                    if reminders_enabled {
+                        if let Ok(due_items) = ctrl_bg_loop.db.claim_due_reminders(Utc::now()) {
+                            let had_any = !due_items.is_empty();
+                            for (todo, m_title) in due_items {
+                                let title = format!("Reminder: {}", todo.title);
+                                let body = format!("From: {m_title}");
+                                let _ =
+                                    ctrl_bg_loop.db.push_notification("reminder", &title, &body);
+                                local_flow_platform::send_desktop_notification(&title, &body);
+                            }
+                            if had_any {
+                                ctrl_bg_loop.refresh_stats();
+                                ctrl_bg_loop.broadcast_state(&app_bg_loop);
+                            }
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+            });
 
             // Create Desktop Overlay Flow Bar + System Tray + Close-to-Tray
             #[cfg(desktop)]
@@ -2163,6 +2984,24 @@ pub fn run() {
                                     }
                                 }
                             }
+                            ShortcutEvent::ToggleTranslation => {
+                                let msg = if let Ok(mut g) = c.shared.lock() {
+                                    g.prefs.translation_enabled = !g.prefs.translation_enabled;
+                                    c.save_prefs_to_disk(&g.prefs);
+                                    if g.prefs.translation_enabled {
+                                        "🌐 Translate ON".to_string()
+                                    } else {
+                                        "Translate OFF".to_string()
+                                    }
+                                } else {
+                                    continue;
+                                };
+                                if let Ok(mut g) = c.shared.lock() {
+                                    g.flow_bar_notice = Some(msg.clone());
+                                }
+                                c.broadcast_state(&a);
+                                schedule_clear_flow_bar_notice(a.clone(), Arc::clone(&c), msg, 3);
+                            }
                             ShortcutEvent::ViewDiff => {
                                 let _ = open_hub_window(a.clone());
                                 let _ = a.emit("local-flow://navigate", "home");
@@ -2314,6 +3153,10 @@ pub fn run() {
             start_dictation,
             stop_and_transcribe,
             cancel_dictation,
+            dismiss_flow_bar_notice,
+            run_action_chip,
+            undo_action_chip,
+            dismiss_action_chips,
             list_history,
             toggle_revert_ai,
             delete_history_item,
@@ -2337,6 +3180,9 @@ pub fn run() {
             add_todo,
             toggle_todo,
             delete_todo,
+            update_todo_schedule,
+            list_upcoming_todos,
+            export_meeting_ics,
             start_meeting_recording,
             stop_meeting_recording,
             import_media_file_for_notetaker,
@@ -2344,6 +3190,9 @@ pub fn run() {
             save_meeting_notes,
             regenerate_meeting_summary,
             ask_notetaker,
+            search_knowledge_base,
+            get_kb_stats,
+            rebuild_kb_index,
             discover_ollama_models_cmd,
             test_ai_provider,
             list_models,

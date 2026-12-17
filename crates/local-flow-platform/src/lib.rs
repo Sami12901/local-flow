@@ -54,6 +54,41 @@ pub fn create_platform_bridge() -> Box<dyn PlatformBridge> {
     }
 }
 
+/// Show a local OS notification banner/toast on desktop without blocking UI threads.
+pub fn send_desktop_notification(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let esc = |s: &str| {
+            s.replace('\'', "''")
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
+        let t = esc(title);
+        let b = esc(body);
+        let script = format!(
+            "$t=[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];$x=New-Object Windows.Data.Xml.Dom.XmlDocument;$x.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{t}</text><text>{b}</text></binding></visual></toast>');$t::CreateToastNotifier('Local Flow').Show([Windows.UI.Notifications.ToastNotification]::new($x));"
+        );
+        let _ = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args(["--app-name=Local Flow", title, body])
+            .spawn();
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (title, body);
+        // TODO(Phase 4b): Schedule local Android AlarmManager notifications via JNI `LocalFlowBridge`.
+    }
+}
+
 /// Classify an active app/URL/title into Wispr Flow's 6 priority categories.
 pub fn classify_app_category(app: &str, url: Option<&str>, title: &str) -> AppCategory {
     let haystack = format!(

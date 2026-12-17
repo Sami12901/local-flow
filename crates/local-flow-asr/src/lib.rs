@@ -214,6 +214,19 @@ pub fn builtin_model_catalog(models_dir: &Path) -> Vec<ModelCatalogEntry> {
             partial_bytes: 0,
             recommended: false,
         },
+        ModelCatalogEntry {
+            id: "multilingual-e5-small-q8".into(),
+            name: "Multilingual E5 Small (Semantic Search · Q8)".into(),
+            kind: ModelKind::Embedding,
+            size_mb: 126,
+            description: "Powers offline semantic search (Knowledge Base) across বাংলা & English.".into(),
+            download_url: "https://huggingface.co/keisuke-miyako/multilingual-e5-small-gguf-q8_0/resolve/main/multilingual-e5-small-Q8_0.gguf".into(),
+            sha256: None,
+            filename: "multilingual-e5-small-Q8_0.gguf".into(),
+            installed: false,
+            partial_bytes: 0,
+            recommended: false,
+        },
     ];
 
     entries
@@ -274,6 +287,9 @@ fn build_http_client() -> Result<reqwest::Client> {
 /// exactly, which keeps China/ISP-throttled links working).
 fn candidate_urls(primary: &str) -> Vec<String> {
     let mut urls = vec![primary.trim().to_string()];
+    if primary.contains("keisuke-miyako/multilingual-e5-small-gguf-q8_0") {
+        urls.push("https://huggingface.co/cstr/multilingual-e5-small-GGUF/resolve/main/multilingual-e5-small-q8_0.gguf".to_string());
+    }
     if primary.contains("huggingface.co") {
         urls.push(primary.replace("huggingface.co", "hf-mirror.com"));
     }
@@ -1412,6 +1428,7 @@ mod tests {
             "whisper-medium-q5_0",
             "qwen3-1.7b-instruct-q4",
             "gemma-3-4b-it-q4",
+            "multilingual-e5-small-q8",
         ] {
             assert!(cat.iter().any(|m| m.id == id), "missing catalog id {id}");
         }

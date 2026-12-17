@@ -56,10 +56,37 @@
   var REPO = 'Sami12901/local-flow';
   var RELEASES_API = 'https://api.github.com/repos/' + REPO + '/releases?per_page=12';
   var SITE_URL = 'https://sami12901.github.io/local-flow/';
-  var CACHE_KEY = 'lf_releases_cache_v2';
+  var CACHE_KEY = 'lf_releases_cache_v3';
   var CACHE_TTL_MS = 10 * 60 * 1000;
 
   var FALLBACK_RELEASES = [
+    {
+      tag_name: 'v0.3.0',
+      name: 'Local Flow v0.3.0 — Live Translate (বাংলা ⇄ EN), বাংলা শুদ্ধি, Knowledge Base RAG, Action Chips & Calendar .ics',
+      published_at: '2026-12-17T12:55:00Z',
+      html_url: 'https://github.com/' + REPO + '/releases/tag/v0.3.0',
+      body:
+        '### 5 New Major Offline Capabilities\n' +
+        '- **Live Translate Dictation (বাংলা ⇄ English)**: Speak বাংলা and paste English (or EN → বাংলা) 100% offline with zero paste regression, toggleable shortcut, Flow Bar 🌐 indicator, and dual history log.\n' +
+        '- **বাংলা শুদ্ধি (Bangla Proofreader)**: One-click Transform & Auto-Proofread fixing বাংলা spelling, কার & যুক্তাক্ষর while preserving Banglish technical words.\n' +
+        '- **Personal Knowledge Base (Offline RAG)**: Hybrid SQLite FTS5 + Multilingual E5 Small semantic search across all dictations, notes & meetings, global Hub search bar, and cited Ask Anything (`Everything` scope).\n' +
+        '- **Post-Dictation Action Chips**: Temporary refinement chips under the Flow Bar (`Make shorter`, `Make formal`, `বাংলা⇄EN Translate`, `Extract todos`) with Undo and non-interleaving generation lock.\n' +
+        '- **Action Items → Calendar .ics & Reminders**: EN/বাংলা deadline parsing (`কাল সকাল ৯টা`, `Friday 3pm`), RFC 5545 `VTODO` + `VALARM` export, Upcoming 7-day card, and duplicate-safe desktop OS reminders.',
+      assets: [
+        {
+          name: 'Local.Flow_0.3.0_x64-setup.exe',
+          size: 10200000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+        {
+          name: 'local-flow-android.apk',
+          size: 32500000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+      ],
+    },
     {
       tag_name: 'v0.2.9',
       name: 'Local Flow v0.2.9 — বাংলা + English AI & Voice Models, Warm-RAM Speed Boost & Live Waveforms',
@@ -306,11 +333,11 @@
       clean: 'সারাংশ (Key Takeaways): ভিডিও অডিও থেকে বাংলা ও English নোটস + Action Item তৈরি হয়েছে।',
     },
     scratchpad: {
-      caption: '5-Tab Scratchpad with AI Transforms & Version History',
-      engine: 'Local Flow v0.2.9',
-      bar: 'Transform Ready',
-      raw: '"Write a release summary bullet list for GitHub."',
-      clean: '• Added Bangla Whisper & Qwen3/Gemma 3  • Warm whisper-server & llama-server  • Fixed live mic EQ animation',
+      caption: '5-Tab Scratchpad, বাংলা শুদ্ধি & Global Knowledge Base RAG',
+      engine: 'Local Flow v0.3.0',
+      bar: 'Action Chips Ready',
+      raw: '"আমী কালকে অভিস যাব এবং Rust PR টা রিভিউ করব।"',
+      clean: 'আমি কালকে অফিসে যাব এবং Rust PR টা রিভিউ করব।  • Undo · Translate · Extract todos',
     },
   };
 
@@ -1169,12 +1196,12 @@
     var guides = {
       desktop: {
         pill: 'Listening… (EN + বাংলা)',
-        meta: 'Instant Cursor Paste · PC',
-        text: '"হ্যালো, let\'s ship Local Flow v0.2.9 today।"',
+        meta: 'Instant Cursor Paste + Action Chips · PC',
+        text: '"হ্যালো, let\'s ship Local Flow v0.3.0 today।"',
         steps: [
-          ['Download 1 Free Model', 'Open Settings -> Models and grab Bangla Whisper Small (167 MB) for বাংলা + EN voice, plus Qwen3 1.7B or Gemma 3 4B for offline AI notes.'],
-          ['Pick EN / বাংলা / Auto', 'Click EN, বাংলা, or Auto right in the Hub top bar — warm servers stay loaded for instant replies.'],
-          ['Hold Ctrl+Win & Speak', 'Hold Ctrl+Win in any app to dictate, or double-tap (or Ctrl+Win+Space) for Hands-Free mode.']
+          ['Download 1 Free Model', 'Open Settings -> Models and grab Bangla Whisper Small (167 MB), Qwen3 1.7B, plus Multilingual E5 Small (126 MB) for Knowledge Base search.'],
+          ['Translate, Proofread & Refine', 'Use Live Translate (বাংলা ⇄ EN), বাংলা শুদ্ধি, or 1-tap Flow Bar Action Chips right after pasting with full Undo.'],
+          ['Hold Ctrl+Win & Speak', 'Hold Ctrl+Win in any app to dictate, or use Global Search to query all past dictations, notes, and meetings offline.']
         ]
       },
       android: {
@@ -1188,13 +1215,13 @@
         ]
       },
       video: {
-        pill: 'Extracting Video Audio & Summary…',
-        meta: 'Markdown Chapters & Action Items (বাংলা / EN)',
-        text: '## Overview · Key Takeaways · [02:14] Action Items',
+        pill: 'Extracting Video Audio, Deadlines & RAG…',
+        meta: 'Chapters, .ics Todos & Knowledge Base',
+        text: '## Overview · Action Items (কাল 9 AM) · Export .ics',
         steps: [
           ['Drop Any Video or Audio', 'Open Notetaker and drag & drop MP4, MKV, WebM, MP3, or WAV files — or capture live system sound.'],
-          ['Pick Language, Style & AI', 'Select Audio Language & Summary Output (Auto / বাংলা / English) using Qwen3 GGUF, Gemma 3, Ollama, or BYOK.'],
-          ['Export or Ask Anything', 'Click Action Item checkboxes, export Markdown (.md), or ask questions across your meetings.']
+          ['Set Due Dates & Export .ics', 'Auto-detected EN/বাংলা deadlines attach reminders cleanly; export RFC 5545 .ics to Google/Apple/Outlook Calendars.'],
+          ['Ask Everything (Local RAG)', 'Switch Ask AI to Everything (KB) to query across all dictations, Scratchpad notes & meetings with cited sources.']
         ]
       }
     };

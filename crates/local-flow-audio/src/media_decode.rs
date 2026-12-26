@@ -1,9 +1,10 @@
 use local_flow_core::{LocalFlowError, Result};
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 #[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
@@ -11,7 +12,14 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
-use crate::downmix_and_resample_16k;
+use crate::WindowedSincResampler;
+
+/// Bounded safety cap for streamed ffmpeg PCM decoding (~2 hours at 16 kHz mono f32 ≈ 460 MB).
+#[cfg(not(target_os = "android"))]
+const MAX_FFMPEG_PCM_SAMPLES: usize = 16_000 * 60 * 60 * 2;
+#[cfg(not(target_os = "android"))]
+const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024;
+const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 25;
 
 /// Decoded audio track ready for Whisper ASR (`16 kHz` mono `f32` PCM + duration).
 #[derive(Debug, Clone)]
@@ -33,6 +41,7 @@ pub fn decode_media_to_mono_16k(path: &Path) -> Result<DecodedMediaAudio> {
         )));
     }
 
+    let mut symphonia_err: Option<LocalFlowError> = None;
     match decode_with_symphonia(path) {
         Ok(samples) if !samples.is_empty() => {
             let duration_secs = samples.len() as f64 / 16_000.0;
@@ -53,13 +62,14 @@ pub fn decode_media_to_mono_16k(path: &Path) -> Result<DecodedMediaAudio> {
                 "symphonia failed for {}: {e}; trying ffmpeg fallback",
                 path.display()
             );
+            symphonia_err = Some(e);
         }
     }
 
     #[cfg(not(target_os = "android"))]
     {
-        if let Ok(samples) = decode_with_ffmpeg(path) {
-            if !samples.is_empty() {
+        match decode_with_ffmpeg(path) {
+            Ok(samples) if !samples.is_empty() => {
                 let duration_secs = samples.len() as f64 / 16_000.0;
                 return Ok(DecodedMediaAudio {
                     samples_16k: samples,
@@ -67,7 +77,18 @@ pub fn decode_media_to_mono_16k(path: &Path) -> Result<DecodedMediaAudio> {
                     backend: "ffmpeg".to_string(),
                 });
             }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("ffmpeg fallback failed for {}: {e}", path.display());
+                if symphonia_err.is_none() {
+                    return Err(e);
+                }
+            }
         }
+    }
+
+    if let Some(err) = symphonia_err {
+        return Err(err);
     }
 
     Err(LocalFlowError::Audio(format!(
@@ -131,6 +152,10 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
         .map_err(|e| LocalFlowError::Audio(format!("Unsupported audio codec: {e}")))?;
 
     let mut out_16k = Vec::new();
+    let mut sample_buf: Option<(u64, SignalSpec, SampleBuffer<f32>)> = None;
+    let mut resampler: Option<WindowedSincResampler> = None;
+    let mut consecutive_decode_errors = 0usize;
+
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -139,11 +164,11 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
             {
                 break;
             }
-            Err(SymphoniaError::ResetRequired) => continue,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
             Err(e) => {
-                if !out_16k.is_empty() {
-                    break;
-                }
                 return Err(LocalFlowError::Audio(format!("Packet read error: {e}")));
             }
         };
@@ -154,6 +179,7 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
 
         match decoder.decode(&packet) {
             Ok(decoded) => {
+                consecutive_decode_errors = 0;
                 let spec = *decoded.spec();
                 let ch = spec.channels.count().max(1);
                 let sr = if spec.rate > 0 {
@@ -161,20 +187,60 @@ fn decode_with_symphonia(path: &Path) -> Result<Vec<f32>> {
                 } else {
                     fallback_sr
                 };
-                let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-                sample_buf.copy_interleaved_ref(decoded);
-                let resampled = downmix_and_resample_16k(sample_buf.samples(), ch, sr);
+                let needed_frames = decoded.capacity() as u64;
+                let needs_realloc = match sample_buf.as_ref() {
+                    Some((cap, prev_spec, _)) => *cap < needed_frames || *prev_spec != spec,
+                    None => true,
+                };
+                if needs_realloc {
+                    sample_buf = Some((
+                        needed_frames,
+                        spec,
+                        SampleBuffer::<f32>::new(needed_frames, spec),
+                    ));
+                }
+                let (_, _, buf) = sample_buf.as_mut().expect("sample_buf initialized");
+                buf.copy_interleaved_ref(decoded);
+
+                let needs_new_resampler = match resampler.as_ref() {
+                    Some(r) => r.channels() != ch || r.src_rate() != sr,
+                    None => true,
+                };
+                if needs_new_resampler {
+                    if let Some(prev) = resampler.as_mut() {
+                        out_16k.extend(prev.flush());
+                    }
+                    resampler = Some(WindowedSincResampler::new(ch, sr));
+                }
+                let r = resampler.as_mut().expect("resampler initialized");
+                let resampled = r.process(buf.samples());
                 out_16k.extend_from_slice(&resampled);
             }
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(SymphoniaError::IoError(_)) => break,
-            Err(e) => {
-                if !out_16k.is_empty() {
-                    break;
+            Err(SymphoniaError::DecodeError(msg)) => {
+                consecutive_decode_errors += 1;
+                tracing::warn!(
+                    "symphonia decode error ({consecutive_decode_errors}/{MAX_CONSECUTIVE_DECODE_ERRORS}): {msg}"
+                );
+                if consecutive_decode_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err(LocalFlowError::Audio(format!(
+                        "Aborting decode after {consecutive_decode_errors} consecutive corrupt packets: {msg}"
+                    )));
                 }
+                continue;
+            }
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(e) => {
                 return Err(LocalFlowError::Audio(format!("Decode error: {e}")));
             }
         }
+    }
+
+    if let Some(mut r) = resampler {
+        out_16k.extend(r.flush());
     }
 
     Ok(out_16k)
@@ -223,12 +289,16 @@ fn find_ffmpeg_binary() -> Option<PathBuf> {
 
 #[cfg(not(target_os = "android"))]
 fn decode_with_ffmpeg(path: &Path) -> Result<Vec<f32>> {
+    use std::process::Stdio;
+
     let bin = find_ffmpeg_binary()
         .ok_or_else(|| LocalFlowError::Audio("ffmpeg binary not available".into()))?;
     let mut cmd = std::process::Command::new(bin);
     cmd.args(["-v", "error", "-i"])
         .arg(path)
-        .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"]);
+        .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     #[cfg(target_os = "windows")]
     {
@@ -236,17 +306,88 @@ fn decode_with_ffmpeg(path: &Path) -> Result<Vec<f32>> {
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
 
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| LocalFlowError::Audio(e.to_string()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(LocalFlowError::Audio(format!("ffmpeg failed: {stderr}")));
+
+    let stderr_pipe = child.stderr.take();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        if let Some(err) = stderr_pipe {
+            let _ = err
+                .take(MAX_FFMPEG_STDERR_BYTES as u64)
+                .read_to_end(&mut captured);
+        }
+        String::from_utf8_lossy(&captured).trim().to_string()
+    });
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| LocalFlowError::Audio("Failed to capture ffmpeg stdout pipe".into()))?;
+
+    let mut samples = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut carry = Vec::<u8>::with_capacity(4);
+
+    loop {
+        let n = stdout
+            .read(&mut buf)
+            .map_err(|e| LocalFlowError::Audio(format!("ffmpeg read error: {e}")))?;
+        if n == 0 {
+            break;
+        }
+
+        let mut offset = 0usize;
+        if !carry.is_empty() {
+            while carry.len() < 4 && offset < n {
+                carry.push(buf[offset]);
+                offset += 1;
+            }
+            if carry.len() == 4 {
+                if samples.len() >= MAX_FFMPEG_PCM_SAMPLES {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stderr_thread.join();
+                    return Err(LocalFlowError::Audio(
+                        "Media audio exceeds maximum supported length (2 hours)".into(),
+                    ));
+                }
+                samples.push(f32::from_le_bytes([carry[0], carry[1], carry[2], carry[3]]));
+                carry.clear();
+            }
+        }
+
+        let slice = &buf[offset..n];
+        let full_samples = slice.len() / 4;
+        if samples.len().saturating_add(full_samples) > MAX_FFMPEG_PCM_SAMPLES {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_thread.join();
+            return Err(LocalFlowError::Audio(
+                "Media audio exceeds maximum supported length (2 hours)".into(),
+            ));
+        }
+
+        for chunk in slice.chunks_exact(4) {
+            samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        let rem = slice.len() % 4;
+        if rem > 0 {
+            carry.extend_from_slice(&slice[slice.len() - rem..]);
+        }
     }
 
-    let mut samples = Vec::with_capacity(output.stdout.len() / 4);
-    for chunk in output.stdout.chunks_exact(4) {
-        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    let status = child
+        .wait()
+        .map_err(|e| LocalFlowError::Audio(e.to_string()))?;
+    let stderr_msg = stderr_thread.join().unwrap_or_default();
+
+    if !status.success() {
+        return Err(LocalFlowError::Audio(format!(
+            "ffmpeg failed: {stderr_msg}"
+        )));
     }
+
     Ok(samples)
 }

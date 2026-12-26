@@ -1,38 +1,45 @@
-use chrono::{TimeZone, Utc};
+use chrono::{SecondsFormat, TimeZone, Utc};
 #[cfg(desktop)]
 use local_flow_asr::prewarm_local_asr;
 use local_flow_asr::{
-    builtin_model_catalog, delete_model, download_model_resumable, transcribe_audio,
-    transcribe_long_audio_chunked,
+    builtin_model_catalog, delete_model, detect_text_language, download_model_resumable,
+    transcribe_audio_with_options, transcribe_long_audio_chunked_with_options, DecodingProfile,
+    TranscribeOptions,
 };
 use local_flow_audio::{
-    decode_media_bytes_to_mono_16k, decode_media_to_mono_16k, encode_wav_16k,
-    estimate_speech_duration_secs, play_chime_async, ChimeKind, RecordingSession,
+    decode_media_bytes_to_mono_16k, decode_media_to_mono_16k, decode_wav_16k_to_f32,
+    encode_wav_16k, estimate_speech_duration_secs, list_input_devices, play_chime_async,
+    resolve_preferred_device, AudioInputDevice, ChimeKind, RecordingSession,
 };
 use local_flow_core::{
-    ActiveWindowContext, AndroidPermissionStatus, AskNotetakerResponse, AsrProviderConfig,
-    ChipGenerationTracker, DictationPhase, DictionaryEntry, FlowStyle, FolderItem, HistoryItem,
-    KbSearchResult, KbStats, LastDictation, LlmProviderConfig, MeetingItem, MeetingPhase,
-    ModelCatalogEntry, ModelDownloadProgress, ModelKind, NoteItem, NoteVersion,
-    NotetakerCaptureSource, NotificationItem, SharedAppState, ShortcutAction, ShortcutStateMachine,
-    TodoItem, TranscriptSegment, UserPrefs,
+    detect_shortcut_conflicts, recommended_cloud_presets, validate_shortcut_binding,
+    ActiveWindowContext, AiProfileConfig, AndroidPermissionStatus, AppCategory,
+    AskNotetakerResponse, AsrDecodingProfile, AsrProviderConfig, ChipGenerationTracker,
+    DictationPhase, DictionaryEntry, DictionarySuggestion, FlowStyle, FolderItem, HistoryItem,
+    InsightsRange, KbSearchResult, KbStats, LastDictation, LlmProviderConfig, LocalDataPolicy,
+    MeetingItem, MeetingPhase, ModelCatalogEntry, ModelDownloadProgress, ModelKind, NoteItem,
+    NoteVersion, NotetakerCaptureSource, NotificationItem, SharedAppState, ShortcutAction,
+    ShortcutEntry, ShortcutStateMachine, StyleTab, TodoItem, TranscriptSegment, TransformRule,
+    UsageStats, UserPrefs,
 };
 #[cfg(desktop)]
-use local_flow_core::{DockEdge, ShortcutEvent};
+use local_flow_core::{DockEdge, ShortcutEvent, STUCK_MODIFIER_TIMEOUT_MS};
 use local_flow_db::{chunk_text_for_kb, Database};
 #[cfg(desktop)]
 use local_flow_llm::prewarm_local_llm;
 use local_flow_llm::{
     compute_embedding, execute_command_mode, generate_meeting_ics, has_usable_llm,
-    is_predominantly_bengali, parse_action_item_with_due, process_dictation,
-    proofread_bengali_text, resolve_embedding_model_path, run_llm_prompt, run_post_dictation_chip,
-    run_transform, summarize_meeting_with_options, translate_text, CommandOutcome,
-    SummaryOutputLang, SummaryStyle,
+    is_predominantly_bengali, parse_action_item_with_due_local, parse_structured_summary,
+    process_dictation, proofread_bengali_text, resolve_embedding_model_path, run_llm_prompt,
+    run_post_dictation_chip, run_transform_with_rules, summarize_meeting_with_options,
+    translate_text, CommandOutcome, SummaryOutputLang, SummaryStyle,
 };
-use local_flow_platform::{create_platform_bridge, prefers_shift_insert, PlatformBridge};
-use std::collections::HashMap;
+use local_flow_platform::{
+    create_platform_bridge, prefers_shift_insert, set_ctrl_win_swallow_enabled, PlatformBridge,
+};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
@@ -68,8 +75,193 @@ pub struct AppController {
     pub translation_hint_shown: AtomicBool,
     /// Monotonic generation tracker preventing stale post-dictation chip results from applying.
     pub chip_gen: Arc<ChipGenerationTracker>,
+    /// Monotonic generation counter for aborting in-flight ASR/LLM dictation tasks on cancel.
+    pub dictation_gen: Arc<AtomicU64>,
+    /// Watch channel waking abortable dictation tasks immediately when `dictation_gen` increments.
+    pub dictation_cancel_tx: tokio::sync::watch::Sender<u64>,
+    pub dictation_cancel_rx: tokio::sync::watch::Receiver<u64>,
+    /// Stores `(app_name, window_title)` of the last paste target for safe Ctrl+Z chip replacement.
+    pub last_paste_target: Mutex<Option<(String, String)>>,
+    /// Stores whether the last applied action chip replaced pasted text (false for Extract todos).
+    pub last_chip_replaced_paste: AtomicBool,
     /// Stores pre-expansion Flow Bar position so it glides back after chips auto-hide.
     pub overlay_pre_chip_pos: Mutex<Option<(i32, i32)>>,
+}
+
+fn fmt_db_rfc3339(dt: chrono::DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn detect_audio_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"RIFF") {
+        "audio/wav"
+    } else if bytes.starts_with(b"OggS") {
+        "audio/ogg"
+    } else if bytes.starts_with(b"fLaC") {
+        "audio/flac"
+    } else if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        "audio/mpeg"
+    } else {
+        "audio/wav"
+    }
+}
+
+fn shortcut_uses_ctrl_win(shortcuts: &[ShortcutEntry]) -> bool {
+    shortcuts.iter().any(|entry| {
+        entry
+            .all_key_combos()
+            .into_iter()
+            .any(|combo| combo.iter().any(|k| k == "Control") && combo.iter().any(|k| k == "Super"))
+    })
+}
+
+fn build_transcribe_options(prefs: &UserPrefs, models_dir: &std::path::Path) -> TranscribeOptions {
+    let profile = match prefs.asr_decoding_profile {
+        AsrDecodingProfile::Fast => DecodingProfile::Fast,
+        AsrDecodingProfile::Balanced => DecodingProfile::Balanced,
+        AsrDecodingProfile::AccurateBangla => DecodingProfile::AccurateBangla,
+    };
+    let enable_vad_server = models_dir.join("silero_vad.onnx").is_file();
+    TranscribeOptions {
+        profile,
+        enable_vad_server,
+    }
+}
+
+fn resolve_audio_device_id(prefs: &UserPrefs) -> Option<String> {
+    let devices = list_input_devices();
+    let mut ranked: Vec<String> = Vec::new();
+    if let Some(id) = prefs
+        .override_audio_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+    {
+        ranked.push(id.to_string());
+    }
+    for pref in &prefs.preferred_audio_device_ids {
+        let trimmed = pref.trim();
+        if !trimmed.is_empty() && !ranked.iter().any(|x| x == trimmed) {
+            ranked.push(trimmed.to_string());
+        }
+    }
+    resolve_preferred_device(&devices, &ranked, prefs.show_virtual_audio_devices)
+}
+
+fn is_app_blocklisted(ctx: &ActiveWindowContext, blocklist: &[String]) -> bool {
+    if blocklist.is_empty() {
+        return false;
+    }
+    let app_low = ctx.app_name.to_ascii_lowercase();
+    let proc_low = ctx.process_or_bundle_id.to_ascii_lowercase();
+    let title_low = ctx.window_title.to_ascii_lowercase();
+    blocklist.iter().any(|raw| {
+        let entry = raw.trim().to_ascii_lowercase();
+        !entry.is_empty()
+            && (app_low.contains(&entry) || proc_low.contains(&entry) || title_low.contains(&entry))
+    })
+}
+
+fn enabled_rule_texts(rules: &[TransformRule]) -> Vec<String> {
+    rules
+        .iter()
+        .filter(|r| r.enabled && !r.text.trim().is_empty())
+        .map(|r| r.text.clone())
+        .collect()
+}
+
+fn parse_shortcut_action(raw: &str) -> Result<ShortcutAction, String> {
+    let s = raw.trim();
+    if let Some(slot_str) = s
+        .strip_prefix("transform_slot:")
+        .or_else(|| s.strip_prefix("transform_slot_"))
+    {
+        let slot = slot_str
+            .parse::<u8>()
+            .map_err(|_| format!("Invalid transform slot '{s}'"))?;
+        return Ok(ShortcutAction::TransformSlot(slot));
+    }
+    if let Ok(parsed) = serde_json::from_str::<ShortcutAction>(&format!("\"{s}\"")) {
+        return Ok(parsed);
+    }
+    match s.to_ascii_lowercase().replace('-', "_").as_str() {
+        "pushtotalk" | "push_to_talk" => Ok(ShortcutAction::PushToTalk),
+        "handsfree" | "hands_free" => Ok(ShortcutAction::HandsFree),
+        "commandmode" | "command_mode" => Ok(ShortcutAction::CommandMode),
+        "dismiss" | "cancel" => Ok(ShortcutAction::Dismiss),
+        "pastelasttext" | "paste_last_text" => Ok(ShortcutAction::PasteLastText),
+        "copylasttext" | "copy_last_text" => Ok(ShortcutAction::CopyLastText),
+        "openmeetingrecorder" | "open_meeting_recorder" => Ok(ShortcutAction::OpenMeetingRecorder),
+        "polish" => Ok(ShortcutAction::Polish),
+        "polishprompt1" | "polish_prompt_1" | "polish_prompt1" => Ok(ShortcutAction::PolishPrompt1),
+        "viewdiff" | "view_diff" => Ok(ShortcutAction::ViewDiff),
+        "toggletranslation" | "toggle_translation" => Ok(ShortcutAction::ToggleTranslation),
+        _ => Err(format!("Unknown shortcut action '{s}'")),
+    }
+}
+
+#[cfg(desktop)]
+fn send_ctrl_z_best_effort() {
+    #[cfg(target_os = "linux")]
+    {
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if is_wayland {
+            let ok = std::process::Command::new("wtype")
+                .args(["-M", "ctrl", "z", "-m", "ctrl"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                let _ = std::process::Command::new("ydotool")
+                    .args(["key", "29:1", "44:1", "44:0", "29:0"])
+                    .status();
+            }
+        } else {
+            let _ = std::process::Command::new("xdotool")
+                .args(["key", "--clearmodifiers", "ctrl+z"])
+                .status();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^z')",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
 }
 
 fn resolve_meeting_languages(audio_language: Option<&str>, fallback: &[String]) -> Vec<String> {
@@ -112,6 +304,15 @@ impl AppController {
         }
     }
 
+    fn cancel_in_flight_dictation(&self) -> u64 {
+        let next = self
+            .dictation_gen
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let _ = self.dictation_cancel_tx.send(next);
+        next
+    }
+
     fn save_prefs_to_disk(&self, prefs: &UserPrefs) {
         if let Some(parent) = self.config_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -133,7 +334,15 @@ impl AppController {
     }
 
     fn refresh_stats(&self) {
-        if let Ok(stats) = self.db.compute_usage_stats(Utc::now()) {
+        let baseline_wpm = self
+            .shared
+            .lock()
+            .map(|g| g.prefs.typing_baseline_wpm)
+            .unwrap_or(45);
+        if let Ok(stats) =
+            self.db
+                .compute_usage_stats_with_range(Utc::now(), InsightsRange::Days28, baseline_wpm)
+        {
             let unread = self
                 .db
                 .list_notifications()
@@ -340,6 +549,17 @@ fn ensure_android_mic_permission() -> Result<(), String> {
     Ok(())
 }
 
+async fn wait_for_cancel(rx: &mut tokio::sync::watch::Receiver<u64>, expected: u64) {
+    loop {
+        if *rx.borrow() != expected {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 async fn start_dictation_internal(
     app: &AppHandle,
     ctrl: &AppController,
@@ -353,11 +573,22 @@ async fn start_dictation_internal(
         ) {
             return Ok(());
         }
+        ctrl.cancel_in_flight_dictation();
         ctrl.chip_gen.invalidate();
         guard.last_dictation = None;
+        if guard
+            .flow_bar_notice
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Mic seems silent"))
+        {
+            guard.flow_bar_notice = None;
+        }
+    }
+    if let Ok(mut target) = ctrl.last_paste_target.lock() {
+        *target = None;
     }
 
-    let (_device_id, sounds_on, asr_missing) = {
+    let (prefs, sounds_on, asr_missing) = {
         let guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
         let missing = match &guard.prefs.asr_provider {
             AsrProviderConfig::LocalWhisper { model_id, .. }
@@ -367,11 +598,7 @@ async fn start_dictation_internal(
             }
             _ => None,
         };
-        (
-            guard.prefs.override_audio_device_id.clone(),
-            guard.prefs.enable_sounds,
-            missing,
-        )
+        (guard.prefs.clone(), guard.prefs.enable_sounds, missing)
     };
     if let Some(model_id) = asr_missing {
         let msg =
@@ -395,6 +622,7 @@ async fn start_dictation_internal(
     let ctx = ctrl.platform.detect_active_context();
     #[cfg(target_os = "android")]
     let session = {
+        let _ = &prefs;
         let sess = RecordingSession::new_manual_buffer();
         let pusher = sess.pusher();
         local_flow_platform::android::set_android_audio_sink(Some(move |pcm: &[f32]| {
@@ -414,15 +642,18 @@ async fn start_dictation_internal(
     };
 
     #[cfg(not(target_os = "android"))]
-    let session = match RecordingSession::start(_device_id.as_deref()) {
-        Ok(s) => s,
-        Err(e) => {
-            let msg = e.to_string();
-            if let Ok(mut guard) = ctrl.shared.lock() {
-                guard.dictation_phase = DictationPhase::Error(msg.clone());
+    let session = {
+        let resolved_device = resolve_audio_device_id(&prefs);
+        match RecordingSession::start(resolved_device.as_deref()) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = e.to_string();
+                if let Ok(mut guard) = ctrl.shared.lock() {
+                    guard.dictation_phase = DictationPhase::Error(msg.clone());
+                }
+                ctrl.broadcast_state(app);
+                return Err(msg);
             }
-            ctrl.broadcast_state(app);
-            return Err(msg);
         }
     };
 
@@ -449,6 +680,8 @@ async fn start_dictation_internal(
 }
 
 async fn stop_and_discard_to_idle(app: &AppHandle, ctrl: &AppController) {
+    ctrl.cancel_in_flight_dictation();
+    ctrl.chip_gen.invalidate();
     #[cfg(target_os = "android")]
     {
         local_flow_platform::android::stop_android_audio_capture();
@@ -460,6 +693,7 @@ async fn stop_and_discard_to_idle(app: &AppHandle, ctrl: &AppController) {
     }
     if let Ok(mut guard) = ctrl.shared.lock() {
         guard.dictation_phase = DictationPhase::Idle;
+        guard.is_translating = false;
     }
     ctrl.broadcast_state(app);
 }
@@ -481,15 +715,35 @@ async fn stop_and_transcribe_internal(
         return Ok(());
     };
 
+    let was_silent = session.is_mic_silent();
+    let gen_ticket = ctrl.dictation_gen.load(Ordering::SeqCst);
+    let mut cancel_rx = ctrl.dictation_cancel_rx.clone();
+    let is_cancelled = || ctrl.dictation_gen.load(Ordering::SeqCst) != gen_ticket;
+
     let started = std::time::Instant::now();
     let (was_command, prefs, ctx) = {
         let mut guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
         let is_cmd = matches!(guard.dictation_phase, DictationPhase::RecordingCommand);
-        guard.dictation_phase = DictationPhase::Processing;
+        guard.dictation_phase = if was_silent {
+            DictationPhase::Idle
+        } else {
+            DictationPhase::Processing
+        };
         (is_cmd, guard.prefs.clone(), guard.active_context.clone())
     };
     if prefs.enable_sounds {
         play_chime_async(ChimeKind::DictationStop);
+    }
+    if was_silent {
+        let _ = session.stop_and_take_samples();
+        let msg = "Mic seems silent — check input device".to_string();
+        if let Ok(mut guard) = ctrl.shared.lock() {
+            guard.dictation_phase = DictationPhase::Idle;
+            guard.flow_bar_notice = Some(msg.clone());
+        }
+        ctrl.broadcast_state(app);
+        schedule_clear_flow_bar_notice(app.clone(), Arc::clone(ctrl), msg, 5);
+        return Ok(());
     }
     ctrl.broadcast_state(app);
 
@@ -498,18 +752,33 @@ async fn stop_and_transcribe_internal(
     let speech_secs = estimate_speech_duration_secs(&samples);
 
     let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
-    let asr_res = transcribe_audio(
-        &prefs.asr_provider,
-        &ctrl.models_dir,
-        &samples,
-        &prefs.selected_languages,
-        &dict_terms,
-    )
-    .await;
+    let asr_opts = build_transcribe_options(&prefs, &ctrl.models_dir);
+    if is_cancelled() {
+        return Ok(());
+    }
+    let asr_res = tokio::select! {
+        res = transcribe_audio_with_options(
+            &prefs.asr_provider,
+            &ctrl.models_dir,
+            &samples,
+            &prefs.selected_languages,
+            &dict_terms,
+            asr_opts,
+        ) => res,
+        _ = wait_for_cancel(&mut cancel_rx, gen_ticket) => {
+            return Ok(());
+        }
+    };
+    if is_cancelled() {
+        return Ok(());
+    }
 
     let output = match asr_res {
         Ok(o) => o,
         Err(err) => {
+            if is_cancelled() {
+                return Ok(());
+            }
             if prefs.enable_sounds {
                 play_chime_async(ChimeKind::Error);
             }
@@ -539,13 +808,20 @@ async fn stop_and_transcribe_internal(
     if was_command {
         let selected = ctrl.platform.read_selected_text();
         command_label = Some(output.text.clone());
-        match execute_command_mode(
-            &output.text,
-            selected.as_deref(),
-            prefs.effective_general_provider(),
-        )
-        .await
-        {
+        let cmd_res = tokio::select! {
+            res = execute_command_mode(
+                &output.text,
+                selected.as_deref(),
+                prefs.effective_general_provider(),
+            ) => res,
+            _ = wait_for_cancel(&mut cancel_rx, gen_ticket) => {
+                return Ok(());
+            }
+        };
+        if is_cancelled() {
+            return Ok(());
+        }
+        match cmd_res {
             Ok(CommandOutcome::OpenWebSearchUrl(url)) => {
                 if url.starts_with("https://") {
                     #[allow(deprecated)]
@@ -569,17 +845,24 @@ async fn stop_and_transcribe_internal(
         }
     } else {
         let dict_entries = ctrl.db.list_dictionary(None).unwrap_or_default();
-        let outcome = process_dictation(
-            &output.text,
-            prefs.cleanup_level,
-            prefs.ai_formatting,
-            &dict_entries,
-            &prefs.category_styles,
-            &ctx,
-            prefs.ide_file_tagging,
-            prefs.effective_general_provider(),
-        )
-        .await;
+        let outcome = tokio::select! {
+            res = process_dictation(
+                &output.text,
+                prefs.cleanup_level,
+                prefs.ai_formatting,
+                &dict_entries,
+                &prefs.category_styles,
+                &ctx,
+                prefs.ide_file_tagging,
+                prefs.effective_general_provider(),
+            ) => res,
+            _ = wait_for_cancel(&mut cancel_rx, gen_ticket) => {
+                return Ok(());
+            }
+        };
+        if is_cancelled() {
+            return Ok(());
+        }
         let _ = ctrl
             .db
             .record_dictionary_usage(&outcome.matched_dictionary_ids);
@@ -590,12 +873,61 @@ async fn stop_and_transcribe_internal(
     }
 
     let llm_provider = prefs.effective_general_provider().clone();
+    let llm_ready = has_usable_llm(&llm_provider);
+
+    // Auto-apply matching Transform card when opted in (category override first, then global id).
+    if !was_command
+        && !is_web_search
+        && prefs.transforms_opted_in
+        && !final_text.trim().is_empty()
+        && llm_ready
+    {
+        let auto_card = prefs
+            .transform_cards
+            .iter()
+            .find(|c| c.enabled && c.auto_apply_categories.contains(&ctx.category))
+            .or_else(|| {
+                prefs.auto_apply_transform_id.as_deref().and_then(|aid| {
+                    prefs
+                        .transform_cards
+                        .iter()
+                        .find(|c| c.enabled && c.id == aid)
+                })
+            })
+            .cloned();
+        if let Some(card) = auto_card {
+            let rules = enabled_rule_texts(&card.rules);
+            let tr_res = tokio::select! {
+                res = run_transform_with_rules(
+                    &llm_provider,
+                    &card.prompt,
+                    &rules,
+                    &card.writing_samples,
+                    &final_text,
+                ) => res,
+                _ = wait_for_cancel(&mut cancel_rx, gen_ticket) => {
+                    return Ok(());
+                }
+            };
+            if is_cancelled() {
+                return Ok(());
+            }
+            if let Ok(transformed) = tr_res {
+                if !transformed.trim().is_empty() {
+                    final_text = transformed;
+                }
+            }
+        }
+    }
+
+    let detected_lang = output
+        .detected_language
+        .clone()
+        .or_else(|| detect_text_language(&final_text));
     let should_proofread_bn = !is_web_search
         && prefs.proofread_bn_auto
-        && (output.detected_language.as_deref() == Some("bn")
-            || is_predominantly_bengali(&final_text));
+        && (detected_lang.as_deref() == Some("bn") || is_predominantly_bengali(&final_text));
     let should_translate = !is_web_search && prefs.translation_enabled;
-    let llm_ready = has_usable_llm(&llm_provider);
 
     let mut pre_translated_text: Option<String> = None;
     let mut text_to_paste = final_text.clone();
@@ -614,7 +946,19 @@ async fn stop_and_transcribe_internal(
 
             let mut working = final_text.clone();
             if should_proofread_bn {
-                if let Ok(proofed) = proofread_bengali_text(&working, &llm_provider).await {
+                let pr_res = tokio::select! {
+                    res = proofread_bengali_text(&working, &llm_provider) => res,
+                    _ = wait_for_cancel(&mut cancel_rx, gen_ticket) => {
+                        if let Ok(mut guard) = ctrl.shared.lock() {
+                            guard.is_translating = false;
+                        }
+                        return Ok(());
+                    }
+                };
+                if is_cancelled() {
+                    return Ok(());
+                }
+                if let Ok(proofed) = pr_res {
                     if !proofed.trim().is_empty() {
                         working = proofed;
                         if !should_translate {
@@ -625,14 +969,24 @@ async fn stop_and_transcribe_internal(
                 }
             }
             if should_translate {
-                if let Ok(tr) = translate_text(
-                    &working,
-                    prefs.translation_direction,
-                    applied_style,
-                    &llm_provider,
-                )
-                .await
-                {
+                let tr_res = tokio::select! {
+                    res = translate_text(
+                        &working,
+                        prefs.translation_direction,
+                        applied_style,
+                        &llm_provider,
+                    ) => res,
+                    _ = wait_for_cancel(&mut cancel_rx, gen_ticket) => {
+                        if let Ok(mut guard) = ctrl.shared.lock() {
+                            guard.is_translating = false;
+                        }
+                        return Ok(());
+                    }
+                };
+                if is_cancelled() {
+                    return Ok(());
+                }
+                if let Ok(tr) = tr_res {
                     if !tr.trim().is_empty() {
                         text_to_paste = tr.clone();
                         pre_translated_text = Some(tr);
@@ -645,11 +999,19 @@ async fn stop_and_transcribe_internal(
         }
     }
 
+    if is_cancelled() {
+        return Ok(());
+    }
+
+    let is_blocked = ctx.is_sensitive_field || is_app_blocklisted(&ctx, &prefs.app_blocklist);
     if !ctx.is_sensitive_field && !text_to_paste.is_empty() {
         let shift_ins = prefers_shift_insert(&ctx.app_name);
         let _ = ctrl
             .platform
             .paste_text_into_active_app(&text_to_paste, shift_ins);
+        if let Ok(mut tgt) = ctrl.last_paste_target.lock() {
+            *tgt = Some((ctx.app_name.clone(), ctx.window_title.clone()));
+        }
         #[cfg(target_os = "android")]
         {
             local_flow_platform::android::set_android_overlay_status("copied", 0.0, "Copied ✓");
@@ -659,16 +1021,31 @@ async fn stop_and_transcribe_internal(
         }
     }
 
+    let now = Utc::now();
     let id = Uuid::new_v4().to_string();
     let word_count = final_text.split_whitespace().count() as i32;
-    let wav_blob = encode_wav_16k(&samples).ok();
+    let persist_history =
+        !matches!(prefs.local_data_policy, LocalDataPolicy::NeverStore) && !is_blocked;
+    let wav_blob = if persist_history {
+        encode_wav_16k(&samples).ok()
+    } else {
+        None
+    };
+    let audio_mime = wav_blob.as_ref().map(|_| "audio/wav".to_string());
+    let audio_expires_at = if wav_blob.is_some() && prefs.audio_retention_days > 0 {
+        Some(fmt_db_rfc3339(
+            now + chrono::Duration::days(prefs.audio_retention_days as i64),
+        ))
+    } else {
+        None
+    };
     let item = HistoryItem {
         transcript_entity_id: id.clone(),
         asr_text: output.text,
         formatted_text: final_text.clone(),
         edited_text: None,
         tone_matched_text: None,
-        timestamp: Utc::now(),
+        timestamp: now,
         duration_secs,
         speech_duration_secs: speech_secs,
         num_words: word_count,
@@ -681,7 +1058,7 @@ async fn stop_and_transcribe_internal(
         platform: ctrl.platform.platform_name().to_string(),
         e2e_latency_ms: started.elapsed().as_secs_f64() * 1000.0,
         language: prefs.selected_languages.first().cloned(),
-        detected_language: output.detected_language,
+        detected_language: detected_lang.clone(),
         transcript_command: command_label,
         has_reverted_ai: false,
         num_words_corrected: num_corrected,
@@ -690,15 +1067,15 @@ async fn stop_and_transcribe_internal(
         has_audio_blob: wav_blob.is_some(),
         feedback: None,
         translated_text: pre_translated_text.clone(),
+        is_flagged: false,
+        audio_mime,
+        audio_expires_at,
     };
 
-    let persist_history = !matches!(
-        prefs.local_data_policy,
-        local_flow_core::LocalDataPolicy::NeverStore
-    );
     if persist_history {
         let _ = ctrl.db.insert_history(&item, wav_blob.as_deref());
         let _ = ctrl.db.enforce_retention_policy(prefs.local_data_policy);
+        let _ = ctrl.db.purge_expired_audio(prefs.audio_retention_days);
         let mut kb_txt = item.formatted_text.clone();
         if let Some(ref tr) = item.translated_text {
             kb_txt.push('\n');
@@ -714,24 +1091,65 @@ async fn stop_and_transcribe_internal(
         );
     }
 
+    // Gentle language-detected nudge when user speaks a language not enabled in Languages.
+    let lang_nudge: Option<String> = {
+        let has_auto = prefs
+            .selected_languages
+            .iter()
+            .any(|l| l.trim().eq_ignore_ascii_case("auto"));
+        if has_auto || is_blocked {
+            None
+        } else {
+            let has_bn = prefs
+                .selected_languages
+                .iter()
+                .any(|l| matches!(l.trim().to_ascii_lowercase().as_str(), "bn" | "ben"));
+            let has_en = prefs
+                .selected_languages
+                .iter()
+                .any(|l| matches!(l.trim().to_ascii_lowercase().as_str(), "en" | "eng"));
+            match detected_lang.as_deref() {
+                Some("bn") | Some("ben") if !has_bn => {
+                    Some("Speaking বাংলা? Enable বাংলা in Languages".to_string())
+                }
+                Some("en") | Some("eng") if !has_en => {
+                    Some("Speaking English? Enable EN in Languages".to_string())
+                }
+                _ => None,
+            }
+        }
+    };
+
     #[cfg(desktop)]
     let show_chips = !was_command
         && !is_web_search
+        && !is_blocked
         && prefs.action_chips_enabled
         && !prefs.action_chips.is_empty()
         && !text_to_paste.trim().is_empty();
     #[cfg(not(desktop))]
     let show_chips = false;
 
+    let mut shown_notice: Option<String> = None;
     if let Ok(mut guard) = ctrl.shared.lock() {
         guard.dictation_phase = DictationPhase::Idle;
-        guard.last_transcript_id = Some(id.clone());
-        guard.last_transcript_text = Some(text_to_paste.clone());
+        if !is_blocked {
+            guard.last_transcript_id = Some(id.clone());
+            guard.last_transcript_text = Some(text_to_paste.clone());
+        }
         if pre_translated_text.is_some() {
-            guard.flow_bar_notice = Some("🌐 Translated ✓".to_string());
+            let msg = "🌐 Translated ✓".to_string();
+            guard.flow_bar_notice = Some(msg.clone());
+            shown_notice = Some(msg);
+        } else if let Some(ref nudge) = lang_nudge {
+            if guard.flow_bar_notice.is_none() {
+                guard.flow_bar_notice = Some(nudge.clone());
+                shown_notice = Some(nudge.clone());
+            }
         }
         if show_chips {
             ctrl.chip_gen.invalidate();
+            ctrl.last_chip_replaced_paste.store(false, Ordering::SeqCst);
             guard.last_dictation = Some(LastDictation {
                 history_id: id.clone(),
                 original: text_to_paste.clone(),
@@ -746,13 +1164,9 @@ async fn stop_and_transcribe_internal(
     if show_chips {
         schedule_hide_action_chips(app.clone(), Arc::clone(ctrl), 8_200);
     }
-    if pre_translated_text.is_some() {
-        schedule_clear_flow_bar_notice(
-            app.clone(),
-            Arc::clone(ctrl),
-            "🌐 Translated ✓".to_string(),
-            4,
-        );
+    if let Some(msg) = shown_notice {
+        let secs = if msg.starts_with("Speaking ") { 6 } else { 4 };
+        schedule_clear_flow_bar_notice(app.clone(), Arc::clone(ctrl), msg, secs);
     }
 
     if !prefs.translate_before_paste
@@ -789,33 +1203,53 @@ async fn stop_and_transcribe_internal(
                 }
             }
 
+            let still_current = ctrl_bg.dictation_gen.load(Ordering::SeqCst) == gen_ticket;
             let mut notice_msg: Option<String> = None;
             if should_translate {
                 if let Ok(tr) = translate_text(&working, dir, applied_style, &llm_provider).await {
                     if !tr.trim().is_empty() {
                         if persist_history {
                             let _ = ctrl_bg.db.update_history_translation(&hist_id, &tr);
-                        }
-                        let msg = format!("Translated ✓ — {paste_label}");
-                        if let Ok(mut guard) = ctrl_bg.shared.lock() {
-                            guard.last_transcript_text = Some(tr.clone());
-                            guard.flow_bar_notice = Some(msg.clone());
-                            if let Some(ref mut ld) = guard.last_dictation {
-                                if ld.active_chip.is_none() && !ld.can_undo {
-                                    ld.current = tr;
-                                }
+                            if should_proofread_bn && working != orig_text {
+                                let _ = ctrl_bg.db.update_history_text(&hist_id, &working);
                             }
                         }
-                        notice_msg = Some(msg);
+                        if still_current && !is_blocked {
+                            let msg = format!("Translated ✓ — {paste_label}");
+                            if let Ok(mut guard) = ctrl_bg.shared.lock() {
+                                guard.last_transcript_text = Some(tr.clone());
+                                guard.flow_bar_notice = Some(msg.clone());
+                                if let Some(ref mut ld) = guard.last_dictation {
+                                    if ld.history_id == hist_id
+                                        && ld.active_chip.is_none()
+                                        && !ld.can_undo
+                                    {
+                                        ld.current = tr;
+                                    }
+                                }
+                            }
+                            notice_msg = Some(msg);
+                        }
                     }
                 }
             } else if should_proofread_bn && working != orig_text {
-                let msg = format!("বাংলা শুদ্ধি ✓ — {paste_label}");
-                if let Ok(mut guard) = ctrl_bg.shared.lock() {
-                    guard.last_transcript_text = Some(working);
-                    guard.flow_bar_notice = Some(msg.clone());
+                if persist_history {
+                    let _ = ctrl_bg.db.update_history_text(&hist_id, &working);
                 }
-                notice_msg = Some(msg);
+                if still_current && !is_blocked {
+                    let msg = format!("বাংলা শুদ্ধি ✓ — {paste_label}");
+                    if let Ok(mut guard) = ctrl_bg.shared.lock() {
+                        guard.last_transcript_text = Some(working.clone());
+                        guard.flow_bar_notice = Some(msg.clone());
+                        if let Some(ref mut ld) = guard.last_dictation {
+                            if ld.history_id == hist_id && ld.active_chip.is_none() && !ld.can_undo
+                            {
+                                ld.current = working;
+                            }
+                        }
+                    }
+                    notice_msg = Some(msg);
+                }
             }
 
             if let Ok(mut guard) = ctrl_bg.shared.lock() {
@@ -855,13 +1289,15 @@ fn update_prefs(
 ) -> Result<(), String> {
     ctrl.save_prefs_to_disk(&prefs);
     if let Ok(mut sm) = ctrl.shortcut_sm.lock() {
-        sm.update_bindings(&prefs.shortcuts, prefs.triple_tap_notetaker);
+        sm.update_all_bindings(&prefs.shortcuts, prefs.triple_tap_notetaker);
     }
+    set_ctrl_win_swallow_enabled(shortcut_uses_ctrl_win(&prefs.shortcuts));
     let ready = ctrl.is_configured_asr_ready(&prefs);
     if let Ok(mut guard) = ctrl.shared.lock() {
         guard.prefs = prefs.clone();
         guard.active_model_ready = ready;
     }
+    ctrl.refresh_stats();
     ctrl.broadcast_state(&app);
     spawn_model_prewarm(ctrl.models_dir.clone(), prefs);
     Ok(())
@@ -886,6 +1322,8 @@ async fn stop_and_transcribe(
 
 #[tauri::command]
 fn cancel_dictation(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
+    ctrl.cancel_in_flight_dictation();
+    ctrl.chip_gen.invalidate();
     #[cfg(target_os = "android")]
     {
         local_flow_platform::android::stop_android_audio_capture();
@@ -921,22 +1359,25 @@ fn run_action_chip(
     ctrl: State<'_, Arc<AppController>>,
     chip: String,
 ) -> Result<(), String> {
-    let (input_text, app_name, provider) = {
+    let (history_id, input_text, app_name, provider, can_persist) = {
         let mut guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
         let app_name = guard.active_context.app_name.clone();
         let provider = guard.prefs.effective_general_provider().clone();
+        let can_persist = !matches!(guard.prefs.local_data_policy, LocalDataPolicy::NeverStore);
         let Some(ref mut ld) = guard.last_dictation else {
             return Ok(());
         };
+        let hid = ld.history_id.clone();
         let input = ld.current.clone();
         ld.active_chip = Some(chip.clone());
         ld.chips_hidden_until = Utc::now().timestamp_millis() + 12_000;
-        (input, app_name, provider)
+        (hid, input, app_name, provider, can_persist)
     };
 
     let ticket = ctrl.chip_gen.next_ticket();
     ctrl.broadcast_state(&app);
 
+    let is_extract_todos = chip.trim().eq_ignore_ascii_case("Extract todos");
     let app_bg = app.clone();
     let ctrl_bg = Arc::clone(&ctrl);
     tauri::async_runtime::spawn(async move {
@@ -946,21 +1387,112 @@ fn run_action_chip(
         }
         match res {
             Ok(updated) if !updated.trim().is_empty() => {
-                let shift_ins = prefers_shift_insert(&app_name);
+                let mut notice_msg: Option<String> = None;
+                if is_extract_todos {
+                    let now = Utc::now();
+                    let mut inserted = 0usize;
+                    let mut seen_titles = HashSet::new();
+                    for line in updated.lines() {
+                        let trimmed = line.trim();
+                        let rest = trimmed
+                            .strip_prefix("- [ ] ")
+                            .or_else(|| trimmed.strip_prefix("* [ ] "))
+                            .or_else(|| trimmed.strip_prefix("- "));
+                        let Some(raw_todo) = rest else {
+                            continue;
+                        };
+                        let (clean, parsed_due) = parse_action_item_with_due_local(raw_todo);
+                        let key = clean.to_lowercase();
+                        if clean.len() >= 3 && seen_titles.insert(key) {
+                            if ctrl_bg
+                                .db
+                                .upsert_todo(&TodoItem {
+                                    id: Uuid::new_v4().to_string(),
+                                    meeting_id: None,
+                                    title: clean.chars().take(160).collect(),
+                                    status: "open".to_string(),
+                                    sort_order: 0,
+                                    created_at: now,
+                                    modified_at: now,
+                                    due_at: parsed_due,
+                                    remind_at: parsed_due,
+                                    fired_at: None,
+                                    assignee_contact_id: None,
+                                    priority: None,
+                                })
+                                .is_ok()
+                            {
+                                inserted += 1;
+                            }
+                        }
+                    }
+                    if can_persist {
+                        let _ = ctrl_bg.db.update_history_text(&history_id, &updated);
+                    }
+                    ctrl_bg
+                        .last_chip_replaced_paste
+                        .store(false, Ordering::SeqCst);
+                    notice_msg = Some(if inserted > 0 {
+                        format!("Added {inserted} todo(s) ✓")
+                    } else {
+                        "No actionable todos found".to_string()
+                    });
+                } else {
+                    if can_persist {
+                        let _ = ctrl_bg.db.update_history_text(&history_id, &updated);
+                    }
+                    let shift_ins = prefers_shift_insert(&app_name);
+                    let paste_target = ctrl_bg
+                        .last_paste_target
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    let current_ctx = ctrl_bg.platform.detect_active_context();
+                    let target_matches = paste_target.as_ref().is_some_and(|(a, t)| {
+                        !a.is_empty()
+                            && current_ctx.app_name == *a
+                            && current_ctx.window_title == *t
+                    });
+                    if target_matches {
+                        #[cfg(desktop)]
+                        {
+                            let _ = tokio::task::spawn_blocking(send_ctrl_z_best_effort).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        }
+                        let _ = ctrl_bg
+                            .platform
+                            .paste_text_into_active_app(&updated, shift_ins);
+                        ctrl_bg
+                            .last_chip_replaced_paste
+                            .store(true, Ordering::SeqCst);
+                    } else {
+                        let _ = ctrl_bg.platform.copy_text_to_clipboard(&updated);
+                        ctrl_bg
+                            .last_chip_replaced_paste
+                            .store(false, Ordering::SeqCst);
+                        notice_msg = Some("Copied refined text (window changed)".to_string());
+                    }
+                }
+
                 if let Ok(mut guard) = ctrl_bg.shared.lock() {
                     if let Some(ref mut ld) = guard.last_dictation {
                         ld.previous = Some(ld.current.clone());
                         ld.current = updated.clone();
-                        ld.can_undo = true;
+                        ld.can_undo = !is_extract_todos;
                         ld.active_chip = None;
                         ld.chips_hidden_until = Utc::now().timestamp_millis() + 8_000;
                     }
-                    guard.last_transcript_text = Some(updated.clone());
+                    if !is_extract_todos {
+                        guard.last_transcript_text = Some(updated.clone());
+                    }
+                    if let Some(ref m) = notice_msg {
+                        guard.flow_bar_notice = Some(m.clone());
+                    }
                 }
                 ctrl_bg.broadcast_state(&app_bg);
-                let _ = ctrl_bg
-                    .platform
-                    .paste_text_into_active_app(&updated, shift_ins);
+                if let Some(m) = notice_msg {
+                    schedule_clear_flow_bar_notice(app_bg.clone(), Arc::clone(&ctrl_bg), m, 4);
+                }
                 schedule_hide_action_chips(app_bg, ctrl_bg, 8_200);
             }
             Ok(_) => {
@@ -999,25 +1531,53 @@ fn run_action_chip(
 #[tauri::command]
 fn undo_action_chip(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> Result<(), String> {
     ctrl.chip_gen.invalidate();
-    let (restored, app_name) = {
+    let (history_id, restored, app_name, can_persist) = {
         let mut guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
         let app_name = guard.active_context.app_name.clone();
+        let can_persist = !matches!(guard.prefs.local_data_policy, LocalDataPolicy::NeverStore);
         let Some(ref mut ld) = guard.last_dictation else {
             return Ok(());
         };
+        let hid = ld.history_id.clone();
         let target = ld.previous.take().unwrap_or_else(|| ld.original.clone());
         ld.current = target.clone();
         ld.can_undo = false;
         ld.active_chip = None;
         ld.chips_hidden_until = Utc::now().timestamp_millis() + 8_000;
         guard.last_transcript_text = Some(target.clone());
-        (target, app_name)
+        (hid, target, app_name, can_persist)
     };
+    if can_persist {
+        let _ = ctrl.db.update_history_text(&history_id, &restored);
+    }
+    let replaced = ctrl.last_chip_replaced_paste.swap(false, Ordering::SeqCst);
     ctrl.broadcast_state(&app);
-    let _ = ctrl
-        .platform
-        .paste_text_into_active_app(&restored, prefers_shift_insert(&app_name));
-    schedule_hide_action_chips(app, Arc::clone(&ctrl), 8_200);
+    let app_bg = app.clone();
+    let ctrl_bg = Arc::clone(&ctrl);
+    tauri::async_runtime::spawn(async move {
+        let paste_target = ctrl_bg
+            .last_paste_target
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let current_ctx = ctrl_bg.platform.detect_active_context();
+        let target_matches = paste_target.as_ref().is_some_and(|(a, t)| {
+            !a.is_empty() && current_ctx.app_name == *a && current_ctx.window_title == *t
+        });
+        if replaced && target_matches {
+            #[cfg(desktop)]
+            {
+                let _ = tokio::task::spawn_blocking(send_ctrl_z_best_effort).await;
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            }
+            let _ = ctrl_bg
+                .platform
+                .paste_text_into_active_app(&restored, prefers_shift_insert(&app_name));
+        } else {
+            let _ = ctrl_bg.platform.copy_text_to_clipboard(&restored);
+        }
+        schedule_hide_action_chips(app_bg, ctrl_bg, 8_200);
+    });
     Ok(())
 }
 
@@ -1034,6 +1594,32 @@ fn dismiss_action_chips(app: AppHandle, ctrl: State<'_, Arc<AppController>>) -> 
 #[tauri::command]
 fn list_history(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<HistoryItem>, String> {
     ctrl.db.list_history(200, 0).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn get_history_audio(
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+) -> Result<Option<String>, String> {
+    let Some(bytes) = ctrl.db.get_history_audio(&id).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let mime = detect_audio_mime(&bytes);
+    Ok(Some(format!(
+        "data:{mime};base64,{}",
+        encode_base64(&bytes)
+    )))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn toggle_flag_history(
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+    flagged: bool,
+) -> Result<Option<HistoryItem>, String> {
+    ctrl.db
+        .toggle_flag_history(&id, flagged)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1070,25 +1656,63 @@ async fn retry_history_audio(
     let Some(wav_bytes) = ctrl.db.get_history_audio(&id).map_err(|e| e.to_string())? else {
         return Err("No saved audio found for this dictation".to_string());
     };
-    let samples: Vec<f32> = wav_bytes
-        .chunks_exact(2)
-        .skip(22)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / i16::MAX as f32)
-        .collect();
-    let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    let samples = decode_wav_16k_to_f32(&wav_bytes).map_err(|e| e.to_string())?;
+    let (prefs, ctx) = {
+        let guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
+        (guard.prefs.clone(), guard.active_context.clone())
+    };
     let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
-    let out = transcribe_audio(
+    let asr_opts = build_transcribe_options(&prefs, &ctrl.models_dir);
+    let out = transcribe_audio_with_options(
         &prefs.asr_provider,
         &ctrl.models_dir,
         &samples,
         &prefs.selected_languages,
         &dict_terms,
+        asr_opts,
     )
     .await
     .map_err(|e| e.to_string())?;
-    ctrl.db
-        .push_notification("suggestion", "Retry Complete", &out.text)
+
+    let dict_entries = ctrl.db.list_dictionary(None).unwrap_or_default();
+    let outcome = process_dictation(
+        &out.text,
+        prefs.cleanup_level,
+        prefs.ai_formatting,
+        &dict_entries,
+        &prefs.category_styles,
+        &ctx,
+        prefs.ide_file_tagging,
+        prefs.effective_general_provider(),
+    )
+    .await;
+    let _ = ctrl
+        .db
+        .record_dictionary_usage(&outcome.matched_dictionary_ids);
+    let updated_text = outcome.formatted_text;
+    let updated_item = ctrl
+        .db
+        .update_history_text(&id, &updated_text)
         .map_err(|e| e.to_string())?;
+    if let Some(item) = updated_item {
+        let mut kb_txt = updated_text.clone();
+        if let Some(ref tr) = item.translated_text {
+            kb_txt.push('\n');
+            kb_txt.push_str(tr);
+        }
+        spawn_kb_index_source(
+            Arc::clone(&ctrl),
+            "history",
+            item.transcript_entity_id,
+            item.app.unwrap_or_else(|| "Dictation".to_string()),
+            kb_txt,
+            item.timestamp.to_rfc3339(),
+        );
+    }
+    ctrl.db
+        .push_notification("suggestion", "Retry Complete", &updated_text)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("local-flow://history-updated", &id);
     ctrl.refresh_stats();
     ctrl.broadcast_state(&app);
     Ok(())
@@ -1120,6 +1744,95 @@ fn upsert_dictionary_entry(
 ) -> Result<DictionaryEntry, String> {
     ctrl.db
         .upsert_dictionary_entry(&phrase, replacement.as_deref(), None, is_snippet, "manual")
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn update_dictionary_entry(
+    ctrl: State<'_, Arc<AppController>>,
+    entry: DictionaryEntry,
+) -> Result<Option<DictionaryEntry>, String> {
+    let updated = ctrl
+        .db
+        .update_dictionary_entry(
+            &entry.id,
+            &entry.phrase,
+            entry.replacement.as_deref(),
+            entry.replacement_html.as_deref(),
+            entry.case_sensitive,
+            entry.whole_word,
+            entry.category.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+    if let Some(ref cur) = updated {
+        if cur.is_starred != entry.is_starred {
+            return ctrl
+                .db
+                .toggle_star_dictionary(&cur.id, entry.is_starred)
+                .map_err(|e| e.to_string());
+        }
+    }
+    Ok(updated)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn toggle_star_dictionary(
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+    starred: bool,
+) -> Result<Option<DictionaryEntry>, String> {
+    ctrl.db
+        .toggle_star_dictionary(&id, starred)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn bulk_delete_dictionary(
+    ctrl: State<'_, Arc<AppController>>,
+    ids: Vec<String>,
+) -> Result<usize, String> {
+    ctrl.db
+        .bulk_delete_dictionary(&ids)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn export_dictionary_csv(
+    ctrl: State<'_, Arc<AppController>>,
+    is_snippet: Option<bool>,
+) -> Result<String, String> {
+    ctrl.db
+        .export_dictionary_csv(is_snippet)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn list_dictionary_suggestions(
+    ctrl: State<'_, Arc<AppController>>,
+    status: Option<String>,
+) -> Result<Vec<DictionarySuggestion>, String> {
+    ctrl.db
+        .list_dictionary_suggestions(status.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn accept_dictionary_suggestion(
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+) -> Result<Option<DictionaryEntry>, String> {
+    ctrl.db
+        .accept_dictionary_suggestion(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn dismiss_dictionary_suggestion(
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+) -> Result<bool, String> {
+    ctrl.db
+        .dismiss_dictionary_suggestion(&id)
         .map_err(|e| e.to_string())
 }
 
@@ -1171,6 +1884,11 @@ fn upsert_note(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+fn delete_note(ctrl: State<'_, Arc<AppController>>, id: String) -> Result<bool, String> {
+    ctrl.db.delete_note(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
 fn list_note_versions(
     ctrl: State<'_, Arc<AppController>>,
     note_id: String,
@@ -1193,10 +1911,32 @@ async fn run_transform_card(
         .find(|c| c.id == card_id)
         .cloned()
         .ok_or_else(|| "Transform card not found".to_string())?;
-    run_transform(
+    let rules = enabled_rule_texts(&card.rules);
+    run_transform_with_rules(
         prefs.effective_general_provider(),
         &card.prompt,
+        &rules,
         &card.writing_samples,
+        &input_text,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn run_transform_with_rules_cmd(
+    ctrl: State<'_, Arc<AppController>>,
+    prompt: String,
+    rules: Vec<String>,
+    writing_samples: Vec<String>,
+    input_text: String,
+) -> Result<String, String> {
+    let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    run_transform_with_rules(
+        prefs.effective_general_provider(),
+        &prompt,
+        &rules,
+        &writing_samples,
         &input_text,
     )
     .await
@@ -1210,9 +1950,10 @@ async fn run_custom_prompt_on_text(
     input_text: String,
 ) -> Result<String, String> {
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
-    run_transform(
+    run_transform_with_rules(
         prefs.effective_general_provider(),
         &instruction,
+        &[],
         &[],
         &input_text,
     )
@@ -1283,7 +2024,7 @@ fn add_todo(
     remind_at: Option<String>,
 ) -> Result<(), String> {
     let now = Utc::now();
-    let (clean_title, parsed_due) = parse_action_item_with_due(&title, now);
+    let (clean_title, parsed_due) = parse_action_item_with_due_local(&title);
     let final_due = due_at
         .as_deref()
         .and_then(parse_flexible_datetime)
@@ -1301,6 +2042,8 @@ fn add_todo(
             due_at: final_due,
             remind_at: final_rem,
             fired_at: None,
+            assignee_contact_id: None,
+            priority: None,
         })
         .map_err(|e| e.to_string())
 }
@@ -1373,6 +2116,122 @@ fn export_meeting_ics(
     Ok((saved_path, ics))
 }
 
+#[tauri::command]
+fn list_audio_devices() -> Vec<AudioInputDevice> {
+    list_input_devices()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn save_overlay_position(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    x: i32,
+    y: i32,
+) -> Result<(), String> {
+    if let Ok(mut pre) = ctrl.overlay_pre_chip_pos.lock() {
+        *pre = None;
+    }
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.prefs.overlay_pos_x = Some(x);
+        guard.prefs.overlay_pos_y = Some(y);
+        ctrl.save_prefs_to_disk(&guard.prefs);
+    }
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn validate_shortcut_cmd(
+    action: String,
+    binding: String,
+    existing: Vec<ShortcutEntry>,
+) -> Result<String, String> {
+    let parsed_action = parse_shortcut_action(&action)?;
+    let canonical =
+        validate_shortcut_binding(parsed_action, &binding).map_err(|e| e.to_string())?;
+    let baseline_warnings: HashSet<String> =
+        detect_shortcut_conflicts(&existing).into_iter().collect();
+    let mut candidate = existing;
+    if let Some(entry) = candidate.iter_mut().find(|e| e.action == parsed_action) {
+        let mut all = entry.all_bindings();
+        if !all.iter().any(|b| b.eq_ignore_ascii_case(&canonical)) {
+            all.push(canonical.clone());
+        }
+        entry.set_bindings(all);
+    } else {
+        let mut entry = ShortcutEntry {
+            action: parsed_action,
+            label: String::new(),
+            keys: Vec::new(),
+            extra_bindings: Vec::new(),
+        };
+        entry.set_bindings(vec![canonical.clone()]);
+        candidate.push(entry);
+    }
+    let new_warnings: Vec<String> = detect_shortcut_conflicts(&candidate)
+        .into_iter()
+        .filter(|w| !baseline_warnings.contains(w))
+        .collect();
+    if !new_warnings.is_empty() {
+        return Err(new_warnings.join("; "));
+    }
+    Ok(canonical)
+}
+
+#[tauri::command]
+fn get_cloud_ai_presets() -> Vec<AiProfileConfig> {
+    recommended_cloud_presets()
+}
+
+#[tauri::command]
+fn regenerate_mcp_token(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+) -> Result<String, String> {
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.prefs.mcp_token = Some(token.clone());
+        ctrl.save_prefs_to_disk(&guard.prefs);
+    }
+    ctrl.broadcast_state(&app);
+    Ok(token)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn get_usage_stats_range(
+    ctrl: State<'_, Arc<AppController>>,
+    range: String,
+) -> Result<UsageStats, String> {
+    let parsed_range = match range.trim().to_ascii_lowercase().as_str() {
+        "90d" | "90" | "days90" | "days_90" => InsightsRange::Days90,
+        _ => InsightsRange::Days28,
+    };
+    let baseline = ctrl
+        .shared
+        .lock()
+        .map(|g| g.prefs.typing_baseline_wpm)
+        .unwrap_or(45);
+    ctrl.db
+        .compute_usage_stats_with_range(Utc::now(), parsed_range, baseline)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn set_active_style(
+    app: AppHandle,
+    ctrl: State<'_, Arc<AppController>>,
+    category: AppCategory,
+    style: FlowStyle,
+) -> Result<(), String> {
+    let tab: StyleTab = category.into();
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.prefs.category_styles.insert(tab, style);
+        ctrl.save_prefs_to_disk(&guard.prefs);
+    }
+    ctrl.broadcast_state(&app);
+    Ok(())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 fn start_meeting_recording(
     app: AppHandle,
@@ -1383,9 +2242,16 @@ fn start_meeting_recording(
     audio_language: Option<String>,
     summary_language: Option<String>,
 ) -> Result<(), String> {
+    if ctrl
+        .meeting_recording
+        .lock()
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err("A meeting recording is already in progress.".to_string());
+    }
     ensure_android_mic_permission()?;
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
-    let _device_id = prefs.override_audio_device_id.clone();
     let capture_source = source.unwrap_or(prefs.notetaker_capture_source);
     #[cfg(target_os = "android")]
     let session = {
@@ -1408,8 +2274,11 @@ fn start_meeting_recording(
     };
 
     #[cfg(not(target_os = "android"))]
-    let session = RecordingSession::start_with_source(_device_id.as_deref(), capture_source)
-        .map_err(|e| e.to_string())?;
+    let session = {
+        let resolved_device = resolve_audio_device_id(&prefs);
+        RecordingSession::start_with_source(resolved_device.as_deref(), capture_source)
+            .map_err(|e| e.to_string())?
+    };
     let meeting_id = Uuid::new_v4().to_string();
     let now = Utc::now();
     let source_label = match capture_source {
@@ -1417,25 +2286,33 @@ fn start_meeting_recording(
         NotetakerCaptureSource::SystemOnly => "Video/System Audio",
         NotetakerCaptureSource::MicOnly => "You (Mic)",
     };
-    ctrl.db
-        .upsert_meeting(&MeetingItem {
-            id: meeting_id.clone(),
-            title: title
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| format!("Note {}", now.format("%b %d, %H:%M"))),
-            created_at: now,
-            modified_at: now,
-            ended_at: None,
-            recorded_ms: 0,
-            notes: String::new(),
-            summary: String::new(),
-            transcript: Vec::new(),
-            participant_names: vec![source_label.into()],
-            calendar_event_id: None,
-            folder_id,
-            is_deleted: false,
-        })
-        .map_err(|e| e.to_string())?;
+    let persist_meeting = !matches!(prefs.local_data_policy, LocalDataPolicy::NeverStore);
+    if persist_meeting {
+        ctrl.db
+            .upsert_meeting(&MeetingItem {
+                id: meeting_id.clone(),
+                title: title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| format!("Note {}", now.format("%b %d, %H:%M"))),
+                created_at: now,
+                modified_at: now,
+                ended_at: None,
+                recorded_ms: 0,
+                notes: String::new(),
+                summary: String::new(),
+                transcript: Vec::new(),
+                participant_names: vec![source_label.into()],
+                calendar_event_id: None,
+                folder_id,
+                is_deleted: false,
+                decisions_md: None,
+                discussed_md: None,
+                summary_language: summary_language.clone(),
+                import_source: Some("live".to_string()),
+                has_audio_blob: false,
+            })
+            .map_err(|e| e.to_string())?;
+    }
 
     if let Ok(mut mr) = ctrl.meeting_recording.lock() {
         *mr = Some(ActiveMeetingCapture {
@@ -1475,6 +2352,7 @@ async fn stop_meeting_recording(
     let samples = capture.session.stop_and_take_samples();
     let recorded_ms = ((samples.len() as f64 / 16_000.0) * 1000.0) as i64;
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    let persist_meeting = !matches!(prefs.local_data_policy, LocalDataPolicy::NeverStore);
 
     if let Ok(mut guard) = ctrl.shared.lock() {
         guard.meeting_phase = MeetingPhase::Summarizing {
@@ -1486,12 +2364,14 @@ async fn stop_meeting_recording(
     let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
     let langs = resolve_meeting_languages(audio_language.as_deref(), &prefs.selected_languages);
     let out_lang = SummaryOutputLang::from_str_opt(summary_language.as_deref());
-    let segments: Vec<TranscriptSegment> = match transcribe_long_audio_chunked(
+    let asr_opts = build_transcribe_options(&prefs, &ctrl.models_dir);
+    let segments: Vec<TranscriptSegment> = match transcribe_long_audio_chunked_with_options(
         &prefs.asr_provider,
         &ctrl.models_dir,
         &samples,
         &langs,
         &dict_terms,
+        asr_opts,
     )
     .await
     {
@@ -1519,36 +2399,51 @@ async fn stop_meeting_recording(
         }],
     };
 
-    if let Ok(mut meetings) = ctrl.db.list_meetings() {
-        if let Some(m) = meetings.iter_mut().find(|m| m.id == meeting_id) {
-            m.ended_at = Some(Utc::now());
-            m.modified_at = Utc::now();
-            m.recorded_ms = recorded_ms;
-            m.transcript = segments.clone();
-            m.summary = summarize_meeting_with_options(
-                prefs.effective_summarizer_provider(),
-                &m.title,
-                &segments,
-                &m.notes,
-                SummaryStyle::Balanced,
-                out_lang,
-            )
-            .await
-            .unwrap_or_default();
-            let _ = ctrl.db.upsert_meeting(m);
-            extract_todos_from_summary(&ctrl.db, Some(&m.id), &m.summary);
-            let mut kb_full = format!("Meeting: {}\n{}\n{}\n", m.title, m.summary, m.notes);
-            for s in &m.transcript {
-                kb_full.push_str(&format!("{}: {}\n", s.speaker_name, s.text));
+    if persist_meeting {
+        if let Ok(mut meetings) = ctrl.db.list_meetings() {
+            if let Some(m) = meetings.iter_mut().find(|m| m.id == meeting_id) {
+                m.ended_at = Some(Utc::now());
+                m.modified_at = Utc::now();
+                m.recorded_ms = recorded_ms;
+                m.transcript = segments.clone();
+                m.summary_language = summary_language.clone();
+                let summary_md = summarize_meeting_with_options(
+                    prefs.effective_summarizer_provider(),
+                    &m.title,
+                    &segments,
+                    &m.notes,
+                    SummaryStyle::Balanced,
+                    out_lang,
+                )
+                .await
+                .unwrap_or_default();
+                let structured = parse_structured_summary(&summary_md);
+                m.decisions_md = if structured.decisions_md.trim().is_empty() {
+                    None
+                } else {
+                    Some(structured.decisions_md)
+                };
+                m.discussed_md = if structured.discussed_md.trim().is_empty() {
+                    None
+                } else {
+                    Some(structured.discussed_md)
+                };
+                m.summary = summary_md;
+                let _ = ctrl.db.upsert_meeting(m);
+                extract_todos_from_summary(&ctrl.db, Some(&m.id), &m.summary);
+                let mut kb_full = format!("Meeting: {}\n{}\n{}\n", m.title, m.summary, m.notes);
+                for s in &m.transcript {
+                    kb_full.push_str(&format!("{}: {}\n", s.speaker_name, s.text));
+                }
+                spawn_kb_index_source(
+                    Arc::clone(&ctrl),
+                    "meeting",
+                    m.id.clone(),
+                    m.title.clone(),
+                    kb_full,
+                    m.modified_at.to_rfc3339(),
+                );
             }
-            spawn_kb_index_source(
-                Arc::clone(&ctrl),
-                "meeting",
-                m.id.clone(),
-                m.title.clone(),
-                kb_full,
-                m.modified_at.to_rfc3339(),
-            );
         }
     }
 
@@ -1584,12 +2479,14 @@ async fn process_decoded_media_into_meeting(
     let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
     let langs = resolve_meeting_languages(audio_language.as_deref(), &prefs.selected_languages);
     let out_lang = SummaryOutputLang::from_str_opt(summary_language.as_deref());
-    let segments: Vec<TranscriptSegment> = match transcribe_long_audio_chunked(
+    let asr_opts = build_transcribe_options(&prefs, &ctrl.models_dir);
+    let segments: Vec<TranscriptSegment> = match transcribe_long_audio_chunked_with_options(
         &prefs.asr_provider,
         &ctrl.models_dir,
         &samples_16k,
         &langs,
         &dict_terms,
+        asr_opts,
     )
     .await
     {
@@ -1627,6 +2524,7 @@ async fn process_decoded_media_into_meeting(
     )
     .await
     .unwrap_or_default();
+    let structured = parse_structured_summary(&summary);
 
     let item = MeetingItem {
         id: meeting_id,
@@ -1642,21 +2540,36 @@ async fn process_decoded_media_into_meeting(
         calendar_event_id: None,
         folder_id,
         is_deleted: false,
+        decisions_md: if structured.decisions_md.trim().is_empty() {
+            None
+        } else {
+            Some(structured.decisions_md)
+        },
+        discussed_md: if structured.discussed_md.trim().is_empty() {
+            None
+        } else {
+            Some(structured.discussed_md)
+        },
+        summary_language,
+        import_source: Some("media_import".to_string()),
+        has_audio_blob: false,
     };
-    ctrl.db.upsert_meeting(&item).map_err(|e| e.to_string())?;
-    extract_todos_from_summary(&ctrl.db, Some(&item.id), &summary);
-    let mut kb_full = format!("Meeting: {}\n{}\n", item.title, item.summary);
-    for s in &item.transcript {
-        kb_full.push_str(&format!("{}: {}\n", s.speaker_name, s.text));
+    if !matches!(prefs.local_data_policy, LocalDataPolicy::NeverStore) {
+        ctrl.db.upsert_meeting(&item).map_err(|e| e.to_string())?;
+        extract_todos_from_summary(&ctrl.db, Some(&item.id), &summary);
+        let mut kb_full = format!("Meeting: {}\n{}\n", item.title, item.summary);
+        for s in &item.transcript {
+            kb_full.push_str(&format!("{}: {}\n", s.speaker_name, s.text));
+        }
+        spawn_kb_index_source(
+            Arc::clone(ctrl),
+            "meeting",
+            item.id.clone(),
+            item.title.clone(),
+            kb_full,
+            item.modified_at.to_rfc3339(),
+        );
     }
-    spawn_kb_index_source(
-        Arc::clone(ctrl),
-        "meeting",
-        item.id.clone(),
-        item.title.clone(),
-        kb_full,
-        item.modified_at.to_rfc3339(),
-    );
 
     if let Ok(mut guard) = ctrl.shared.lock() {
         guard.meeting_phase = MeetingPhase::Idle;
@@ -1666,7 +2579,7 @@ async fn process_decoded_media_into_meeting(
 }
 
 fn extract_todos_from_summary(db: &Database, meeting_id: Option<&str>, summary: &str) {
-    let existing: Vec<String> = db
+    let mut existing: HashSet<String> = db
         .list_todos(meeting_id)
         .unwrap_or_default()
         .into_iter()
@@ -1682,8 +2595,9 @@ fn extract_todos_from_summary(db: &Database, meeting_id: Option<&str>, summary: 
         } else {
             continue;
         };
-        let (clean, parsed_due) = parse_action_item_with_due(rest, now);
-        if clean.len() >= 6 && !existing.contains(&clean.to_lowercase()) {
+        let (clean, parsed_due) = parse_action_item_with_due_local(rest);
+        let key = clean.to_lowercase();
+        if clean.len() >= 6 && existing.insert(key) {
             let _ = db.upsert_todo(&TodoItem {
                 id: Uuid::new_v4().to_string(),
                 meeting_id: meeting_id.map(str::to_string),
@@ -1693,8 +2607,10 @@ fn extract_todos_from_summary(db: &Database, meeting_id: Option<&str>, summary: 
                 created_at: now,
                 modified_at: now,
                 due_at: parsed_due,
-                remind_at: None,
+                remind_at: parsed_due,
                 fired_at: None,
+                assignee_contact_id: None,
+                priority: None,
             });
         }
     }
@@ -1817,6 +2733,18 @@ async fn regenerate_meeting_summary(
     )
     .await
     .map_err(|e| e.to_string())?;
+    let structured = parse_structured_summary(&summary);
+    m.decisions_md = if structured.decisions_md.trim().is_empty() {
+        None
+    } else {
+        Some(structured.decisions_md)
+    };
+    m.discussed_md = if structured.discussed_md.trim().is_empty() {
+        None
+    } else {
+        Some(structured.discussed_md)
+    };
+    m.summary_language = summary_language;
     m.summary = summary.clone();
     m.modified_at = Utc::now();
     ctrl.db.upsert_meeting(m).map_err(|e| e.to_string())?;
@@ -1951,7 +2879,7 @@ async fn ask_notetaker(
                 .filter(|w| w.len() >= 3)
                 .collect();
             let mut hits: Vec<String> = Vec::new();
-            for m in meetings
+            'outer: for m in meetings
                 .iter()
                 .filter(|m| meeting_id.as_ref().is_none_or(|id| id == &m.id))
                 .take(5)
@@ -1966,7 +2894,7 @@ async fn ask_notetaker(
                             m.title, seg.text
                         ));
                         if hits.len() >= 6 {
-                            break;
+                            break 'outer;
                         }
                     }
                 }
@@ -2229,9 +3157,27 @@ async fn remove_model(
     ctrl: State<'_, Arc<AppController>>,
     model_id: String,
 ) -> Result<(), String> {
-    if let Ok(map) = ctrl.downloads.lock() {
+    let had_active = if let Ok(map) = ctrl.downloads.lock() {
         if let Some(flag) = map.get(&model_id) {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            flag.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if had_active {
+        for _ in 0..40 {
+            let still_running = ctrl
+                .downloads
+                .lock()
+                .map(|m| m.contains_key(&model_id))
+                .unwrap_or(false);
+            if !still_running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
     delete_model(&ctrl.models_dir, &model_id)
@@ -2355,10 +3301,20 @@ fn import_backup_zip(
     let existing = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
     let mut prefs = ctrl.db.import_backup_zip(path).map_err(|e| e.to_string())?;
     prefs.restore_empty_secrets_from(&existing);
+    prefs.ensure_migrations_and_defaults();
     ctrl.save_prefs_to_disk(&prefs);
-    if let Ok(mut guard) = ctrl.shared.lock() {
-        guard.prefs = prefs;
+    if let Ok(mut sm) = ctrl.shortcut_sm.lock() {
+        sm.update_all_bindings(&prefs.shortcuts, prefs.triple_tap_notetaker);
     }
+    set_ctrl_win_swallow_enabled(shortcut_uses_ctrl_win(&prefs.shortcuts));
+    if let Ok(mut guard) = ctrl.shared.lock() {
+        guard.prefs = prefs.clone();
+    }
+    let _ = ctrl.db.rebuild_kb_text_from_sources();
+    if resolve_embedding_model_path(&ctrl.models_dir).is_some() {
+        spawn_kb_backfill_embeddings(Arc::clone(&ctrl));
+    }
+    spawn_model_prewarm(ctrl.models_dir.clone(), prefs);
     ctrl.refresh_stats();
     ctrl.broadcast_state(&app);
     Ok(())
@@ -2384,8 +3340,8 @@ fn mark_notifications_read(
     Ok(())
 }
 
-#[tauri::command]
-fn open_hub_window(app: AppHandle) -> Result<(), String> {
+#[tauri::command(rename_all = "snake_case")]
+fn open_hub_window(app: AppHandle, target: Option<String>) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("hub") {
         #[cfg(desktop)]
         {
@@ -2393,6 +3349,9 @@ fn open_hub_window(app: AppHandle) -> Result<(), String> {
         }
         let _ = w.show();
         let _ = w.set_focus();
+    }
+    if let Some(tab) = target.filter(|t| !t.trim().is_empty()) {
+        let _ = app.emit("local-flow://navigate", tab);
     }
     Ok(())
 }
@@ -2634,10 +3593,10 @@ pub fn run() {
     #[cfg(desktop)]
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let _ = open_hub_window(app.clone());
+            let _ = open_hub_window(app.clone(), None);
         }));
     }
-    builder
+    let app = builder
         .setup(|app| {
             let data_dir = resolve_data_dir(app);
             let db_path = data_dir.join("local_flow.sqlite");
@@ -2653,11 +3612,20 @@ pub fn run() {
                 })
             });
             let prefs = load_prefs_from_disk(&config_path);
+            let _ = db.purge_expired_audio(prefs.audio_retention_days);
+            let _ = db.enforce_retention_policy(prefs.local_data_policy);
+            set_ctrl_win_swallow_enabled(shortcut_uses_ctrl_win(&prefs.shortcuts));
             let shortcut_sm = Arc::new(Mutex::new(ShortcutStateMachine::new(
                 &prefs.shortcuts,
                 prefs.triple_tap_notetaker,
             )));
-            let stats = db.compute_usage_stats(Utc::now()).unwrap_or_default();
+            let stats = db
+                .compute_usage_stats_with_range(
+                    Utc::now(),
+                    InsightsRange::Days28,
+                    prefs.typing_baseline_wpm,
+                )
+                .unwrap_or_default();
             let active_model_ready = match &prefs.asr_provider {
                 AsrProviderConfig::LocalWhisper { model_id, .. } => {
                     local_flow_asr::resolve_model_path(&models_dir, model_id).is_some()
@@ -2667,6 +3635,7 @@ pub fn run() {
                 | AsrProviderConfig::ByokDeepgram { api_key, .. } => !api_key.trim().is_empty(),
             };
 
+            let (dictation_cancel_tx, dictation_cancel_rx) = tokio::sync::watch::channel(0u64);
             let shared = Arc::new(Mutex::new(SharedAppState {
                 dictation_phase: DictationPhase::Idle,
                 meeting_phase: MeetingPhase::Idle,
@@ -2697,12 +3666,17 @@ pub fn run() {
                 downloads: Arc::new(Mutex::new(HashMap::new())),
                 translation_hint_shown: AtomicBool::new(false),
                 chip_gen: Arc::new(ChipGenerationTracker::new()),
+                dictation_gen: Arc::new(AtomicU64::new(0)),
+                dictation_cancel_tx,
+                dictation_cancel_rx,
+                last_paste_target: Mutex::new(None),
+                last_chip_replaced_paste: AtomicBool::new(false),
                 overlay_pre_chip_pos: Mutex::new(None),
             });
             app.manage(Arc::clone(&ctrl));
             spawn_model_prewarm(ctrl.models_dir.clone(), prefs.clone());
 
-            // Background startup KB initial index/backfill + 60s desktop reminder ticker
+            // Background startup KB initial index/backfill + 60s desktop reminder, audio purge & idle LLM unload loop
             let app_bg_loop = app.handle().clone();
             let ctrl_bg_loop = Arc::clone(&ctrl);
             tauri::async_runtime::spawn(async move {
@@ -2719,11 +3693,18 @@ pub fn run() {
                     }
                 }
                 loop {
-                    let reminders_enabled = ctrl_bg_loop
+                    local_flow_llm::unload_idle_llama_servers(600).await;
+                    let (reminders_enabled, retention_days) = ctrl_bg_loop
                         .shared
                         .lock()
-                        .map(|g| g.prefs.notifications.reminders)
-                        .unwrap_or(true);
+                        .map(|g| {
+                            (
+                                g.prefs.notifications.reminders,
+                                g.prefs.audio_retention_days,
+                            )
+                        })
+                        .unwrap_or((true, 14));
+                    let _ = ctrl_bg_loop.db.purge_expired_audio(retention_days);
                     if reminders_enabled {
                         if let Ok(due_items) = ctrl_bg_loop.db.claim_due_reminders(Utc::now()) {
                             let had_any = !due_items.is_empty();
@@ -2744,10 +3725,13 @@ pub fn run() {
                 }
             });
 
-            // Create Desktop Overlay Flow Bar + System Tray + Close-to-Tray
+            // Create Desktop Overlay Flow Bar + System Tray + Close-to-Tray + Quiet Startup
             #[cfg(desktop)]
             {
                 if let Some(hub_w) = app.get_webview_window("hub") {
+                    if prefs.quiet_startup {
+                        let _ = hub_w.hide();
+                    }
                     let hw = hub_w.clone();
                     hub_w.on_window_event(move |ev| {
                         if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
@@ -2773,8 +3757,27 @@ pub fn run() {
                 .inner_size(148.0, 44.0)
                 .build();
 
+                let now_ms = Utc::now().timestamp_millis();
+                let is_snoozed = prefs
+                    .snoozed_until_epoch_ms
+                    .is_some_and(|until| until > now_ms);
+                let should_show_bar = prefs.show_flow_bar_always && !is_snoozed;
+
                 if let Ok(ov) = overlay {
-                    if let Some(rect) = ctrl.platform.cursor_monitor_work_area() {
+                    let work_area = ctrl.platform.cursor_monitor_work_area();
+                    if let (Some(px), Some(py)) = (prefs.overlay_pos_x, prefs.overlay_pos_y) {
+                        let (x, y) = if let Some(rect) = work_area {
+                            (
+                                px.clamp(rect.x + 6, (rect.x + rect.width - 154).max(rect.x + 6)),
+                                py.clamp(rect.y + 6, (rect.y + rect.height - 50).max(rect.y + 6)),
+                            )
+                        } else {
+                            (px, py)
+                        };
+                        let _ = ov.set_position(tauri::Position::Physical(
+                            tauri::PhysicalPosition::new(x, y),
+                        ));
+                    } else if let Some(rect) = work_area {
                         let (x, y) = match prefs.dock_edge {
                             DockEdge::Bottom => {
                                 (rect.x + (rect.width - 148) / 2, rect.y + rect.height - 62)
@@ -2787,9 +3790,9 @@ pub fn run() {
                         let _ = ov.set_position(tauri::Position::Physical(
                             tauri::PhysicalPosition::new(x, y),
                         ));
-                        // Show only once it is positioned, so no stray frame flashes.
-                        let _ = ov.show();
-                    } else {
+                    }
+                    // Show only once positioned and allowed by prefs/snooze state.
+                    if should_show_bar {
                         let _ = ov.show();
                     }
                 }
@@ -2827,18 +3830,29 @@ pub fn run() {
                             ..
                         } = ev
                         {
-                            let _ = open_hub_window(tray.app_handle().clone());
+                            let _ = open_hub_window(tray.app_handle().clone(), None);
                         }
                     })
                     .on_menu_event(|app, ev| match ev.id.as_ref() {
                         "open_hub" => {
-                            let _ = open_hub_window(app.clone());
+                            let _ = open_hub_window(app.clone(), None);
                         }
                         "open_scratchpad" => {
                             let _ = open_scratchpad_window(app.clone());
                         }
                         "quit" => {
-                            app.exit(0);
+                            let app_q = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(3),
+                                    async {
+                                        local_flow_asr::shutdown_warm_whisper_server().await;
+                                        local_flow_llm::shutdown_warm_llama_servers().await;
+                                    },
+                                )
+                                .await;
+                                app_q.exit(0);
+                            });
                         }
                         "toggle_bar" => {
                             if let Some(w) = app.get_webview_window("overlay") {
@@ -2853,7 +3867,7 @@ pub fn run() {
                     })
                     .build(app)?;
 
-                // Global keyboard/mouse hook loop -> ShortcutStateMachine -> Ordered Async Runner
+                // Global keyboard/mouse hook loop -> ShortcutStateMachine -> Non-Blocking Async Dispatcher
                 let (key_tx, key_rx) = std::sync::mpsc::channel();
                 let (sev_tx, mut sev_rx) = tokio::sync::mpsc::unbounded_channel::<ShortcutEvent>();
                 let _ = ctrl.platform.start_global_key_listener(key_tx);
@@ -2877,44 +3891,54 @@ pub fn run() {
                                 if too_short {
                                     stop_and_discard_to_idle(&a, &c).await;
                                 } else {
-                                    let _ = stop_and_transcribe_internal(&a, &c).await;
+                                    tauri::async_runtime::spawn(async move {
+                                        let _ = stop_and_transcribe_internal(&a, &c).await;
+                                    });
                                 }
                             }
                             ShortcutEvent::ToggleHandsFree => {
                                 ptt_started_at = None;
-                                let is_hands_free = c
+                                let phase = c
                                     .shared
                                     .lock()
-                                    .map(|g| {
-                                        matches!(
-                                            g.dictation_phase,
-                                            DictationPhase::RecordingHandsFree
-                                        )
-                                    })
-                                    .unwrap_or(false);
-                                if !is_hands_free {
-                                    let currently_recording =
-                                        c.recording.lock().map(|r| r.is_some()).unwrap_or(false);
-                                    if currently_recording {
+                                    .map(|g| g.dictation_phase.clone())
+                                    .unwrap_or(DictationPhase::Idle);
+                                match phase {
+                                    DictationPhase::Processing => {
+                                        // Guard against cancelling/overwriting active transcription.
+                                        continue;
+                                    }
+                                    DictationPhase::RecordingHandsFree => {
+                                        tauri::async_runtime::spawn(async move {
+                                            let _ = stop_and_transcribe_internal(&a, &c).await;
+                                        });
+                                    }
+                                    DictationPhase::RecordingPushToTalk
+                                    | DictationPhase::RecordingCommand => {
                                         stop_and_discard_to_idle(&a, &c).await;
-                                    } else if let Ok(mut g) = c.shared.lock() {
-                                        if matches!(
-                                            g.dictation_phase,
-                                            DictationPhase::Processing | DictationPhase::Error(_)
-                                        ) {
+                                        let _ =
+                                            start_dictation_internal(&a, &c, "hands_free").await;
+                                    }
+                                    DictationPhase::Error(_) => {
+                                        if let Ok(mut g) = c.shared.lock() {
                                             g.dictation_phase = DictationPhase::Idle;
                                         }
+                                        let _ =
+                                            start_dictation_internal(&a, &c, "hands_free").await;
                                     }
-                                    let _ = start_dictation_internal(&a, &c, "hands_free").await;
-                                } else {
-                                    let _ = stop_and_transcribe_internal(&a, &c).await;
+                                    DictationPhase::Idle => {
+                                        let _ =
+                                            start_dictation_internal(&a, &c, "hands_free").await;
+                                    }
                                 }
                             }
                             ShortcutEvent::StartCommandMode => {
                                 let _ = start_dictation_internal(&a, &c, "command").await;
                             }
                             ShortcutEvent::StopCommandMode => {
-                                let _ = stop_and_transcribe_internal(&a, &c).await;
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = stop_and_transcribe_internal(&a, &c).await;
+                                });
                             }
                             ShortcutEvent::CancelActive => {
                                 ptt_started_at = None;
@@ -2941,31 +3965,49 @@ pub fn run() {
                                 }
                             }
                             ShortcutEvent::TriggerNotetaker => {
-                                let _ = open_hub_window(a.clone());
-                                let _ = a.emit("local-flow://navigate", "notetaker");
+                                let _ = open_hub_window(a, Some("notetaker".to_string()));
                             }
-                            ShortcutEvent::TriggerPolish | ShortcutEvent::TriggerCustomPolish => {
-                                let card_id = if matches!(sev, ShortcutEvent::TriggerPolish) {
-                                    "polish"
-                                } else {
-                                    "prompt_engineer"
-                                };
-                                if let Some(selected) = c.platform.read_selected_text() {
+                            ShortcutEvent::TriggerPolish
+                            | ShortcutEvent::TriggerCustomPolish
+                            | ShortcutEvent::TriggerTransformSlot(_) => {
+                                tauri::async_runtime::spawn(async move {
+                                    let Some(selected) = c.platform.read_selected_text() else {
+                                        return;
+                                    };
                                     let prefs = c
                                         .shared
                                         .lock()
                                         .ok()
                                         .map(|g| g.prefs.clone())
                                         .unwrap_or_default();
-                                    if let Some(card) = prefs
-                                        .transform_cards
-                                        .iter()
-                                        .find(|card| card.id == card_id && card.enabled)
-                                        .cloned()
-                                    {
-                                        if let Ok(transformed) = run_transform(
+                                    let card_opt = match sev {
+                                        ShortcutEvent::TriggerPolish => prefs
+                                            .transform_cards
+                                            .iter()
+                                            .find(|card| card.id == "polish" && card.enabled)
+                                            .cloned(),
+                                        ShortcutEvent::TriggerCustomPolish => prefs
+                                            .transform_cards
+                                            .iter()
+                                            .find(|card| {
+                                                card.id == "prompt_engineer" && card.enabled
+                                            })
+                                            .cloned(),
+                                        ShortcutEvent::TriggerTransformSlot(slot) => prefs
+                                            .transform_cards
+                                            .iter()
+                                            .filter(|card| !card.is_builtin)
+                                            .nth(slot as usize)
+                                            .filter(|card| card.enabled)
+                                            .cloned(),
+                                        _ => None,
+                                    };
+                                    if let Some(card) = card_opt {
+                                        let rules = enabled_rule_texts(&card.rules);
+                                        if let Ok(transformed) = run_transform_with_rules(
                                             prefs.effective_general_provider(),
                                             &card.prompt,
+                                            &rules,
                                             &card.writing_samples,
                                             &selected,
                                         )
@@ -2982,7 +4024,7 @@ pub fn run() {
                                             }
                                         }
                                     }
-                                }
+                                });
                             }
                             ShortcutEvent::ToggleTranslation => {
                                 let msg = if let Ok(mut g) = c.shared.lock() {
@@ -3003,8 +4045,7 @@ pub fn run() {
                                 schedule_clear_flow_bar_notice(a.clone(), Arc::clone(&c), msg, 3);
                             }
                             ShortcutEvent::ViewDiff => {
-                                let _ = open_hub_window(a.clone());
-                                let _ = a.emit("local-flow://navigate", "home");
+                                let _ = open_hub_window(a, Some("home".to_string()));
                             }
                         }
                     }
@@ -3013,10 +4054,7 @@ pub fn run() {
                 let ctrl_sm_loop = Arc::clone(&ctrl);
                 std::thread::spawn(move || {
                     while let Ok(ev) = key_rx.recv() {
-                        if ctrl_sm_loop
-                            .shortcuts_paused
-                            .load(std::sync::atomic::Ordering::SeqCst)
-                        {
+                        if ctrl_sm_loop.shortcuts_paused.load(Ordering::SeqCst) {
                             continue;
                         }
                         let events = if let Ok(mut sm) = ctrl_sm_loop.shortcut_sm.lock() {
@@ -3036,15 +4074,29 @@ pub fn run() {
                 });
             }
 
-            // 65ms reactive waveform, meeting timer & Android overlay bubble bridge loop
+            // 65ms reactive waveform, silent-mic warning, stuck-modifier watchdog, meeting timer & Android overlay bubble bridge loop
             let ctrl_loop = Arc::clone(&ctrl);
             let app_loop = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(65));
+                let mut tick_count: u64 = 0;
+                let mut silent_warned = false;
                 #[cfg(target_os = "android")]
                 let mut last_android_phase = String::new();
                 loop {
                     interval.tick().await;
+                    tick_count = tick_count.wrapping_add(1);
+
+                    // Periodically clear stuck modifier keys (~every 1s).
+                    #[cfg(desktop)]
+                    if tick_count % 16 == 0 {
+                        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                        if let Ok(mut sm) = ctrl_loop.shortcut_sm.lock() {
+                            let _ = sm
+                                .clear_stuck_modifiers_if_stale(now_ms, STUCK_MODIFIER_TIMEOUT_MS);
+                        }
+                    }
+
                     #[cfg(target_os = "android")]
                     if let Some(ov_act) =
                         local_flow_platform::android::take_pending_overlay_action()
@@ -3077,33 +4129,52 @@ pub fn run() {
                                 stop_and_discard_to_idle(&app_loop, &ctrl_loop).await;
                             }
                             "bubble_open_hub" => {
-                                let _ = open_hub_window(app_loop.clone());
+                                let _ = open_hub_window(app_loop.clone(), None);
                             }
                             _ => {}
                         }
                     }
 
                     let mut changed = false;
-                    let levels = ctrl_loop
-                        .recording
-                        .lock()
-                        .ok()
-                        .and_then(|r| r.as_ref().map(|s| s.current_levels()));
-                    if let Some(lv) = levels {
+                    let rec_snapshot =
+                        ctrl_loop.recording.lock().ok().and_then(|r| {
+                            r.as_ref().map(|s| (s.current_levels(), s.is_mic_silent()))
+                        });
+                    if let Some((lv, is_silent)) = rec_snapshot {
                         #[cfg(target_os = "android")]
                         {
                             let rms = lv.iter().copied().sum::<f32>() / (lv.len().max(1) as f32);
                             local_flow_platform::android::set_android_overlay_status(
                                 "recording",
                                 rms,
-                                "Listening…",
+                                if is_silent {
+                                    "Mic seems silent…"
+                                } else {
+                                    "Listening…"
+                                },
                             );
                         }
                         if let Ok(mut g) = ctrl_loop.shared.lock() {
                             g.audio_levels = lv;
+                            if is_silent && !silent_warned {
+                                silent_warned = true;
+                                g.flow_bar_notice =
+                                    Some("Mic seems silent — check input device".to_string());
+                            } else if !is_silent && silent_warned {
+                                silent_warned = false;
+                                if g.flow_bar_notice
+                                    .as_deref()
+                                    .is_some_and(|n| n.starts_with("Mic seems silent"))
+                                {
+                                    g.flow_bar_notice = None;
+                                }
+                            }
                             changed = true;
                         }
+                    } else if silent_warned {
+                        silent_warned = false;
                     }
+
                     if let Ok(mut g) = ctrl_loop.shared.lock() {
                         if let MeetingPhase::Recording {
                             started_at,
@@ -3158,18 +4229,29 @@ pub fn run() {
             undo_action_chip,
             dismiss_action_chips,
             list_history,
+            get_history_audio,
+            toggle_flag_history,
             toggle_revert_ai,
             delete_history_item,
             retry_history_audio,
             copy_text,
             list_dictionary,
             upsert_dictionary_entry,
+            update_dictionary_entry,
+            toggle_star_dictionary,
+            bulk_delete_dictionary,
+            export_dictionary_csv,
+            list_dictionary_suggestions,
+            accept_dictionary_suggestion,
+            dismiss_dictionary_suggestion,
             delete_dictionary_entry,
             import_dictionary_csv,
             list_notes,
             upsert_note,
+            delete_note,
             list_note_versions,
             run_transform_card,
+            run_transform_with_rules_cmd,
             run_custom_prompt_on_text,
             list_meetings,
             delete_meeting,
@@ -3183,6 +4265,13 @@ pub fn run() {
             update_todo_schedule,
             list_upcoming_todos,
             export_meeting_ics,
+            list_audio_devices,
+            save_overlay_position,
+            validate_shortcut_cmd,
+            get_cloud_ai_presets,
+            regenerate_mcp_token,
+            get_usage_stats_range,
+            set_active_style,
             start_meeting_recording,
             stop_meeting_recording,
             import_media_file_for_notetaker,
@@ -3220,6 +4309,21 @@ pub fn run() {
             snooze_flow_bar_1h,
             set_shortcut_recording,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Local Flow");
+        .build(tauri::generate_context!())
+        .expect("error while building Local Flow");
+
+    app.run(|_app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            #[cfg(desktop)]
+            {
+                let _ = tauri::async_runtime::block_on(async {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        local_flow_asr::shutdown_warm_whisper_server().await;
+                        local_flow_llm::shutdown_warm_llama_servers().await;
+                    })
+                    .await;
+                });
+            }
+        }
+    });
 }

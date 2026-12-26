@@ -1,16 +1,36 @@
 use crate::{
     classify_app_category, is_sensitive_app_or_title, GlobalInputEvent, MonitorRect, PlatformBridge,
 };
-use jni::objects::{JClass, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use local_flow_core::{ActiveWindowContext, AndroidPermissionStatus, LocalFlowError, Result};
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
+const MAX_PENDING_QUEUE_LEN: usize = 64;
+
 static ANDROID_CONTEXT: OnceLock<Mutex<ActiveWindowContext>> = OnceLock::new();
-static PENDING_ANDROID_PASTE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static PENDING_ANDROID_ACTION: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static PENDING_OVERLAY_ACTION: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static BRIDGE_CLASS_REF: OnceLock<GlobalRef> = OnceLock::new();
+static PENDING_ANDROID_PASTE: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static PENDING_ANDROID_ACTION: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static PENDING_OVERLAY_ACTION: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 type AudioSink = Box<dyn Fn(&[f32]) + Send + Sync>;
 static ANDROID_AUDIO_SINK: OnceLock<Mutex<Option<AudioSink>>> = OnceLock::new();
+
+fn push_queue(slot: &OnceLock<Mutex<VecDeque<String>>>, item: String) {
+    if let Ok(mut guard) = slot.get_or_init(|| Mutex::new(VecDeque::new())).lock() {
+        if guard.len() >= MAX_PENDING_QUEUE_LEN {
+            guard.pop_front();
+        }
+        guard.push_back(item);
+    }
+}
+
+fn pop_queue(slot: &OnceLock<Mutex<VecDeque<String>>>) -> Option<String> {
+    slot.get_or_init(|| Mutex::new(VecDeque::new()))
+        .lock()
+        .ok()
+        .and_then(|mut g| g.pop_front())
+}
 
 pub struct AndroidPlatform;
 
@@ -34,23 +54,13 @@ impl PlatformBridge for AndroidPlatform {
     }
 
     fn paste_text_into_active_app(&self, text: &str, _use_shift_insert: bool) -> Result<()> {
-        if let Ok(mut guard) = PENDING_ANDROID_PASTE
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-        {
-            *guard = Some(text.to_string());
-        }
+        push_queue(&PENDING_ANDROID_PASTE, text.to_string());
         let _ = copy_text_via_jni(text);
         Ok(())
     }
 
     fn copy_text_to_clipboard(&self, text: &str) -> Result<()> {
-        if let Ok(mut guard) = PENDING_ANDROID_PASTE
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-        {
-            *guard = Some(text.to_string());
-        }
+        push_queue(&PENDING_ANDROID_PASTE, text.to_string());
         copy_text_via_jni(text)
     }
 
@@ -74,6 +84,37 @@ impl PlatformBridge for AndroidPlatform {
     }
 }
 
+fn clear_pending_exception(env: &mut jni::JNIEnv<'_>) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+fn resolve_bridge_class_ref(
+    env: &mut jni::JNIEnv<'_>,
+    context_ptr: *mut std::ffi::c_void,
+) -> std::result::Result<GlobalRef, jni::errors::Error> {
+    if let Some(cached) = BRIDGE_CLASS_REF.get() {
+        return Ok(cached.clone());
+    }
+    let app_obj = unsafe { JObject::from_raw(context_ptr.cast()) };
+    let cl_val = env
+        .call_method(&app_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+        .l()?;
+    let cls_name = env.new_string("com.localflow.app.LocalFlowBridge")?;
+    let cls_obj = env
+        .call_method(
+            &cl_val,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&cls_name)],
+        )?
+        .l()?;
+    let global = env.new_global_ref(cls_obj)?;
+    let _ = BRIDGE_CLASS_REF.set(global.clone());
+    Ok(global)
+}
+
 fn with_bridge_class<T>(
     f: impl FnOnce(&mut jni::JNIEnv<'_>, &JClass<'_>) -> std::result::Result<T, jni::errors::Error>,
 ) -> Result<T> {
@@ -88,25 +129,19 @@ fn with_bridge_class<T>(
     let mut env = vm
         .attach_current_thread()
         .map_err(|e| LocalFlowError::Platform(e.to_string()))?;
-    let app_obj = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let cl_val = env
-        .call_method(&app_obj, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
-        .and_then(|v| v.l())
-        .map_err(|e| LocalFlowError::Platform(format!("getClassLoader failed: {e}")))?;
-    let cls_name = env
-        .new_string("com.localflow.app.LocalFlowBridge")
-        .map_err(|e| LocalFlowError::Platform(e.to_string()))?;
-    let cls_obj = env
-        .call_method(
-            &cl_val,
-            "loadClass",
-            "(Ljava/lang/String;)Ljava/lang/Class;",
-            &[JValue::Object(&cls_name)],
-        )
-        .and_then(|v| v.l())
-        .map_err(|e| LocalFlowError::Platform(format!("loadClass failed: {e}")))?;
-    let bridge_cls = JClass::from(cls_obj);
-    f(&mut env, &bridge_cls).map_err(|e| LocalFlowError::Platform(format!("JNI call failed: {e}")))
+    let result = env.with_local_frame(16, |env| -> std::result::Result<T, jni::errors::Error> {
+        let global_ref = resolve_bridge_class_ref(env, ctx.context())?;
+        let local_cls_obj = env.new_local_ref(global_ref.as_obj())?;
+        let bridge_cls = JClass::from(local_cls_obj);
+        f(env, &bridge_cls)
+    });
+    match result {
+        Ok(val) => Ok(val),
+        Err(e) => {
+            clear_pending_exception(&mut env);
+            Err(LocalFlowError::Platform(format!("JNI call failed: {e}")))
+        }
+    }
 }
 
 fn copy_text_via_jni(text: &str) -> Result<()> {
@@ -120,6 +155,24 @@ fn copy_text_via_jni(text: &str) -> Result<()> {
         )?;
         Ok(())
     })
+}
+
+/// Post a local Android notification via `LocalFlowBridge.postNotification` if available.
+/// Silently logs at debug level when the Kotlin helper is missing or notifications fail.
+pub fn post_android_notification(title: &str, body: &str) {
+    if let Err(e) = with_bridge_class(|env, cls| {
+        let jt = env.new_string(title)?;
+        let jb = env.new_string(body)?;
+        env.call_static_method(
+            cls,
+            "postNotification",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            &[JValue::Object(&jt), JValue::Object(&jb)],
+        )?;
+        Ok(())
+    }) {
+        tracing::debug!("post_android_notification unavailable or failed: {e}");
+    }
 }
 
 pub fn request_android_permissions() -> Result<()> {
@@ -139,18 +192,27 @@ pub fn query_android_permission_status() -> AndroidPermissionStatus {
         Ok(s)
     });
     match raw {
-        Ok(json) => serde_json::from_str(&json).unwrap_or(AndroidPermissionStatus {
-            is_android: true,
-            mic: false,
-            notifications: false,
-            overlay: false,
-        }),
-        Err(_) => AndroidPermissionStatus {
-            is_android: true,
-            mic: false,
-            notifications: false,
-            overlay: false,
+        Ok(json) => match serde_json::from_str(&json) {
+            Ok(status) => status,
+            Err(e) => {
+                tracing::warn!(error = %e, raw_json = %json, "Failed to parse Android permission status JSON");
+                AndroidPermissionStatus {
+                    is_android: true,
+                    mic: false,
+                    notifications: false,
+                    overlay: false,
+                }
+            }
         },
+        Err(e) => {
+            tracing::warn!(error = %e, "Failed to query Android permission status via JNI");
+            AndroidPermissionStatus {
+                is_android: true,
+                mic: false,
+                notifications: false,
+                overlay: false,
+            }
+        }
     }
 }
 
@@ -227,11 +289,7 @@ where
 }
 
 pub fn take_pending_overlay_action() -> Option<String> {
-    PENDING_OVERLAY_ACTION
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|mut g| g.take())
+    pop_queue(&PENDING_OVERLAY_ACTION)
 }
 
 /// Update current foreground package/input context from Kotlin.
@@ -257,32 +315,19 @@ pub fn update_android_context_from_jni(package_name: &str, is_sensitive: bool) {
     }
 }
 
-/// Drain pending dictated text queued for Kotlin IME insertion.
+/// Drain the oldest pending dictated text queued for Kotlin IME insertion.
 pub fn take_pending_android_paste() -> Option<String> {
-    PENDING_ANDROID_PASTE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|mut g| g.take())
+    pop_queue(&PENDING_ANDROID_PASTE)
 }
 
 /// Queue a UI action dispatched from Android native overlay/notification intents.
 pub fn queue_android_action(action: &str) {
-    if let Ok(mut guard) = PENDING_ANDROID_ACTION
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-    {
-        *guard = Some(action.to_string());
-    }
+    push_queue(&PENDING_ANDROID_ACTION, action.to_string());
 }
 
-/// Drain pending Android UI action once handled by the WebView hub.
+/// Drain the oldest pending Android UI action once handled by the WebView hub.
 pub fn take_pending_android_action() -> Option<String> {
-    PENDING_ANDROID_ACTION
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|mut g| g.take())
+    pop_queue(&PENDING_ANDROID_ACTION)
 }
 
 #[no_mangle]
@@ -291,10 +336,13 @@ pub extern "system" fn Java_com_localflow_app_LocalFlowBridge_nativeQueueAction(
     _class: JClass,
     action: JString,
 ) {
-    let act: String = env
-        .get_string(&action)
-        .map(|s| s.into())
-        .unwrap_or_default();
+    let act: String = match env.get_string(&action) {
+        Ok(s) => s.into(),
+        Err(_) => {
+            clear_pending_exception(&mut env);
+            return;
+        }
+    };
     if !act.is_empty() {
         queue_android_action(&act);
     }
@@ -306,23 +354,21 @@ pub extern "system" fn Java_com_localflow_app_LocalFlowBridge_nativeOverlayActio
     _class: JClass,
     action: JString,
 ) {
-    let act: String = env
-        .get_string(&action)
-        .map(|s| s.into())
-        .unwrap_or_default();
-    if !act.is_empty() {
-        if let Ok(mut guard) = PENDING_OVERLAY_ACTION
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-        {
-            *guard = Some(act);
+    let act: String = match env.get_string(&action) {
+        Ok(s) => s.into(),
+        Err(_) => {
+            clear_pending_exception(&mut env);
+            return;
         }
+    };
+    if !act.is_empty() {
+        push_queue(&PENDING_OVERLAY_ACTION, act);
     }
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_localflow_app_LocalFlowBridge_nativePushAudioSamples(
-    env: jni::JNIEnv,
+    mut env: jni::JNIEnv,
     _class: JClass,
     samples: jni::sys::jfloatArray,
     len: jni::sys::jint,
@@ -339,6 +385,8 @@ pub extern "system" fn Java_com_localflow_app_LocalFlowBridge_nativePushAudioSam
                 cb(&buf);
             }
         }
+    } else {
+        clear_pending_exception(&mut env);
     }
 }
 
@@ -349,18 +397,48 @@ pub extern "system" fn Java_com_localflow_app_LocalFlowBridge_nativeUpdateActive
     package_name: JString,
     is_sensitive: jni::sys::jboolean,
 ) {
-    let pkg: String = env
-        .get_string(&package_name)
-        .map(|s| s.into())
-        .unwrap_or_default();
+    let pkg: String = match env.get_string(&package_name) {
+        Ok(s) => s.into(),
+        Err(_) => {
+            clear_pending_exception(&mut env);
+            String::new()
+        }
+    };
     update_android_context_from_jni(&pkg, is_sensitive != 0);
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_localflow_app_LocalFlowBridge_nativeTakePendingPaste<'local>(
-    env: jni::JNIEnv<'local>,
+    mut env: jni::JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
     let txt = take_pending_android_paste().unwrap_or_default();
-    env.new_string(txt).expect("valid jstring")
+    match env.new_string(txt) {
+        Ok(js) => js,
+        Err(e) => {
+            clear_pending_exception(&mut env);
+            tracing::warn!(error = %e, "nativeTakePendingPaste failed to allocate jstring");
+            env.new_string("").unwrap_or_else(|_| {
+                clear_pending_exception(&mut env);
+                JString::from(JObject::null())
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fifo_queue_preserves_rapid_events() {
+        let q: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+        push_queue(&q, "first".into());
+        push_queue(&q, "second".into());
+        push_queue(&q, "third".into());
+        assert_eq!(pop_queue(&q).as_deref(), Some("first"));
+        assert_eq!(pop_queue(&q).as_deref(), Some("second"));
+        assert_eq!(pop_queue(&q).as_deref(), Some("third"));
+        assert_eq!(pop_queue(&q), None);
+    }
 }

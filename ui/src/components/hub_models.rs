@@ -25,6 +25,33 @@ fn mb(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
 }
 
+fn display_size_mb(m: &ModelCatalogEntry) -> u64 {
+    match m.id.as_str() {
+        "bangla-whisper-small-q5" => 175,
+        "bangla-whisper-medium-q5" => 539,
+        "bangla-whisper-medium-q6_k" => 610,
+        "bangla-whisper-medium-q8_0" => 786,
+        _ => m.size_mb,
+    }
+}
+
+fn is_model_row_active(
+    kind: ModelKind,
+    installed: bool,
+    model_id: &str,
+    active_asr_id: Option<&str>,
+    active_llm_id: Option<&str>,
+) -> bool {
+    if !installed {
+        return false;
+    }
+    match kind {
+        ModelKind::AsrWhisper => active_asr_id == Some(model_id),
+        ModelKind::LlmGguf => active_llm_id == Some(model_id),
+        ModelKind::VadSilero | ModelKind::Embedding => true,
+    }
+}
+
 /// Offline model manager: real byte-accurate progress, resume, cancel, delete.
 #[component]
 pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
@@ -108,8 +135,11 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
 
     let remove = move |id: String| {
         wasm_bindgen_futures::spawn_local(async move {
-            let _ =
-                tauri_bridge::invoke::<_, ()>("remove_model", &ModelIdArg { model_id: id }).await;
+            if let Err(e) =
+                tauri_bridge::invoke::<_, ()>("remove_model", &ModelIdArg { model_id: id }).await
+            {
+                set_notice.set(Some(format!("⚠ {e}")));
+            }
             refresh();
         });
     };
@@ -170,9 +200,9 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
         <div class="card model-manager">
             <div class="model-manager-head">
                 <div>
-                    <div class="model-manager-title">"Offline speech models"</div>
+                    <div class="model-manager-title">"Offline speech & AI models"</div>
                     <div class="model-manager-sub">
-                        "Fetched once, then transcribed on-device. Free, private, no API key."
+                        "Downloaded once, transcribed 100% on-device. Free, private, no API key."
                     </div>
                 </div>
                 <div class="model-manager-tools">
@@ -192,6 +222,34 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                 </div>
             </div>
 
+            // Featured Apache-2.0 Bangla Whisper Medium highlight banner
+            <div class="card-stone" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 14px;border:1px solid rgba(44,140,127,0.35);">
+                <div style="min-width:0;flex:1;">
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span class="model-chip chip-active">"Featured · বাংলা + EN"</span>
+                        <span class="model-chip">"Apache-2.0 · SayedShaun"</span>
+                    </div>
+                    <div style="font-weight:600;margin-top:4px;">"Bangla Whisper Medium (Q6_K · 610 MB  /  Q8_0 · 786 MB)"</div>
+                    <div style="font-size:0.8rem;color:var(--ink-muted);margin-top:2px;">
+                        "Best accuracy-per-byte for natural বাংলা, Banglish & English mixed speech completely offline."
+                    </div>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button
+                        class="btn btn-sm btn-teal"
+                        on:click=move |_| start_download("bangla-whisper-medium-q6_k".to_string())
+                    >
+                        "Get Q6_K (610 MB)"
+                    </button>
+                    <button
+                        class="btn btn-sm"
+                        on:click=move |_| start_download("bangla-whisper-medium-q8_0".to_string())
+                    >
+                        "Get Q8_0 (786 MB)"
+                    </button>
+                </div>
+            </div>
+
             <Show when=move || !folder.get().is_empty()>
                 <div class="model-path" title=move || folder.get()>{move || folder.get()}</div>
             </Show>
@@ -203,7 +261,11 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
             <div class="model-list">
                 <For
                     each=move || models.get()
-                    key=|m| format!("{}:{}:{}", m.id, m.installed, m.partial_bytes)
+                    key=move |m| {
+                        let asr_on = active_asr_id().as_deref() == Some(m.id.as_str());
+                        let llm_on = active_llm_id().as_deref() == Some(m.id.as_str());
+                        format!("{}:{}:{}:{}:{}", m.id, m.installed, m.partial_bytes, asr_on, llm_on)
+                    }
                     children=move |m| {
                         let id_dl = m.id.clone();
                         let id_cancel = m.id.clone();
@@ -216,10 +278,11 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         let id_b = m.id.clone();
                         let kind = m.kind;
                         let installed = m.installed;
-                        let reco = m.recommended;
+                        let reco = m.recommended || m.id == "bangla-whisper-medium-q6_k";
                         let partial = m.partial_bytes;
-                        let size_mb = m.size_mb;
-                        let size_bytes = m.size_mb * 1024 * 1024;
+                        let size_mb = display_size_mb(&m);
+                        let size_bytes = size_mb.max(1) * 1024 * 1024;
+                        let is_sayed_bn = m.id == "bangla-whisper-medium-q6_k" || m.id == "bangla-whisper-medium-q8_0";
                         let lang_badge = match kind {
                             ModelKind::AsrWhisper => {
                                 if model_id.contains("bangla") {
@@ -248,11 +311,15 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         };
                         view! {
                             <div class=move || {
-                                let is_active = match kind {
-                                    ModelKind::AsrWhisper => active_asr_id().as_deref() == Some(model_id.as_str()),
-                                    ModelKind::LlmGguf => active_llm_id().as_deref() == Some(model_id.as_str()),
-                                    ModelKind::VadSilero | ModelKind::Embedding => false,
-                                };
+                                let asr = active_asr_id();
+                                let llm = active_llm_id();
+                                let is_active = is_model_row_active(
+                                    kind,
+                                    installed,
+                                    model_id.as_str(),
+                                    asr.as_deref(),
+                                    llm.as_deref(),
+                                );
                                 if is_active {
                                     "model-row is-active"
                                 } else {
@@ -268,6 +335,11 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                             let full_cls = if cls.is_empty() { "model-chip".to_string() } else { format!("model-chip {cls}") };
                                             view! { <span class=full_cls>{txt}</span> }
                                         })}
+                                        {if is_sayed_bn {
+                                            view! { <span class="model-chip">"Apache-2.0"</span> }.into_any()
+                                        } else {
+                                            view! { <span></span> }.into_any()
+                                        }}
                                         {if reco {
                                             view! { <span class="model-chip chip-reco">"Recommended"</span> }.into_any()
                                         } else {
@@ -323,11 +395,15 @@ pub fn ModelManager(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                     {move || {
                                         let is_busy = state.get().active_download.as_ref().is_some_and(|d| d.model_id == id_b && d.status == "downloading");
                                         if installed {
-                                            let is_active = match kind {
-                                                ModelKind::AsrWhisper => active_asr_id().as_deref() == Some(id_b.as_str()),
-                                                ModelKind::LlmGguf => active_llm_id().as_deref() == Some(id_b.as_str()),
-                                                ModelKind::VadSilero | ModelKind::Embedding => true,
-                                            };
+                                            let asr = active_asr_id();
+                                            let llm = active_llm_id();
+                                            let is_active = is_model_row_active(
+                                                kind,
+                                                installed,
+                                                id_b.as_str(),
+                                                asr.as_deref(),
+                                                llm.as_deref(),
+                                            );
                                             if is_active {
                                                 let badge_text = if matches!(kind, ModelKind::VadSilero | ModelKind::Embedding) {
                                                     "Ready ✓"

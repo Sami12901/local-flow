@@ -1,4 +1,8 @@
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Utc, Weekday};
+pub mod bangla;
+
+use chrono::{
+    DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc, Weekday,
+};
 use local_flow_core::{
     ActiveWindowContext, CleanupLevel, DictionaryEntry, FlowStyle, LlmProviderConfig,
     LocalFlowError, Result, StyleTab, TodoItem, TranscriptSegment, TranslationDirection,
@@ -7,10 +11,20 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{LazyLock, OnceLock, RwLock};
 use std::time::Duration;
 
 static DEFAULT_MODELS_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+
+/// Shared pooled HTTP client for all LLM, Ollama, BYOK, embedding, and runtime bootstrap requests.
+/// Callers set per-request timeouts via `.timeout(...)`.
+static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(8)
+        .timeout(Duration::from_secs(120))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
 
 /// Register the application models directory once at startup so `LocalLlamaCpp` can locate
 /// downloaded `.gguf` weights and auto-bootstrap `llama-cli` on desktop.
@@ -38,7 +52,22 @@ pub fn get_models_dir() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "android")))]
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("local-flow")
+            .join("models");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    #[cfg(all(
+        not(target_os = "windows"),
+        not(target_os = "macos"),
+        not(target_os = "android")
+    ))]
     if let Ok(home) = std::env::var("HOME") {
         let p = PathBuf::from(home)
             .join(".local")
@@ -139,11 +168,14 @@ pub enum CommandOutcome {
 
 /// Complete text-processing pipeline for dictation:
 /// 1) Spoken punctuation & newlines
-/// 2) Backtrack self-corrections ("scratch that", "never mind", etc.)
-/// 3) Auto Cleanup (None / Light / Medium) + optional LLM polish
-/// 4) Dictionary misspelling fixes & context-aware Snippet expansion
-/// 5) Flow Style tone adaptation (Formal / Casual / very casual / Excited!)
-/// 6) Optional IDE `@file` voice tagging
+/// 2) Backtrack self-corrections ("scratch that", "ভুল বললাম", etc.) — replaces last clause only
+/// 3) Deterministic cleanup (fillers, spacing, capitalization)
+/// 4) Bengali Unicode NFC/Nukta/ZWJ/দাঁড়ি normalization
+/// 5) Whisper repetition & silence hallucination deduplication
+/// 6) Dictionary & Snippet expansion (longest-first, non-chaining, snippet sentinels protected)
+/// 7) Optional Medium LLM cleanup (preserving snippet sentinel placeholders verbatim)
+/// 8) Flow Style tone adaptation (Formal / Casual / very casual / Excited!)
+/// 9) Optional IDE `@file` voice tagging
 pub async fn process_dictation(
     raw_asr: &str,
     cleanup_level: CleanupLevel,
@@ -184,29 +216,52 @@ pub async fn process_dictation(
         corrections += 1;
     }
 
-    // If an external/local LLM is configured and cleanup is Medium, let it refine grammar & flow.
-    if cleanup_level == CleanupLevel::Medium
-        && !matches!(llm_provider, LlmProviderConfig::DeterministicOnly)
-    {
-        if let Ok(refined) = run_llm_prompt(
-            llm_provider,
-            "Clean up filler words, false starts, and punctuation in this dictated transcript while preserving exact meaning, proper nouns, and the original language (if Bengali, English, or mixed Banglish, keep each word in its natural script — do NOT translate Bengali to English). Return ONLY the cleaned text.",
+    let before_norm = text.clone();
+    text = bangla::normalize_bengali_text(&text);
+    text = bangla::deduplicate_whisper_hallucinations(&text);
+    if text != before_norm {
+        corrections += 1;
+    }
+
+    let use_llm = cleanup_level == CleanupLevel::Medium
+        && !matches!(llm_provider, LlmProviderConfig::DeterministicOnly);
+
+    let (with_dict, matched_ids, dict_reps, snippet_slots, protected_terms) =
+        apply_dictionary_and_snippets_inner(
             &text,
-        )
-        .await
-        {
-            if !refined.trim().is_empty() {
-                text = refined.trim().to_string();
+            dictionary,
+            context.surrounding_text.as_deref(),
+            use_llm,
+        );
+    text = with_dict;
+
+    // If an external/local LLM is configured and cleanup is Medium, refine grammar & flow
+    // while keeping expanded snippets locked behind sentinel tokens.
+    if use_llm && !text.trim().is_empty() {
+        let mut sys = "Clean up filler words, false starts, and punctuation in this dictated transcript while preserving exact meaning, proper nouns, and the original language (if Bengali, English, or mixed Banglish, keep each word in its natural script — do NOT translate Bengali to English). Return ONLY the cleaned text.".to_string();
+        if !snippet_slots.is_empty() {
+            sys.push_str(
+                " Preserve every placeholder token like [[LF_SNIP_0]] verbatim without modifying, translating, or removing it.",
+            );
+        }
+        if let Ok(refined) = run_llm_prompt_with_max_tokens(llm_provider, &sys, &text, 1024).await {
+            let trimmed = refined.trim();
+            let all_placeholders_kept = snippet_slots
+                .iter()
+                .all(|(token, _)| trimmed.contains(token.as_str()));
+            if !trimmed.is_empty() && all_placeholders_kept {
+                text = trimmed.to_string();
                 corrections += 1;
             }
         }
     }
 
-    let (with_dict, matched_ids, dict_reps) =
-        apply_dictionary_and_snippets(&text, dictionary, context.surrounding_text.as_deref());
-    text = with_dict;
+    // Restore protected snippet expansions literally before Flow Style (also kept protected from VeryCasual lowercasing).
+    for (token, expansion) in &snippet_slots {
+        text = text.replace(token.as_str(), expansion.as_str());
+    }
 
-    text = apply_flow_style(&text, style);
+    text = apply_flow_style_with_protected(&text, style, &protected_terms);
 
     if ide_file_tagging && !context.ide_workspace_files.is_empty() {
         text = apply_ide_file_tagging(&text, &context.ide_workspace_files);
@@ -224,61 +279,176 @@ pub async fn process_dictation(
 
 /// Spoken punctuation & structural formatting commands (English & Bengali).
 pub fn apply_spoken_punctuation(input: &str) -> String {
-    let replacements = [
-        (r"(?i)\s*\b(new paragraph)\b\s*", "\n\n"),
-        (r"(?i)\s*\b(new line|line break)\b\s*", "\n"),
-        (r"\s*(?:নতুন প্যারাগ্রাফ|নতুন অনুচ্ছেদ)\s*", "\n\n"),
-        (r"\s*(?:নতুন লাইন)\s*", "\n"),
-        (r"(?i)\s+\b(period|full stop)\b", "."),
-        (r"(?i)\s+\b(dari)\b", "।"),
-        (r"\s+(?:দাঁড়ি|দাঁড়ি|দাড়ি)", "।"),
-        (r"(?i)\s+\bcomma\b|\s+কমা", ","),
-        (
-            r"(?i)\s+\bquestion mark\b|\s+(?:প্রশ্নবোধক চিহ্ন|প্রশ্নবোধক)",
-            "?",
-        ),
-        (
-            r"(?i)\s+\bexclamation (point|mark)\b|\s+(?:বিস্ময়চিহ্ন|বিস্ময়চিহ্ন)",
-            "!",
-        ),
-        (r"(?i)\s+\bsemicolon\b|\s+সেমিকোলন", ";"),
-        (r"(?i)\s+\bcolon\b|\s+কোলন", ":"),
-        (r"(?i)\s*\bem dash\b\s*", " — "),
-    ];
-    let mut out = input.trim().to_string();
-    for (pat, rep) in replacements {
-        if let Ok(re) = Regex::new(pat) {
-            out = re.replace_all(&out, rep).to_string();
-        }
+    static SPOKEN_PUNCT_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+        let raw = [
+            (r"(?i)\s*\b(new paragraph)\b\s*", "\n\n"),
+            (r"(?i)\s*\b(new line|line break)\b\s*", "\n"),
+            (r"\s*(?:নতুন প্যারাগ্রাফ|নতুন অনুচ্ছেদ)(?:\s+|$)", "\n\n"),
+            (r"\s*(?:নতুন লাইন)(?:\s+|$)", "\n"),
+            (r"(?i)\s+\b(period|full stop)\b", "."),
+            (r"(?i)\s+\b(dari)\b", "।"),
+            // Ensure Bengali punctuation commands don't match prefixes of words like `দাঁড়িয়ে`.
+            (r"\s+(?:দাঁড়ি|দাঁড়ি|দাড়ি)(?P<tail>$|\s|[,.;:!?।])", "।${tail}"),
+            (r"(?i)\s+\bcomma\b", ","),
+            (r"\s+কমা(?P<tail>$|\s|[,.;:!?।])", ",${tail}"),
+            (r"(?i)\s+\bquestion mark\b", "?"),
+            (
+                r"\s+(?:প্রশ্নবোধক চিহ্ন|প্রশ্নবোধক)(?P<tail>$|\s|[,.;:!?।])",
+                "?${tail}",
+            ),
+            (r"(?i)\s+\bexclamation (point|mark)\b", "!"),
+            (
+                r"\s+(?:বিস্ময়চিহ্ন|বিস্ময়চিহ্ন)(?P<tail>$|\s|[,.;:!?।])",
+                "!${tail}",
+            ),
+            (r"(?i)\s+\bsemicolon\b", ";"),
+            (r"\s+সেমিকোলন(?P<tail>$|\s|[,.;:!?।])", ";${tail}"),
+            (r"(?i)\s+\bcolon\b", ":"),
+            (r"\s+কোলন(?P<tail>$|\s|[,.;:!?।])", ":${tail}"),
+            (r"(?i)\s*\bem dash\b\s*", " — "),
+        ];
+        raw.into_iter()
+            .filter_map(|(pat, rep)| Regex::new(pat).ok().map(|re| (re, rep)))
+            .collect()
+    });
+
+    let mut out = bangla::normalize_nfc_and_nukta(input.trim());
+    for (re, rep) in SPOKEN_PUNCT_RULES.iter() {
+        out = re.replace_all(&out, *rep).to_string();
     }
     out
 }
 
-/// Backtrack self-correction: handles phrases like "scratch that", "never mind",
-/// while preserving ordinary uses like "I actually enjoyed the movie".
+/// Find the earliest valid backtrack cue span `(start_byte, end_byte)` in normalized text.
+fn find_earliest_backtrack_cue(text: &str) -> Option<(usize, usize)> {
+    static RE_EN_CUES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(?:scratch that|never mind|wait no|actually[,\s]+(?:make that|i meant|let's say|say))\b",
+        )
+        .unwrap()
+    });
+
+    // Bengali cues matched with true Unicode/Bengali word boundaries so e.g. `থাকবেন` or `সরিষা` never trigger.
+    const BN_CUES: &[&str] = &[
+        "আসলে বলতে চেয়েছিলাম",
+        "আসলে বলতে চাইছিলাম",
+        "ভুল বললাম",
+        "না না মানে",
+        "বাদ দাও",
+        "থাক",
+        "সরি",
+    ];
+
+    let mut best: Option<(usize, usize)> = None;
+
+    if let Some(m) = RE_EN_CUES.find(text) {
+        best = Some((m.start(), m.end()));
+    }
+
+    for cue in BN_CUES {
+        let norm_cue = bangla::normalize_nfc_and_nukta(cue);
+        for (start, end) in bangla::find_unicode_boundary_spans(text, &norm_cue, false) {
+            // Extra guard for `থাক` at the end of a sentence with no preceding comma/clause separator
+            // (protects ordinary imperatives like `"ভালো থাক"` or `"সুস্থ থাক"`).
+            if *cue == "থাক" {
+                let before_raw = text[..start].trim_end();
+                let after_raw = text[end..].trim_start();
+                let preceded_by_sep = before_raw.ends_with([',', ';', '।', '.', '—', '–']);
+                let has_replacement = !after_raw
+                    .trim_start_matches([',', ';', '।', '.', '—', '–', ' '])
+                    .is_empty();
+                if !preceded_by_sep && !has_replacement {
+                    continue;
+                }
+            }
+            if best.is_none_or(|(b_start, _)| start < b_start) {
+                best = Some((start, end));
+            }
+        }
+    }
+
+    best
+}
+
+/// Split off the canceled final clause from `before_cue`, preserving any earlier clauses
+/// separated by `,`, `;`, `.`, `।`, `—`, or `\n`.
+fn strip_last_clause(before_cue: &str) -> String {
+    // First remove whitespace and delimiter immediately preceding the backtrack cue itself.
+    let mut trimmed = before_cue.trim_end();
+    while trimmed.ends_with([',', ';', '.', '।', '—', '–']) {
+        trimmed = trimmed
+            .trim_end_matches([',', ';', '.', '।', '—', '–'])
+            .trim_end();
+    }
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // Find the last clause delimiter inside `trimmed` and drop only what came after it.
+    if let Some((idx, ch)) = trimmed
+        .char_indices()
+        .rev()
+        .find(|(_, c)| matches!(c, ',' | ';' | '.' | '।' | '—' | '\n'))
+    {
+        let end = idx + ch.len_utf8();
+        trimmed[..end].trim_end().to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Backtrack self-correction: replaces ONLY the last clause (split by `,`/`;`/`.`/`।`/`—`),
+/// supports English & Bengali cues (`"ভুল বললাম"`, `"বাদ দাও"`, `"আসলে বলতে চেয়েছিলাম"`,
+/// `"না না মানে"`, `"থাক"`, `"সরি"`), and handles end-of-text & repeated backtracks gracefully.
 pub fn apply_backtrack(input: &str) -> String {
-    static RE_SCRATCH: OnceLock<Regex> = OnceLock::new();
-    let re = RE_SCRATCH.get_or_init(|| {
-        Regex::new(r"(?i)^(.*?)[,\s]+(?:scratch that|never mind|wait no)[,\s]+(.+)$").unwrap()
-    });
-    if let Some(caps) = re.captures(input) {
-        if let Some(rest) = caps.get(2) {
-            return rest.as_str().trim().to_string();
+    let mut cur = bangla::normalize_nfc_and_nukta(input);
+    let mut changed_any = false;
+
+    for _ in 0..8 {
+        let Some((cue_start, cue_end)) = find_earliest_backtrack_cue(&cur) else {
+            break;
+        };
+        let before = &cur[..cue_start];
+        // Ignore a cue that appears at the very beginning with nothing before it to cancel.
+        if before.trim().is_empty() {
+            break;
         }
+        let kept_prefix = strip_last_clause(before);
+        let after = cur[cue_end..]
+            .trim_start()
+            .trim_start_matches([',', ';', '—', '–'])
+            .trim_start();
+        // Also strip stray lone leading period/dari left between cue and end of text (e.g. "বাদ দাও।").
+        let after_clean = if after
+            .chars()
+            .all(|c| matches!(c, '.' | '।' | '!' | '?' | ' ' | '\t'))
+        {
+            ""
+        } else {
+            after
+        };
+
+        let next = match (kept_prefix.is_empty(), after_clean.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => after_clean.to_string(),
+            (false, true) => kept_prefix,
+            (false, false) => {
+                if kept_prefix.ends_with('\n') {
+                    format!("{kept_prefix}{after_clean}")
+                } else {
+                    format!("{kept_prefix} {after_clean}")
+                }
+            }
+        };
+        cur = next;
+        changed_any = true;
     }
 
-    static RE_ACTUALLY: OnceLock<Regex> = OnceLock::new();
-    let re_act = RE_ACTUALLY.get_or_init(|| {
-        Regex::new(r"(?i)^(.*?)[,\s]+actually[,\s]+(?:make that|i meant|let's say|say)\s+(.+)$")
-            .unwrap()
-    });
-    if let Some(caps) = re_act.captures(input) {
-        if let Some(rest) = caps.get(2) {
-            return rest.as_str().trim().to_string();
-        }
+    if changed_any {
+        cur.trim().to_string()
+    } else {
+        input.to_string()
     }
-
-    input.to_string()
 }
 
 /// Filler word removal, whitespace collapse, and sentence capitalization.
@@ -286,26 +456,23 @@ pub fn apply_deterministic_cleanup(input: &str, level: CleanupLevel) -> String {
     if level == CleanupLevel::None {
         return input.trim().to_string();
     }
-    static RE_FILLERS: OnceLock<Regex> = OnceLock::new();
-    let re_fillers =
-        RE_FILLERS.get_or_init(|| Regex::new(r"(?i)\b(?:um+|uh+|erm+|ah+)\b[,\s]*").unwrap());
-    let mut out = re_fillers.replace_all(input, " ").to_string();
+    static RE_FILLERS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(?:um+|uh+|erm+|ah+)\b[,\s]*").unwrap());
+    let mut out = RE_FILLERS.replace_all(input, " ").to_string();
 
     if level == CleanupLevel::Medium {
-        static RE_MEDIUM: OnceLock<Regex> = OnceLock::new();
-        let re_med = RE_MEDIUM.get_or_init(|| {
+        static RE_MEDIUM: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?i)\b(?:you know|i mean|sort of|kind of)\b[,\s]*").unwrap()
         });
-        out = re_med.replace_all(&out, " ").to_string();
+        out = RE_MEDIUM.replace_all(&out, " ").to_string();
         for bn_filler in ["ইয়ে মানে ", "ইয়ে মানে ", "আসলে মানে "]
         {
             out = out.replace(bn_filler, "");
         }
     }
 
-    static RE_SPACES: OnceLock<Regex> = OnceLock::new();
-    let re_sp = RE_SPACES.get_or_init(|| Regex::new(r"[ \t]{2,}").unwrap());
-    out = re_sp.replace_all(out.trim(), " ").to_string();
+    static RE_SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]{2,}").unwrap());
+    out = RE_SPACES.replace_all(out.trim(), " ").to_string();
     out = out
         .replace(" ,", ",")
         .replace(" .", ".")
@@ -337,53 +504,146 @@ fn capitalize_sentences(input: &str) -> String {
     out
 }
 
-/// Apply Dictionary misspelling fixes and Snippet trigger expansions.
+fn pick_unique_sentinel(haystack: &str, entries: &[DictionaryEntry], prefix: &str) -> String {
+    let mut candidate = prefix.to_string();
+    loop {
+        let collision = haystack.contains(&candidate)
+            || entries.iter().any(|e| {
+                e.phrase.contains(&candidate)
+                    || e.replacement
+                        .as_deref()
+                        .is_some_and(|r| r.contains(&candidate))
+            });
+        if !collision {
+            return candidate;
+        }
+        candidate.push('_');
+    }
+}
+
+/// Apply Dictionary misspelling fixes and Snippet trigger expansions, returning placeholder slots
+/// for expanded snippets so an optional LLM pass cannot rewrite snippet outputs.
+pub fn apply_dictionary_and_snippets_with_placeholders(
+    input: &str,
+    entries: &[DictionaryEntry],
+    surrounding_text: Option<&str>,
+) -> (String, Vec<String>, i32, Vec<(String, String)>) {
+    let (masked, ids, reps, slots, _protected) =
+        apply_dictionary_and_snippets_inner(input, entries, surrounding_text, true);
+    (masked, ids, reps, slots)
+}
+
+fn apply_dictionary_and_snippets_inner(
+    input: &str,
+    entries: &[DictionaryEntry],
+    surrounding_text: Option<&str>,
+    hold_snippet_placeholders: bool,
+) -> (String, Vec<String>, i32, Vec<(String, String)>, Vec<String>) {
+    // Collect active entries and sort longest phrase first (snippets win exact-length ties).
+    let mut sorted: Vec<&DictionaryEntry> = entries
+        .iter()
+        .filter(|e| !e.is_deleted && !e.phrase.trim().is_empty())
+        .collect();
+    sorted.sort_by(|a, b| {
+        b.phrase
+            .trim()
+            .chars()
+            .count()
+            .cmp(&a.phrase.trim().chars().count())
+            .then_with(|| b.is_snippet.cmp(&a.is_snippet))
+    });
+
+    let mut out = input.to_string();
+    let mut matched_ids = Vec::new();
+    let mut total_replacements = 0i32;
+
+    let dict_open = pick_unique_sentinel(input, entries, "\u{E000}LF_D");
+    let snip_prefix = pick_unique_sentinel(input, entries, "[[LF_SNIP_");
+    let mut dict_slots: Vec<(String, String)> = Vec::new();
+    let mut snippet_slots: Vec<(String, String)> = Vec::new();
+    let mut protected_terms: Vec<String> = Vec::new();
+
+    for entry in sorted {
+        let phrase = entry.phrase.trim();
+        let target_raw = if entry.is_snippet {
+            let Some(expansion) = entry.replacement.as_deref() else {
+                continue;
+            };
+            adapt_snippet_expansion(expansion, input, surrounding_text)
+        } else {
+            entry.replacement.as_deref().unwrap_or(phrase).to_string()
+        };
+
+        let mut entry_changed = 0i32;
+        let (masked, matched_count) =
+            bangla::replace_with_unicode_boundary_fn(&out, phrase, false, |matched| {
+                let adapted = if entry.is_snippet {
+                    target_raw.clone()
+                } else {
+                    bangla::adapt_replacement_casing(matched, &target_raw, false)
+                };
+                if adapted != matched {
+                    entry_changed += 1;
+                }
+                protected_terms.push(adapted.clone());
+                if entry.is_snippet {
+                    let token = format!("{snip_prefix}{}]]", snippet_slots.len());
+                    snippet_slots.push((token.clone(), adapted));
+                    token
+                } else {
+                    // Protect even exact-match vocabulary entries from being broken by shorter entries
+                    // or lowercased by FlowStyle::VeryCasual.
+                    let token = format!("{dict_open}{}\u{E001}", dict_slots.len());
+                    dict_slots.push((token.clone(), adapted));
+                    token
+                }
+            });
+
+        if matched_count > 0 {
+            out = masked;
+            if entry_changed > 0 {
+                matched_ids.push(entry.id.clone());
+                total_replacements += entry_changed;
+            }
+        }
+    }
+
+    // Restore non-snippet dictionary slots immediately (literal, non-chaining).
+    for (token, target) in dict_slots {
+        out = out.replace(&token, &target);
+    }
+
+    if !hold_snippet_placeholders {
+        for (token, expansion) in &snippet_slots {
+            out = out.replace(token.as_str(), expansion.as_str());
+        }
+        snippet_slots.clear();
+    }
+
+    (
+        out,
+        matched_ids,
+        total_replacements,
+        snippet_slots,
+        protected_terms,
+    )
+}
+
+/// Apply Dictionary misspelling fixes and Snippet trigger expansions (longest-match-first,
+/// single-pass placeholder-protected non-chaining, literal replacement with Bengali-aware boundaries).
 pub fn apply_dictionary_and_snippets(
     input: &str,
     entries: &[DictionaryEntry],
     surrounding_text: Option<&str>,
 ) -> (String, Vec<String>, i32) {
-    let mut out = input.to_string();
-    let mut matched_ids = Vec::new();
-    let mut replacements = 0i32;
-
-    // 1. Exact snippet trigger match or inline snippet replacement.
-    for entry in entries.iter().filter(|e| e.is_snippet && !e.is_deleted) {
-        if let Some(expansion) = &entry.replacement {
-            let pat = format!(r"(?i)\b{}\b", regex::escape(&entry.phrase));
-            if let Ok(re) = Regex::new(&pat) {
-                if re.is_match(&out) {
-                    let adapted = adapt_snippet_expansion(expansion, &out, surrounding_text);
-                    out = re.replace_all(&out, adapted.as_str()).to_string();
-                    matched_ids.push(entry.id.clone());
-                    replacements += 1;
-                }
-            }
-        }
-    }
-
-    // 2. Dictionary word/misspelling corrections.
-    for entry in entries.iter().filter(|e| !e.is_snippet && !e.is_deleted) {
-        let target = entry.replacement.as_deref().unwrap_or(&entry.phrase);
-        let pat = format!(r"(?i)\b{}\b", regex::escape(&entry.phrase));
-        if let Ok(re) = Regex::new(&pat) {
-            if re.is_match(&out) {
-                let updated = re.replace_all(&out, target).to_string();
-                if updated != out {
-                    out = updated;
-                    matched_ids.push(entry.id.clone());
-                    replacements += 1;
-                }
-            }
-        }
-    }
-
-    (out, matched_ids, replacements)
+    let (out, ids, reps, _slots, _protected) =
+        apply_dictionary_and_snippets_inner(input, entries, surrounding_text, false);
+    (out, ids, reps)
 }
 
 fn adapt_snippet_expansion(expansion: &str, current: &str, surrounding: Option<&str>) -> String {
     let mid_sentence = surrounding
-        .map(|s| !s.trim_end().is_empty() && !s.trim_end().ends_with(['.', '?', '!', '\n']))
+        .map(|s| !s.trim_end().is_empty() && !s.trim_end().ends_with(['.', '?', '!', '\n', '।']))
         .unwrap_or(false)
         || (!current.trim().is_empty() && current.split_whitespace().count() > 2);
 
@@ -394,8 +654,96 @@ fn adapt_snippet_expansion(expansion: &str, current: &str, surrounding: Option<&
     }
 }
 
+fn lowercase_very_casual_preserving_tokens(input: &str, protected_terms: &[String]) -> String {
+    // 1. Mask protected dictionary terms and snippet expansions first so their casing stays intact.
+    let mut masked = input.to_string();
+    let mut slots: Vec<(String, String)> = Vec::new();
+    let mut sorted_terms: Vec<String> = protected_terms
+        .iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    sorted_terms.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
+    sorted_terms.dedup();
+
+    for term in sorted_terms {
+        let token = format!("\u{E002}P{}\u{E003}", slots.len());
+        let (next, _) = bangla::replace_with_unicode_boundary(&masked, &term, &token, true);
+        if next != masked {
+            masked = next;
+            slots.push((token, term));
+        }
+    }
+
+    // 2. Lowercase ASCII sentences word-by-word while preserving:
+    //    - standalone `"I"` and English `"I"` contractions (`I'm`, `I've`, `I'd`, `I'll`)
+    //    - acronyms (`AI`, `API`, `PDF`, etc.: 2+ ASCII chars containing uppercase & digits only, all letters uppercase)
+    //    - placeholder tokens and non-ASCII/Bengali characters
+    let mut out = String::with_capacity(masked.len());
+    let chars: Vec<char> = masked.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\u{E002}' {
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '\u{E003}' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '\'' || chars[i] == '\u{2019}')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let core = word
+                .split(['\'', '\u{2019}'])
+                .next()
+                .unwrap_or(word.as_str());
+            let core_alpha: Vec<char> =
+                core.chars().filter(|ch| ch.is_ascii_alphabetic()).collect();
+            let is_pronoun_i = core == "I";
+            let is_acronym = core.len() >= 2
+                && !core_alpha.is_empty()
+                && core_alpha.len() <= 8
+                && core_alpha.iter().all(|ch| ch.is_ascii_uppercase())
+                && core.chars().all(|ch| ch.is_ascii_alphanumeric());
+            if is_pronoun_i || is_acronym {
+                out.push_str(&word);
+            } else {
+                out.push_str(&word.to_ascii_lowercase());
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+
+    for (token, term) in slots {
+        out = out.replace(&token, &term);
+    }
+    out
+}
+
 /// Apply one of Wispr Flow's 4 Flow Styles (`Formal.`, `Casual`, `very casual`, `Excited!`).
 pub fn apply_flow_style(input: &str, style: FlowStyle) -> String {
+    apply_flow_style_with_protected(input, style, &[])
+}
+
+/// Apply a Flow Style while preserving exact casing of protected dictionary/snippet terms
+/// in `VeryCasual` mode and preventing `।!` / `.!` double punctuation in `Excited` mode.
+pub fn apply_flow_style_with_protected(
+    input: &str,
+    style: FlowStyle,
+    protected_terms: &[String],
+) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -404,11 +752,11 @@ pub fn apply_flow_style(input: &str, style: FlowStyle) -> String {
         FlowStyle::Formal => {
             let mut s = capitalize_sentences(trimmed);
             if !s.ends_with(['.', '?', '!', ':', ';', '।']) {
-                if s.chars().any(|c| ('\u{0980}'..='\u{09FF}').contains(&c))
-                    && s.chars()
-                        .last()
-                        .is_some_and(|c| ('\u{0980}'..='\u{09FF}').contains(&c))
-                {
+                let last_alpha = s
+                    .chars()
+                    .rev()
+                    .find(|c| bangla::is_bengali_word_char(*c) || c.is_alphanumeric());
+                if last_alpha.is_some_and(bangla::is_bengali_word_char) {
                     s.push('।');
                 } else {
                     s.push('.');
@@ -419,21 +767,26 @@ pub fn apply_flow_style(input: &str, style: FlowStyle) -> String {
         FlowStyle::Casual => {
             let mut s = capitalize_sentences(trimmed);
             let sentence_count = s.matches(['.', '?', '!', '।']).count();
-            if sentence_count <= 10 && s.ends_with('.') && !s.ends_with("..") {
+            if sentence_count <= 10
+                && ((s.ends_with('.') && !s.ends_with(".."))
+                    || (s.ends_with('।') && !s.ends_with("।।")))
+            {
                 s.pop();
             }
             s
         }
         FlowStyle::VeryCasual => {
-            let mut s = trimmed.to_lowercase();
-            if s.ends_with('.') && !s.ends_with("..") {
+            let mut s = lowercase_very_casual_preserving_tokens(trimmed, protected_terms);
+            if (s.ends_with('.') && !s.ends_with("..")) || (s.ends_with('।') && !s.ends_with("।।"))
+            {
                 s.pop();
             }
             s
         }
         FlowStyle::Excited => {
             let mut s = capitalize_sentences(trimmed);
-            if s.ends_with('.') {
+            if (s.ends_with('.') && !s.ends_with("..")) || (s.ends_with('।') && !s.ends_with("।।"))
+            {
                 s.pop();
                 s.push('!');
             } else if !s.ends_with(['!', '?']) {
@@ -446,11 +799,9 @@ pub fn apply_flow_style(input: &str, style: FlowStyle) -> String {
 
 /// Voice file tagging for Cursor / Windsurf / VS Code (e.g. "check index dot ts" -> "@index.ts").
 pub fn apply_ide_file_tagging(input: &str, workspace_files: &[String]) -> String {
-    let mut out = input.to_string();
-    // Normalize spoken "dot" in file mentions, e.g. "main dot rs" -> "main.rs".
-    if let Ok(re) = Regex::new(r"(?i)\b([a-z0-9_\-]+)\s+dot\s+([a-z0-9]{1,6})\b") {
-        out = re.replace_all(&out, "$1.$2").to_string();
-    }
+    static RE_SPOKEN_DOT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b([a-z0-9_\-]+)\s+dot\s+([a-z0-9]{1,6})\b").unwrap());
+    let mut out = RE_SPOKEN_DOT.replace_all(input, "$1.$2").to_string();
     for file in workspace_files {
         let base = std::path::Path::new(file)
             .file_name()
@@ -511,10 +862,11 @@ pub async fn execute_command_mode(
     Ok(CommandOutcome::InsertText(result.trim().to_string()))
 }
 
-/// Run an AI Transform card (Polish, Prompt Engineer, or custom user prompt + writing samples).
-pub async fn run_transform(
+/// Run an AI Transform card (Polish, Prompt Engineer, or custom user prompt + active rules + up to 5 writing samples).
+pub async fn run_transform_with_rules(
     llm_provider: &LlmProviderConfig,
     prompt_instruction: &str,
+    rules: &[String],
     writing_samples: &[String],
     input_text: &str,
 ) -> Result<String> {
@@ -528,14 +880,59 @@ pub async fn run_transform(
     let mut sys = format!(
         "Transform the provided text according to this instruction: {prompt_instruction}\nReturn ONLY the transformed text."
     );
-    if !writing_samples.is_empty() {
+    let active_rules: Vec<&str> = rules
+        .iter()
+        .map(|r| r.trim())
+        .filter(|r| !r.is_empty())
+        .collect();
+    if !active_rules.is_empty() {
+        sys.push_str("\n\nFollow these active rules:\n");
+        for rule in active_rules {
+            sys.push_str(&format!("- {rule}\n"));
+        }
+    }
+
+    let samples: Vec<String> = writing_samples
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(5)
+        .map(|s| {
+            // Cap each sample cleanly at 500 words (designed for 50–500 word samples).
+            let words: Vec<&str> = s.split_whitespace().collect();
+            if words.len() > 500 {
+                words[..500].join(" ")
+            } else {
+                s.to_string()
+            }
+        })
+        .collect();
+    if !samples.is_empty() {
         sys.push_str("\n\nMatch the user's writing style shown in these samples:\n");
-        for (i, sample) in writing_samples.iter().take(3).enumerate() {
+        for (i, sample) in samples.iter().enumerate() {
             sys.push_str(&format!("Sample {}: {}\n", i + 1, sample));
         }
     }
+
     let out = run_llm_prompt(llm_provider, &sys, input_text).await?;
     Ok(out.trim().to_string())
+}
+
+/// Run an AI Transform card (delegates to `run_transform_with_rules` with no extra rules).
+pub async fn run_transform(
+    llm_provider: &LlmProviderConfig,
+    prompt_instruction: &str,
+    writing_samples: &[String],
+    input_text: &str,
+) -> Result<String> {
+    run_transform_with_rules(
+        llm_provider,
+        prompt_instruction,
+        &[],
+        writing_samples,
+        input_text,
+    )
+    .await
 }
 
 /// Exact system directive for the `বাংলা শুদ্ধি` (Bangla Proofreader) transform and auto-proofread mode.
@@ -565,18 +962,10 @@ pub fn has_usable_llm(llm_provider: &LlmProviderConfig) -> bool {
     }
 }
 
-/// Detect whether text is primarily Bengali (`\u{0980}..=\u{09FF}`) including Banglish/mixed tech terms.
+/// Detect whether text is primarily Bengali (`\u{0980}..=\u{09FF}`) using script ratio
+/// so English prose containing a few Bengali characters is never misclassified as `BnToEn`.
 pub fn is_predominantly_bengali(text: &str) -> bool {
-    let mut bn = 0usize;
-    let mut en = 0usize;
-    for c in text.chars() {
-        if ('\u{0980}'..='\u{09FF}').contains(&c) {
-            bn += 1;
-        } else if c.is_ascii_alphabetic() {
-            en += 1;
-        }
-    }
-    bn >= 2 && (bn * 2 >= en || bn >= 6)
+    bangla::is_predominantly_bengali_ratio(text)
 }
 
 /// Resolve `TranslationDirection::Auto` into `BnToEn` or `EnToBn` using script heuristics.
@@ -601,6 +990,16 @@ pub fn build_translation_system_prompt(
     direction: TranslationDirection,
     style: FlowStyle,
 ) -> String {
+    build_translation_system_prompt_with_glossary(direction, style, &[])
+}
+
+/// Build the translation directive with optional glossary/dictionary hints `(source_term, preferred_target)`.
+/// When `preferred_target` is empty or identical to `source_term`, the model is told to preserve the term verbatim.
+pub fn build_translation_system_prompt_with_glossary(
+    direction: TranslationDirection,
+    style: FlowStyle,
+    glossary: &[(String, String)],
+) -> String {
     let dir_line = match direction {
         TranslationDirection::BnToEn => {
             "Translate the user's Bengali (or mixed Banglish) text into natural, fluent English."
@@ -618,9 +1017,30 @@ pub fn build_translation_system_prompt(
         FlowStyle::VeryCasual => "Keep the phrasing concise and relaxed.",
         FlowStyle::Excited => "Keep energetic phrasing natural without overdoing punctuation.",
     };
-    format!(
+    let mut prompt = format!(
         "{dir_line} {tone_line} Preserve exact meaning, proper nouns, code identifiers, URLs, numbers, and technical English words naturally used in Banglish where appropriate. Output ONLY the translated text with zero explanations or quotes."
-    )
+    );
+    let hints: Vec<String> = glossary
+        .iter()
+        .filter_map(|(src, dst)| {
+            let s = src.trim();
+            if s.is_empty() {
+                return None;
+            }
+            let d = dst.trim();
+            if d.is_empty() || d == s {
+                Some(format!("- Preserve `{s}` verbatim"))
+            } else {
+                Some(format!("- `{s}` -> `{d}`"))
+            }
+        })
+        .take(60)
+        .collect();
+    if !hints.is_empty() {
+        prompt.push_str("\n\nGlossary / preferred terms:\n");
+        prompt.push_str(&hints.join("\n"));
+    }
+    prompt
 }
 
 /// Offline-first Live Translate Dictation (`বাংলা ⇄ English`) powered by the configured LLM.
@@ -628,6 +1048,17 @@ pub async fn translate_text(
     input: &str,
     direction: TranslationDirection,
     style: FlowStyle,
+    llm_provider: &LlmProviderConfig,
+) -> Result<String> {
+    translate_text_with_glossary(input, direction, style, &[], llm_provider).await
+}
+
+/// Offline-first Live Translate Dictation with optional dictionary/glossary term hints.
+pub async fn translate_text_with_glossary(
+    input: &str,
+    direction: TranslationDirection,
+    style: FlowStyle,
+    glossary: &[(String, String)],
     llm_provider: &LlmProviderConfig,
 ) -> Result<String> {
     if input.trim().is_empty() {
@@ -640,7 +1071,7 @@ pub async fn translate_text(
         ));
     }
     let resolved = resolve_translation_direction(input, direction);
-    let sys = build_translation_system_prompt(resolved, style);
+    let sys = build_translation_system_prompt_with_glossary(resolved, style, glossary);
     let out = run_llm_prompt(llm_provider, &sys, input).await?;
     Ok(out.trim().to_string())
 }
@@ -760,10 +1191,10 @@ impl SummaryOutputLang {
     pub fn prompt_directive(self) -> &'static str {
         match self {
             Self::Bengali => {
-                "\nWrite the entire summary (section titles, takeaways, timeline, and action items) in natural, fluent Bengali (বাংলা), keeping technical/product names accurate."
+                "\nWrite the entire summary (section titles, takeaways, timeline, decisions, discussion, and action items) in natural, fluent Bengali (বাংলা), keeping technical/product names accurate."
             }
             Self::English => {
-                "\nWrite the entire summary (section titles, takeaways, timeline, and action items) in crisp, natural English (accurately translating non-English spoken points where helpful)."
+                "\nWrite the entire summary (section titles, takeaways, timeline, decisions, discussion, and action items) in crisp, natural English (accurately translating non-English spoken points where helpful)."
             }
             Self::Auto => {
                 "\nWrite the summary in the primary spoken language of the transcript (natural Bengali বাংলা if speakers mostly spoke Bengali, crisp English if English, or clean bilingual notes if mixed)."
@@ -794,42 +1225,162 @@ impl SummaryStyle {
 
     fn system_instruction(self) -> &'static str {
         match self {
-            Self::Balanced => "You create crisp, executive-grade notes from meeting or video transcripts. Output clean Markdown with exact sections:\n'## Overview'\n'### Key Takeaways'\n'### Timeline Highlights' (prefix bullets with `[MM:SS]`)\n'### Decisions & Important Points'\n'### Action Items' (use `- [ ] ` checkboxes; if a deadline/time like tomorrow 10am, Friday 3pm, or কাল সকাল ৯টা is stated, append ` · due: YYYY-MM-DDTHH:MM:00Z` otherwise omit `· due:`).\nUse ONLY facts grounded in the transcript and user notes. Preserve the speaker's language (English, Bengali বাংলা, or bilingual Banglish) naturally.",
-            Self::Chapters => "You convert videos, lectures, and long meetings into structured chapter-by-chapter study notes. Output Markdown with exact sections:\n'## Overview'\n'### Chapter Breakdown' (chronological `[MM:SS]` timestamped topic headings & concise bullets)\n'### Core Concepts & Definitions'\n'### Action Items' (use `- [ ] ` checkboxes; append ` · due: YYYY-MM-DDTHH:MM:00Z` ONLY when a deadline is explicitly stated).\nOnly use facts from the transcript and notes. Preserve English/Bengali wording where natural.",
-            Self::ActionFocused => "You extract concrete commitments, owners, blockers, and decisions from meeting or video transcripts. Output Markdown with exact sections:\n'## Overview'\n'### Action Items' (every task as `- [ ] [Owner/Context] Task`, appending ` · due: YYYY-MM-DDTHH:MM:00Z` only when a deadline/time is stated)\n'### Decisions Made'\n'### Open Questions & Follow-Ups'.\nOnly use facts from the transcript and notes.",
-            Self::Concise => "You produce a fast TL;DR briefing from meeting or video audio. Output Markdown with exact sections:\n'## Overview' (2-3 tight sentences)\n'### Top Takeaways' (max 5 high-signal bullets with `[MM:SS]` timestamps)\n'### Action Items' (only concrete `- [ ] ` tasks; append ` · due: YYYY-MM-DDTHH:MM:00Z` only if a deadline was spoken).\nOnly use facts from the transcript and notes.",
+            Self::Balanced => "You create crisp, executive-grade notes from meeting or video transcripts. Output clean Markdown with exact sections separating settled commitments from tentative discussion:\n'## Overview'\n'### Decisions Made' (ONLY settled commitments explicitly agreed upon; write `- None explicitly confirmed.` if none)\n'### Discussion & Ideas' (tentative points, options explored, open ideas, and context with `[MM:SS]` timestamps)\n'### Timeline Highlights' (prefix bullets with `[MM:SS]`)\n'### Next Steps / Action Items' (use `- [ ] ` checkboxes; if a deadline/time like tomorrow 10am, Friday 3pm, or কাল সকাল ৯টা is stated, append ` · due: YYYY-MM-DDTHH:MM:00Z` otherwise omit `· due:`).\nUse ONLY facts grounded in the transcript and user notes. Preserve the speaker's language (English, Bengali বাংলা, or bilingual Banglish) naturally.",
+            Self::Chapters => "You convert videos, lectures, and long meetings into structured chapter-by-chapter study notes. Output Markdown with exact sections:\n'## Overview'\n'### Chapter Breakdown' (chronological `[MM:SS]` timestamped topic headings & concise bullets)\n'### Decisions Made' (settled commitments/conclusions only; `- None explicitly confirmed.` if none)\n'### Discussion & Ideas' (core concepts, tentative points, and proposals explored)\n'### Next Steps / Action Items' (use `- [ ] ` checkboxes; append ` · due: YYYY-MM-DDTHH:MM:00Z` ONLY when a deadline is explicitly stated).\nOnly use facts from the transcript and notes. Preserve English/Bengali wording where natural.",
+            Self::ActionFocused => "You extract concrete commitments, owners, blockers, and decisions from meeting or video transcripts. Output Markdown with exact sections:\n'## Overview'\n'### Next Steps / Action Items' (every task as `- [ ] [Owner/Context] Task`, appending ` · due: YYYY-MM-DDTHH:MM:00Z` only when a deadline/time is stated)\n'### Decisions Made' (ONLY settled commitments explicitly agreed upon)\n'### Discussion & Ideas' (tentative points, open questions, and unconfirmed proposals).\nOnly use facts from the transcript and notes.",
+            Self::Concise => "You produce a fast TL;DR briefing from meeting or video audio. Output Markdown with exact sections:\n'## Overview' (2-3 tight sentences)\n'### Decisions Made' (settled commitments only; max 3 bullets)\n'### Discussion & Ideas' (max 5 high-signal tentative points with `[MM:SS]` timestamps)\n'### Next Steps / Action Items' (only concrete `- [ ] ` tasks; append ` · due: YYYY-MM-DDTHH:MM:00Z` only if a deadline was spoken).\nOnly use facts from the transcript and notes.",
         }
     }
 }
 
+/// Structured meeting summary separating settled decisions from tentative discussion points.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredSummary {
+    pub markdown: String,
+    pub decisions_md: String,
+    pub discussed_md: String,
+}
+
+/// Parse a Markdown meeting summary into its full Markdown plus extracted
+/// `decisions_md` (`Decisions Made` / `সিদ্ধান্ত`) and `discussed_md` (`Discussion & Ideas` / `আলোচনা`).
+pub fn parse_structured_summary(markdown: &str) -> StructuredSummary {
+    let mut decisions_lines: Vec<String> = Vec::new();
+    let mut discussed_lines: Vec<String> = Vec::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Other,
+        Decisions,
+        Discussion,
+    }
+    let mut current = Section::Other;
+
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            let heading = trimmed.trim_start_matches('#').trim().to_lowercase();
+            let is_action_heading = heading.contains("action item")
+                || heading.contains("next step")
+                || heading.contains("পরবর্তী করণীয়")
+                || heading.contains("পরবর্তী করণীয়");
+            let is_decision_heading = !is_action_heading
+                && (heading.contains("decisions made")
+                    || heading.contains("decision log")
+                    || heading.contains("decisions")
+                    || heading.contains("সিদ্ধান্ত"));
+            let is_discussion_heading = !is_action_heading
+                && !is_decision_heading
+                && (heading.contains("discussion & ideas")
+                    || heading.contains("discussion")
+                    || heading.contains("ideas")
+                    || heading.contains("আলোচনা")
+                    || heading.contains("ধারণা")
+                    || heading.contains("open questions"));
+
+            current = if is_decision_heading {
+                Section::Decisions
+            } else if is_discussion_heading {
+                Section::Discussion
+            } else {
+                Section::Other
+            };
+            continue;
+        }
+
+        match current {
+            Section::Decisions => decisions_lines.push(line.to_string()),
+            Section::Discussion => discussed_lines.push(line.to_string()),
+            Section::Other => {}
+        }
+    }
+
+    StructuredSummary {
+        markdown: markdown.to_string(),
+        decisions_md: decisions_lines.join("\n").trim().to_string(),
+        discussed_md: discussed_lines.join("\n").trim().to_string(),
+    }
+}
+
+/// Split an oversized line cleanly on sentence boundaries, word boundaries, or UTF-8 char boundaries
+/// so no segment content is ever silently truncated.
+fn split_long_line_utf8(line: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(16);
+    if line.chars().count() <= limit {
+        return vec![line.to_string()];
+    }
+
+    let mut pieces = Vec::new();
+    let mut rest = line.trim_end();
+    while !rest.is_empty() {
+        if rest.chars().count() <= limit {
+            pieces.push(rest.to_string());
+            break;
+        }
+        // Take the byte index of the `limit`-th char as hard ceiling.
+        let hard_end = rest
+            .char_indices()
+            .nth(limit)
+            .map(|(idx, _)| idx)
+            .unwrap_or(rest.len());
+        let window = &rest[..hard_end];
+
+        // Prefer sentence break in the second half of the window, then whitespace, then hard char cut.
+        let min_preferred = hard_end / 2;
+        let split_at = window
+            .char_indices()
+            .rev()
+            .find(|(idx, c)| *idx >= min_preferred && matches!(c, '.' | '!' | '?' | '।' | '\n'))
+            .map(|(idx, c)| idx + c.len_utf8())
+            .or_else(|| {
+                window
+                    .char_indices()
+                    .rev()
+                    .find(|(idx, c)| *idx > 0 && c.is_whitespace())
+                    .map(|(idx, _)| idx)
+            })
+            .unwrap_or(hard_end);
+
+        let head = rest[..split_at].trim_end();
+        if !head.is_empty() {
+            pieces.push(head.to_string());
+        }
+        rest = rest[split_at..].trim_start();
+    }
+    pieces
+}
+
 /// Format transcript segments with `[MM:SS] [Speaker] Text` lines and split safely across
-/// segment boundaries up to `max_chars` per chunk (zero risk of mid-UTF8 byte-index panics).
+/// segment, sentence, word, or UTF-8 char boundaries up to `max_chars` per chunk (zero truncation).
 pub fn chunk_formatted_transcript(
     transcript: &[TranscriptSegment],
     max_chars: usize,
 ) -> Vec<String> {
+    let limit = max_chars.max(16);
     let mut chunks = Vec::new();
     let mut cur = String::new();
     for s in transcript {
         let mins = s.start_ms / 60_000;
         let secs = (s.start_ms % 60_000) / 1000;
         let line = format!(
-            "[{mins:02}:{secs:02}] [{}] {}\n",
+            "[{mins:02}:{secs:02}] [{}] {}",
             s.speaker_name,
             s.text.trim()
         );
-        let line_chars = line.chars().count();
-        let cur_chars = cur.chars().count();
-        if !cur.is_empty() && cur_chars + line_chars > max_chars {
-            chunks.push(cur.trim_end().to_string());
-            cur.clear();
-        }
-        if line_chars > max_chars {
-            let truncated: String = line.chars().take(max_chars).collect();
-            cur.push_str(&truncated);
-            cur.push('\n');
+        let pieces = if line.chars().count() > limit {
+            split_long_line_utf8(&line, limit)
         } else {
-            cur.push_str(&line);
+            vec![line]
+        };
+
+        for piece in pieces {
+            let piece_chars = piece.chars().count() + 1;
+            let cur_chars = cur.chars().count();
+            if !cur.is_empty() && cur_chars + piece_chars > limit {
+                chunks.push(cur.trim_end().to_string());
+                cur.clear();
+            }
+            cur.push_str(&piece);
+            cur.push('\n');
         }
     }
     if !cur.trim().is_empty() {
@@ -838,7 +1389,91 @@ pub fn chunk_formatted_transcript(
     chunks
 }
 
-/// Generate a structured Video/Meeting Notetaker summary (*Overview*, *Key Takeaways*, *Timeline*, *Action Items*).
+/// Two-tier reduction helper: collapses digest batches so the final reduce prompt fits safely
+/// inside `llama-server`'s `-c 6144` context window even for very long (>10 chunk) meetings.
+async fn collapse_digests_to_budget(
+    llm_provider: &LlmProviderConfig,
+    title: &str,
+    digests: Vec<String>,
+    output_lang: SummaryOutputLang,
+    char_budget: usize,
+) -> String {
+    let mut current = digests;
+    let collapse_sys = format!(
+        "Merge these partial meeting digests into one tighter, non-redundant digest preserving `[MM:SS]` timestamps, settled decisions, tentative ideas, names, numbers, and concrete `- [ ]` action items.{}",
+        output_lang.prompt_directive()
+    );
+
+    for tier in 1..=4 {
+        let combined = current.join("\n\n");
+        if combined.chars().count() <= char_budget || current.len() <= 1 {
+            if combined.chars().count() <= char_budget {
+                return combined;
+            }
+            return combined.chars().take(char_budget).collect();
+        }
+
+        // Pack current digests into groups sized to stay comfortably within `-c 6144`.
+        let group_limit = (char_budget * 3 / 4).max(2_000);
+        let mut groups: Vec<String> = Vec::new();
+        let mut cur_group = String::new();
+        for d in &current {
+            let d_chars = d.chars().count() + 2;
+            if !cur_group.is_empty() && cur_group.chars().count() + d_chars > group_limit {
+                groups.push(std::mem::take(&mut cur_group));
+            }
+            if !cur_group.is_empty() {
+                cur_group.push_str("\n\n");
+            }
+            cur_group.push_str(d);
+        }
+        if !cur_group.trim().is_empty() {
+            groups.push(cur_group);
+        }
+        // Guarantee forward progress if everything packed into 1 oversize group.
+        if groups.len() >= current.len() && current.len() >= 2 {
+            let mid = current.len() / 2;
+            groups = vec![current[..mid].join("\n\n"), current[mid..].join("\n\n")];
+        }
+
+        let total_groups = groups.len();
+        let mut next_tier = Vec::with_capacity(total_groups);
+        for (gi, grp) in groups.into_iter().enumerate() {
+            let prompt = format!(
+                "Recording: {title} (Rollup Tier {tier}, Part {} of {total_groups})\n\n{grp}",
+                gi + 1
+            );
+            match run_llm_prompt_with_max_tokens(llm_provider, &collapse_sys, &prompt, 1024).await {
+                Ok(out) if !out.trim().is_empty() => {
+                    next_tier.push(format!("### Merged Part {}\n{}", gi + 1, out.trim()));
+                }
+                Ok(_) | Err(_) => {
+                    let per_part = (char_budget / total_groups.max(1)).max(400);
+                    let excerpt: String = grp.chars().take(per_part).collect();
+                    next_tier.push(excerpt);
+                }
+            }
+        }
+        current = next_tier;
+    }
+
+    let final_joined = current.join("\n\n");
+    if final_joined.chars().count() <= char_budget {
+        final_joined
+    } else {
+        let per_item = (char_budget / current.len().max(1)).max(250);
+        current
+            .iter()
+            .map(|d| d.chars().take(per_item).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            .chars()
+            .take(char_budget)
+            .collect()
+    }
+}
+
+/// Generate a structured Video/Meeting Notetaker summary (*Overview*, *Decisions Made*, *Discussion & Ideas*, *Next Steps / Action Items*).
 pub async fn summarize_meeting(
     llm_provider: &LlmProviderConfig,
     title: &str,
@@ -875,6 +1510,7 @@ pub async fn summarize_meeting_with_style(
 }
 
 /// Generate a structured summary with a preset style and explicit output language (`Auto`, `Bengali`, `English`).
+/// Processes all chunks (no silent 10-chunk drop) with two-tier map-reduce and `max_tokens = 4096`.
 pub async fn summarize_meeting_with_options(
     llm_provider: &LlmProviderConfig,
     title: &str,
@@ -884,49 +1520,80 @@ pub async fn summarize_meeting_with_options(
     output_lang: SummaryOutputLang,
 ) -> Result<String> {
     if matches!(llm_provider, LlmProviderConfig::DeterministicOnly) {
-        return Ok(generate_extractive_summary(
-            title, transcript, user_notes, None,
+        return Ok(generate_extractive_summary_with_options(
+            title,
+            transcript,
+            user_notes,
+            None,
+            style,
+            output_lang,
         ));
     }
 
-    let chunks = chunk_formatted_transcript(transcript, 8_500);
+    let chunks = chunk_formatted_transcript(transcript, 8_000);
     if chunks.is_empty() && user_notes.trim().is_empty() {
-        return Ok(generate_extractive_summary(
-            title, transcript, user_notes, None,
+        return Ok(generate_extractive_summary_with_options(
+            title,
+            transcript,
+            user_notes,
+            None,
+            style,
+            output_lang,
         ));
     }
+
+    // Reserve conservative input budget so prompt + 4096 completion tokens stay safe inside `-c 6144`.
+    let raw_sample: String = transcript
+        .iter()
+        .take(30)
+        .map(|s| s.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let is_bn = matches!(output_lang, SummaryOutputLang::Bengali)
+        || bangla::is_predominantly_bengali_ratio(&raw_sample);
+    let reduce_char_budget = if is_bn { 4_200 } else { 7_200 };
 
     let sys = format!(
         "{}{}",
         style.system_instruction(),
         output_lang.prompt_directive()
     );
-    let single_or_notes = if chunks.len() <= 1 {
+    let total_chunks = chunks.len();
+    let single_or_notes = if total_chunks <= 1
+        && chunks
+            .first()
+            .is_none_or(|c| c.chars().count() <= reduce_char_budget)
+    {
         chunks.first().cloned().unwrap_or_default()
     } else {
         let map_sys = format!(
-            "Extract key points, `[MM:SS]` timestamps, decisions, names, numbers, and action items (`- [ ] ...`) from this transcript section as concise bullets. Preserve facts & original English/Bengali terms.{}",
+            "Extract key points with `[MM:SS]` timestamps, clearly marking settled decisions (`DECISION:`), tentative ideas (`IDEA:`), names, numbers, and concrete action items (`- [ ] ...`). Preserve facts & original English/Bengali terms.{}",
             output_lang.prompt_directive()
         );
-        let mut part_notes = Vec::with_capacity(chunks.len());
-        for (idx, chunk) in chunks.iter().take(10).enumerate() {
+        let mut part_notes = Vec::with_capacity(total_chunks);
+        for (idx, chunk) in chunks.iter().enumerate() {
             let map_prompt = format!(
-                "Recording: {title} (Section {} of {})\n\n{}",
+                "Recording: {title} (Section {} of {total_chunks})\n\n{chunk}",
                 idx + 1,
-                chunks.len().min(10),
-                chunk
             );
-            match run_llm_prompt(llm_provider, &map_sys, &map_prompt).await {
+            match run_llm_prompt_with_max_tokens(llm_provider, &map_sys, &map_prompt, 1024).await {
                 Ok(out) if !out.trim().is_empty() => {
                     part_notes.push(format!("### Section {} Digest\n{}", idx + 1, out.trim()));
                 }
                 Ok(_) | Err(_) => {
-                    let preview: String = chunk.chars().take(1_200).collect();
+                    let preview: String = chunk.chars().take(900).collect();
                     part_notes.push(format!("### Section {} Excerpt\n{}", idx + 1, preview));
                 }
             }
         }
-        part_notes.join("\n\n")
+        collapse_digests_to_budget(
+            llm_provider,
+            title,
+            part_notes,
+            output_lang,
+            reduce_char_budget,
+        )
+        .await
     };
 
     let notes_block = if user_notes.trim().is_empty() {
@@ -937,23 +1604,27 @@ pub async fn summarize_meeting_with_options(
     let reduce_prompt = format!(
         "Title: {title}\n\nUser Notes:\n{notes_block}\n\nTranscript / Extracted Sections:\n{single_or_notes}"
     );
-    match run_llm_prompt(llm_provider, &sys, &reduce_prompt).await {
+    match run_llm_prompt_with_max_tokens(llm_provider, &sys, &reduce_prompt, 4096).await {
         Ok(out) if !out.trim().is_empty() => Ok(out.trim().to_string()),
-        Ok(_) => Ok(generate_extractive_summary(
+        Ok(_) => Ok(generate_extractive_summary_with_options(
             title,
             transcript,
             user_notes,
             Some("AI model returned empty output; generated offline extractive summary instead."),
+            style,
+            output_lang,
         )),
         Err(err) => {
             tracing::warn!(
                 "LLM summarize failed ({err}); falling back to offline extractive summary"
             );
-            Ok(generate_extractive_summary(
+            Ok(generate_extractive_summary_with_options(
                 title,
                 transcript,
                 user_notes,
                 Some(&err.to_string()),
+                style,
+                output_lang,
             ))
         }
     }
@@ -966,18 +1637,83 @@ pub fn generate_extractive_summary(
     user_notes: &str,
     fallback_notice: Option<&str>,
 ) -> String {
+    generate_extractive_summary_with_options(
+        title,
+        transcript,
+        user_notes,
+        fallback_notice,
+        SummaryStyle::Balanced,
+        SummaryOutputLang::Auto,
+    )
+}
+
+/// Pure-Rust TF/cue-weighted bilingual extractive summarizer respecting `SummaryStyle` and `SummaryOutputLang`,
+/// separating `Decisions Made`, `Discussion & Ideas`, and `Next Steps / Action Items`.
+pub fn generate_extractive_summary_with_options(
+    title: &str,
+    transcript: &[TranscriptSegment],
+    user_notes: &str,
+    fallback_notice: Option<&str>,
+    style: SummaryStyle,
+    output_lang: SummaryOutputLang,
+) -> String {
     let raw_text = transcript
         .iter()
         .map(|s| s.text.as_str())
         .collect::<Vec<_>>()
         .join(" ");
+    let use_bn_headers = match output_lang {
+        SummaryOutputLang::Bengali => true,
+        SummaryOutputLang::English => false,
+        SummaryOutputLang::Auto => bangla::is_predominantly_bengali_ratio(&raw_text),
+    };
+
+    let (
+        h_overview,
+        h_decisions,
+        h_discussion,
+        h_timeline,
+        h_chapters,
+        h_actions,
+        h_notes,
+        empty_msg,
+        no_decision_msg,
+        no_action_msg,
+    ) = if use_bn_headers {
+        (
+            "সারাংশ",
+            "চূড়ান্ত সিদ্ধান্ত",
+            "আলোচনা ও ধারণা",
+            "সময়রেখা",
+            "অধ্যায়ভিত্তিক নোট",
+            "পরবর্তী করণীয়",
+            "আপনার নোট",
+            "এখনো কোনো ট্রান্সক্রিপ্ট বা নোট রেকর্ড করা হয়নি।",
+            "- কোনো চূড়ান্ত সিদ্ধান্ত স্পষ্টভাবে নিশ্চিত হয়নি।",
+            "- উপরের মূল পয়েন্টগুলো দেখে পরবর্তী করণীয় যোগ করুন।",
+        )
+    } else {
+        (
+            "Overview",
+            "Decisions Made",
+            "Discussion & Ideas",
+            "Timeline Highlights",
+            "Chapter Breakdown",
+            "Next Steps / Action Items",
+            "Your Notes",
+            "No spoken transcript or notes recorded yet.",
+            "- None explicitly confirmed.",
+            "- Review discussion points above and capture any follow-up steps.",
+        )
+    };
+
     let word_count = raw_text.split_whitespace().count();
     let total_ms = transcript.last().map(|s| s.end_ms).unwrap_or(0);
     let dur_mins = total_ms / 60_000;
     let dur_secs = (total_ms % 60_000) / 1000;
 
     if word_count == 0 && user_notes.trim().is_empty() {
-        return format!("## Overview: {title}\n\nNo spoken transcript or notes recorded yet.");
+        return format!("## {h_overview}: {title}\n\n{empty_msg}");
     }
 
     const STOP: &[&str] = &[
@@ -1053,42 +1789,60 @@ pub fn generate_extractive_summary(
         "থেকে",
     ];
     let mut freq: HashMap<String, usize> = HashMap::new();
-    for tok in raw_text.split(|c: char| !c.is_alphanumeric()) {
-        let low = tok.to_lowercase();
+    for tok in raw_text.split(|c: char| !bangla::is_unicode_word_char(c)) {
+        let low = bangla::normalize_nfc_and_nukta(tok).to_lowercase();
         if low.chars().count() >= 3 && !STOP.contains(&low.as_str()) {
             *freq.entry(low).or_insert(0) += 1;
         }
     }
 
+    let decision_cues = [
+        "decided",
+        "agreed",
+        "confirmed",
+        "finalized",
+        "approved",
+        "committed",
+        "we'll go with",
+        "we will go with",
+        "সিদ্ধান্ত হয়েছে",
+        "সিদ্ধান্ত নেওয়া",
+        "চূড়ান্ত হয়েছে",
+        "একমত",
+        "কনফার্ম",
+        "সিদ্ধান্ত",
+    ];
     let action_cues = [
-        "will ",
         "need to",
         "must ",
         "should ",
-        "action",
+        "action item",
         "todo",
         "to-do",
-        "decide",
-        "decided",
-        "agreed",
         "follow up",
         "deadline",
         "next step",
-        "remember",
-        "important",
         "make sure",
         "করতে হবে",
-        "সিদ্ধান্ত",
         "দরকার",
         "ফলো আপ",
         "ডেডলাইন",
         "চেক করতে",
     ];
-    let mut candidates: Vec<(usize, String, f64, bool)> = Vec::new();
+
+    struct Cand {
+        idx: usize,
+        formatted: String,
+        score: f64,
+        is_decision: bool,
+        is_action: bool,
+    }
+    let mut candidates: Vec<Cand> = Vec::new();
     for (seg_idx, seg) in transcript.iter().enumerate() {
         let mins = seg.start_ms / 60_000;
         let secs = (seg.start_ms % 60_000) / 1000;
-        for raw_sent in seg.text.split(['.', '!', '?', '।']) {
+        let norm_seg = bangla::normalize_nfc_and_nukta(&seg.text);
+        for raw_sent in norm_seg.split(['.', '!', '?', '।']) {
             let trimmed = raw_sent.trim();
             let words: Vec<&str> = trimmed.split_whitespace().collect();
             if words.len() < 4 {
@@ -1098,22 +1852,29 @@ pub fn generate_extractive_summary(
                 .iter()
                 .map(|w| {
                     let k = w
-                        .trim_matches(|c: char| !c.is_alphanumeric())
+                        .trim_matches(|c: char| !bangla::is_unicode_word_char(c))
                         .to_lowercase();
                     freq.get(&k).copied().unwrap_or(0)
                 })
                 .sum();
             let norm_score = score_sum as f64 / (words.len() as f64).sqrt();
             let low = trimmed.to_lowercase();
+            let is_decision = decision_cues.iter().any(|c| low.contains(c));
             let is_action = action_cues.iter().any(|c| low.contains(c));
-            let boost = if is_action { 1.35 } else { 1.0 }
+            let boost = if is_decision || is_action { 1.35 } else { 1.0 }
                 * if seg_idx == 0 || seg_idx + 1 == transcript.len() {
                     1.15
                 } else {
                     1.0
                 };
             let formatted = format!("[{mins:02}:{secs:02}] {}: {}", seg.speaker_name, trimmed);
-            candidates.push((candidates.len(), formatted, norm_score * boost, is_action));
+            candidates.push(Cand {
+                idx: candidates.len(),
+                formatted,
+                score: norm_score * boost,
+                is_decision,
+                is_action,
+            });
         }
     }
 
@@ -1121,65 +1882,112 @@ pub fn generate_extractive_summary(
         for (i, seg) in transcript.iter().take(6).enumerate() {
             let mins = seg.start_ms / 60_000;
             let secs = (seg.start_ms % 60_000) / 1000;
-            candidates.push((
-                i,
-                format!(
+            candidates.push(Cand {
+                idx: i,
+                formatted: format!(
                     "[{mins:02}:{secs:02}] {}: {}",
                     seg.speaker_name,
                     seg.text.trim()
                 ),
-                1.0,
-                false,
-            ));
+                score: 1.0,
+                is_decision: false,
+                is_action: false,
+            });
         }
     }
 
-    let mut ranked = candidates.clone();
-    ranked.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-    ranked.truncate(7);
-    ranked.sort_by_key(|item| item.0);
+    let (max_decisions, max_discussed, max_actions) = match style {
+        SummaryStyle::Balanced => (5, 6, 6),
+        SummaryStyle::Chapters => (4, 6, 6),
+        SummaryStyle::ActionFocused => (5, 4, 8),
+        SummaryStyle::Concise => (3, 4, 4),
+    };
 
-    let takeaways = if ranked.is_empty() {
+    let decisions_vec: Vec<String> = candidates
+        .iter()
+        .filter(|c| c.is_decision)
+        .take(max_decisions)
+        .map(|c| format!("- {}", c.formatted))
+        .collect();
+    let decisions_md = if decisions_vec.is_empty() {
+        no_decision_msg.to_string()
+    } else {
+        decisions_vec.join("\n")
+    };
+
+    let mut discussion_ranked: Vec<&Cand> = candidates
+        .iter()
+        .filter(|c| !c.is_decision && !c.is_action)
+        .collect();
+    if discussion_ranked.is_empty() {
+        discussion_ranked = candidates.iter().collect();
+    }
+    discussion_ranked.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    discussion_ranked.truncate(max_discussed);
+    discussion_ranked.sort_by_key(|c| c.idx);
+    let discussed_md = if discussion_ranked.is_empty() {
         "- Audio captured; add transcript or notes to summarize.".to_string()
     } else {
-        ranked
+        discussion_ranked
             .iter()
-            .map(|item| format!("- {}", item.1))
+            .map(|c| format!("- {}", c.formatted))
             .collect::<Vec<_>>()
             .join("\n")
     };
 
-    let timeline_md = if transcript.len() >= 4 {
-        let bucket_count = 5.min(transcript.len());
+    let actions: Vec<String> = candidates
+        .iter()
+        .filter(|c| c.is_action)
+        .take(max_actions)
+        .map(|c| format!("- [ ] {}", c.formatted))
+        .collect();
+    let actions_md = if actions.is_empty() {
+        no_action_msg.to_string()
+    } else {
+        actions.join("\n")
+    };
+
+    let timeline_md = if !transcript.is_empty()
+        && (matches!(style, SummaryStyle::Chapters)
+            || (matches!(style, SummaryStyle::Balanced) && transcript.len() >= 4))
+    {
+        let bucket_count = match style {
+            SummaryStyle::Chapters => 8.min(transcript.len()),
+            _ => 5.min(transcript.len()),
+        };
         let step = (transcript.len() / bucket_count).max(1);
         let mut lines = Vec::new();
-        for seg in transcript.iter().step_by(step).take(5) {
+        for seg in transcript.iter().step_by(step).take(bucket_count) {
             let mins = seg.start_ms / 60_000;
             let secs = (seg.start_ms % 60_000) / 1000;
             let snippet: String = seg.text.trim().chars().take(150).collect();
             if !snippet.is_empty() {
-                lines.push(format!("- `[{mins:02}:{secs:02}]` {snippet}"));
+                if matches!(style, SummaryStyle::Chapters) {
+                    lines.push(format!(
+                        "#### `[{mins:02}:{secs:02}]` {}\n- {snippet}",
+                        seg.speaker_name
+                    ));
+                } else {
+                    lines.push(format!("- `[{mins:02}:{secs:02}]` {snippet}"));
+                }
             }
         }
         if lines.is_empty() {
             String::new()
         } else {
-            format!("\n\n### Timeline Highlights\n{}", lines.join("\n"))
+            let heading = if matches!(style, SummaryStyle::Chapters) {
+                h_chapters
+            } else {
+                h_timeline
+            };
+            format!("\n\n### {heading}\n{}", lines.join("\n"))
         }
     } else {
         String::new()
-    };
-
-    let actions: Vec<String> = candidates
-        .iter()
-        .filter(|c| c.3)
-        .take(6)
-        .map(|c| format!("- [ ] {}", c.1))
-        .collect();
-    let actions_md = if actions.is_empty() {
-        "- Review key takeaways above and capture any follow-up steps.".to_string()
-    } else {
-        actions.join("\n")
     };
 
     let mut top_words: Vec<(String, usize)> = freq.into_iter().collect();
@@ -1189,25 +1997,51 @@ pub fn generate_extractive_summary(
         .take(6)
         .map(|(w, c)| format!("`{w}` ({c})"))
         .collect();
+    let topic_str = if topics.is_empty() {
+        if use_bn_headers {
+            "সাধারণ আলোচনা".to_string()
+        } else {
+            "General conversation".to_string()
+        }
+    } else {
+        topics.join(", ")
+    };
+
+    let overview_body = if use_bn_headers {
+        format!(
+            "**{} টি সেগমেন্টে** মোট **{word_count} টি শব্দ** (`{dur_mins:02}:{dur_secs:02}`)। মূল বিষয়: {topic_str}।",
+            transcript.len()
+        )
+    } else {
+        format!(
+            "Captured **{word_count} words** across **{} segments** (`{dur_mins:02}:{dur_secs:02}`). Key topics: {topic_str}.",
+            transcript.len()
+        )
+    };
 
     let notes_section = if user_notes.trim().is_empty() {
         String::new()
     } else {
-        format!("\n\n### Your Notes\n{}", user_notes.trim())
+        format!("\n\n### {h_notes}\n{}", user_notes.trim())
     };
     let notice_line = fallback_notice
         .map(|n| format!("\n\n> **Offline Summarizer Note:** {n}\n> Download a Local GGUF model or configure Ollama / BYOK in **Settings -> AI Engines** for full AI synthesis."))
         .unwrap_or_default();
 
-    format!(
-        "## Overview: {title}\n\nCaptured **{word_count} words** across **{} segments** (`{dur_mins:02}:{dur_secs:02}`). Key topics: {}.\n\n### Key Takeaways\n{takeaways}{timeline_md}\n\n### Decisions & Action Items\n{actions_md}{notes_section}{notice_line}",
-        transcript.len(),
-        if topics.is_empty() {
-            "General conversation".to_string()
-        } else {
-            topics.join(", ")
-        }
-    )
+    match style {
+        SummaryStyle::Balanced => format!(
+            "## {h_overview}: {title}\n\n{overview_body}\n\n### {h_decisions}\n{decisions_md}\n\n### {h_discussion}\n{discussed_md}{timeline_md}\n\n### {h_actions}\n{actions_md}{notes_section}{notice_line}"
+        ),
+        SummaryStyle::Chapters => format!(
+            "## {h_overview}: {title}\n\n{overview_body}{timeline_md}\n\n### {h_decisions}\n{decisions_md}\n\n### {h_discussion}\n{discussed_md}\n\n### {h_actions}\n{actions_md}{notes_section}{notice_line}"
+        ),
+        SummaryStyle::ActionFocused => format!(
+            "## {h_overview}: {title}\n\n{overview_body}\n\n### {h_actions}\n{actions_md}\n\n### {h_decisions}\n{decisions_md}\n\n### {h_discussion}\n{discussed_md}{notes_section}{notice_line}"
+        ),
+        SummaryStyle::Concise => format!(
+            "## {h_overview}: {title}\n\n{overview_body}\n\n### {h_decisions}\n{decisions_md}\n\n### {h_discussion}\n{discussed_md}\n\n### {h_actions}\n{actions_md}{notes_section}{notice_line}"
+        ),
+    }
 }
 
 /// Discover locally installed models exposed by Ollama (`GET /api/tags`).
@@ -1217,12 +2051,9 @@ pub async fn discover_ollama_models(endpoint: &str) -> Result<Vec<String>> {
     } else {
         endpoint.trim().trim_end_matches('/')
     };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .build()
-        .map_err(|e| LocalFlowError::Network(e.to_string()))?;
-    let resp = client
+    let resp = HTTP_CLIENT
         .get(format!("{base}/api/tags"))
+        .timeout(Duration::from_secs(4))
         .send()
         .await
         .map_err(|e| {
@@ -1251,33 +2082,45 @@ pub async fn discover_ollama_models(endpoint: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Low-level multi-provider LLM invocation (Local GGUF/llama.cpp, Ollama, OpenAI/Groq/OpenRouter, Gemini, Anthropic).
+/// Low-level multi-provider LLM invocation defaulting to `max_tokens = 1024`.
 pub async fn run_llm_prompt(
     provider: &LlmProviderConfig,
     system_prompt: &str,
     user_prompt: &str,
 ) -> Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| LocalFlowError::Network(e.to_string()))?;
+    run_llm_prompt_with_max_tokens(provider, system_prompt, user_prompt, 1024).await
+}
+
+/// Low-level multi-provider LLM invocation with explicit `max_tokens` budget
+/// (e.g. `1024` for dictation/polish, `4096` for meeting summarization).
+pub async fn run_llm_prompt_with_max_tokens(
+    provider: &LlmProviderConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+) -> Result<String> {
+    let clamped_tokens = max_tokens.clamp(64, 8192);
     match provider {
         LlmProviderConfig::DeterministicOnly => Ok(user_prompt.to_string()),
         LlmProviderConfig::LocalLlamaCpp { model_id } => {
-            run_local_llama_cpp(model_id, system_prompt, user_prompt).await
+            run_local_llama_cpp(model_id, system_prompt, user_prompt, clamped_tokens).await
         }
         LlmProviderConfig::LocalOllama { endpoint, model } => {
             let url = format!("{}/api/chat", endpoint.trim_end_matches('/'));
             let body = serde_json::json!({
                 "model": model,
                 "stream": false,
+                "options": {
+                    "num_predict": clamped_tokens
+                },
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
                 ]
             });
-            let resp = client
+            let resp = HTTP_CLIENT
                 .post(&url)
+                .timeout(Duration::from_secs(120))
                 .json(&body)
                 .send()
                 .await
@@ -1292,10 +2135,8 @@ pub async fn run_llm_prompt(
                 .json()
                 .await
                 .map_err(|e| LocalFlowError::Llm(e.to_string()))?;
-            Ok(json["message"]["content"]
-                .as_str()
-                .unwrap_or("")
-                .to_string())
+            let content = json["message"]["content"].as_str().unwrap_or("");
+            Ok(strip_think_blocks(content))
         }
         LlmProviderConfig::ByokOpenAiCompatible {
             provider_name,
@@ -1312,13 +2153,15 @@ pub async fn run_llm_prompt(
             let body = serde_json::json!({
                 "model": model,
                 "temperature": 0.2,
+                "max_tokens": clamped_tokens,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
                 ]
             });
-            let resp = client
+            let resp = HTTP_CLIENT
                 .post(&url)
+                .timeout(Duration::from_secs(120))
                 .bearer_auth(api_key.trim())
                 .json(&body)
                 .send()
@@ -1337,10 +2180,10 @@ pub async fn run_llm_prompt(
                 .json()
                 .await
                 .map_err(|e| LocalFlowError::Llm(e.to_string()))?;
-            Ok(json["choices"][0]["message"]["content"]
+            let content = json["choices"][0]["message"]["content"]
                 .as_str()
-                .unwrap_or("")
-                .to_string())
+                .unwrap_or("");
+            Ok(strip_think_blocks(content))
         }
         LlmProviderConfig::ByokGemini { model, api_key } => {
             if api_key.trim().is_empty() {
@@ -1351,10 +2194,12 @@ pub async fn run_llm_prompt(
             );
             let body = serde_json::json!({
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"parts": [{"text": user_prompt}]}]
+                "contents": [{"parts": [{"text": user_prompt}]}],
+                "generationConfig": {"maxOutputTokens": clamped_tokens}
             });
-            let resp = client
+            let resp = HTTP_CLIENT
                 .post(&url)
+                .timeout(Duration::from_secs(120))
                 .header("x-goog-api-key", api_key.trim())
                 .json(&body)
                 .send()
@@ -1373,10 +2218,10 @@ pub async fn run_llm_prompt(
                 .json()
                 .await
                 .map_err(|e| LocalFlowError::Llm(e.to_string()))?;
-            Ok(json["candidates"][0]["content"]["parts"][0]["text"]
+            let content = json["candidates"][0]["content"]["parts"][0]["text"]
                 .as_str()
-                .unwrap_or("")
-                .to_string())
+                .unwrap_or("");
+            Ok(strip_think_blocks(content))
         }
         LlmProviderConfig::ByokAnthropic { model, api_key } => {
             if api_key.trim().is_empty() {
@@ -1384,12 +2229,13 @@ pub async fn run_llm_prompt(
             }
             let body = serde_json::json!({
                 "model": model,
-                "max_tokens": 1024,
+                "max_tokens": clamped_tokens,
                 "system": system_prompt,
                 "messages": [{"role": "user", "content": user_prompt}]
             });
-            let resp = client
+            let resp = HTTP_CLIENT
                 .post("https://api.anthropic.com/v1/messages")
+                .timeout(Duration::from_secs(120))
                 .header("x-api-key", api_key.trim())
                 .header("anthropic-version", "2023-06-01")
                 .json(&body)
@@ -1409,10 +2255,8 @@ pub async fn run_llm_prompt(
                 .json()
                 .await
                 .map_err(|e| LocalFlowError::Llm(e.to_string()))?;
-            Ok(json["content"][0]["text"]
-                .as_str()
-                .unwrap_or("")
-                .to_string())
+            let content = json["content"][0]["text"].as_str().unwrap_or("");
+            Ok(strip_think_blocks(content))
         }
     }
 }
@@ -1442,7 +2286,7 @@ fn optimal_llm_threads() -> usize {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    cores.saturating_sub(1).clamp(4, 10)
+    cores.saturating_sub(1).clamp(1, 10)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1458,6 +2302,7 @@ struct WarmLlamaServer {
     model_path: PathBuf,
     port: u16,
     child: std::process::Child,
+    last_used: std::time::Instant,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1475,6 +2320,46 @@ static WARM_LLAMA_SERVER: tokio::sync::OnceCell<tokio::sync::Mutex<Option<WarmLl
 #[cfg(not(target_os = "android"))]
 static WARM_EMBED_SERVER: tokio::sync::OnceCell<tokio::sync::Mutex<Option<WarmLlamaServer>>> =
     tokio::sync::OnceCell::const_new();
+
+/// Cleanly terminate both warm `llama-server` and embedding server child processes (call on app exit).
+pub async fn shutdown_warm_llama_servers() {
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Some(mutex) = WARM_LLAMA_SERVER.get() {
+            let mut guard = mutex.lock().await;
+            *guard = None;
+        }
+        if let Some(mutex) = WARM_EMBED_SERVER.get() {
+            let mut guard = mutex.lock().await;
+            *guard = None;
+        }
+    }
+}
+
+/// Unload any warm `llama-server` / embedding server that has been idle for at least `max_idle_secs`.
+pub async fn unload_idle_llama_servers(max_idle_secs: u64) {
+    #[cfg(not(target_os = "android"))]
+    {
+        let max_idle = Duration::from_secs(max_idle_secs);
+        for slot in [&WARM_LLAMA_SERVER, &WARM_EMBED_SERVER] {
+            if let Some(mutex) = slot.get() {
+                let mut guard = mutex.lock().await;
+                let should_drop = match guard.as_mut() {
+                    Some(srv) => {
+                        !matches!(srv.child.try_wait(), Ok(None))
+                            || srv.last_used.elapsed() >= max_idle
+                    }
+                    None => false,
+                };
+                if should_drop {
+                    *guard = None;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "android")]
+    let _ = max_idle_secs;
+}
 
 /// Locate downloaded offline `multilingual-e5-small` embedding GGUF model if present.
 pub fn resolve_embedding_model_path(models_dir: &Path) -> Option<PathBuf> {
@@ -1524,13 +2409,10 @@ pub async fn compute_embedding(models_dir: &Path, text: &str, is_query: bool) ->
         } else {
             format!("passage: {}", text.trim())
         };
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| LocalFlowError::Network(e.to_string()))?;
         let url = format!("http://127.0.0.1:{port}/v1/embeddings");
-        let resp = client
+        let resp = HTTP_CLIENT
             .post(&url)
+            .timeout(Duration::from_secs(30))
             .json(&serde_json::json!({ "input": prefixed }))
             .send()
             .await
@@ -1558,7 +2440,28 @@ pub async fn compute_embedding(models_dir: &Path, text: &str, is_query: bool) ->
                 *v /= norm;
             }
         }
+        touch_warm_embed_server().await;
         Ok(vec)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn touch_warm_llama_server() {
+    if let Some(mutex) = WARM_LLAMA_SERVER.get() {
+        let mut guard = mutex.lock().await;
+        if let Some(srv) = guard.as_mut() {
+            srv.last_used = std::time::Instant::now();
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn touch_warm_embed_server() {
+    if let Some(mutex) = WARM_EMBED_SERVER.get() {
+        let mut guard = mutex.lock().await;
+        if let Some(srv) = guard.as_mut() {
+            srv.last_used = std::time::Instant::now();
+        }
     }
 }
 
@@ -1575,6 +2478,7 @@ async fn ensure_warm_embed_server(
     if let Some(existing) = guard.as_mut() {
         let alive = matches!(existing.child.try_wait(), Ok(None));
         if alive && existing.model_path == model_path {
+            existing.last_used = std::time::Instant::now();
             return Ok(existing.port);
         }
     }
@@ -1624,21 +2528,23 @@ async fn ensure_warm_embed_server(
         .spawn()
         .map_err(|e| format!("failed to spawn embed llama-server: {e}"))?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
     let health_url = format!("http://127.0.0.1:{port}/health");
     for _ in 0..160 {
         if let Ok(Some(st)) = child.try_wait() {
             return Err(format!("embed llama-server exited early with {st}"));
         }
-        if let Ok(resp) = client.get(&health_url).send().await {
+        if let Ok(resp) = HTTP_CLIENT
+            .get(&health_url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 *guard = Some(WarmLlamaServer {
                     model_path: model_path.to_path_buf(),
                     port,
                     child,
+                    last_used: std::time::Instant::now(),
                 });
                 return Ok(port);
             }
@@ -1681,6 +2587,7 @@ async fn ensure_warm_llama_server(
     if let Some(existing) = guard.as_mut() {
         let alive = matches!(existing.child.try_wait(), Ok(None));
         if alive && existing.model_path == model_path {
+            existing.last_used = std::time::Instant::now();
             return Ok(existing.port);
         }
     }
@@ -1727,22 +2634,24 @@ async fn ensure_warm_llama_server(
         .spawn()
         .map_err(|e| format!("failed to spawn llama-server: {e}"))?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
     let health_url = format!("http://127.0.0.1:{port}/health");
 
     for _ in 0..200 {
         if let Ok(Some(st)) = child.try_wait() {
             return Err(format!("llama-server exited early with {st}"));
         }
-        if let Ok(resp) = client.get(&health_url).send().await {
+        if let Ok(resp) = HTTP_CLIENT
+            .get(&health_url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 *guard = Some(WarmLlamaServer {
                     model_path: model_path.to_path_buf(),
                     port,
                     child,
+                    last_used: std::time::Instant::now(),
                 });
                 return Ok(port);
             }
@@ -1756,24 +2665,17 @@ async fn ensure_warm_llama_server(
 }
 
 #[cfg(not(target_os = "android"))]
-async fn run_via_warm_llama_server(
-    port: u16,
+fn format_system_prompt_for_model(
     model_id: &str,
     model_path: &Path,
     system_prompt: &str,
-    user_prompt: &str,
-) -> std::result::Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
-
+) -> String {
     let is_qwen3 = model_id.to_ascii_lowercase().contains("qwen3")
         || model_path
             .to_string_lossy()
             .to_ascii_lowercase()
             .contains("qwen3");
-    let sys_content = if is_qwen3 {
+    if is_qwen3 {
         if system_prompt.trim().is_empty() {
             "/no_think".to_string()
         } else {
@@ -1781,7 +2683,19 @@ async fn run_via_warm_llama_server(
         }
     } else {
         system_prompt.trim().to_string()
-    };
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn run_via_warm_llama_server(
+    port: u16,
+    model_id: &str,
+    model_path: &Path,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+) -> std::result::Result<String, String> {
+    let sys_content = format_system_prompt_for_model(model_id, model_path, system_prompt);
 
     let mut messages = Vec::new();
     if !sys_content.is_empty() {
@@ -1792,17 +2706,24 @@ async fn run_via_warm_llama_server(
     let payload = serde_json::json!({
         "messages": messages,
         "temperature": 0.25,
-        "max_tokens": 1024,
+        "max_tokens": max_tokens,
         "stream": false
     });
 
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-    let resp = client
+    let resp = HTTP_CLIENT
         .post(&url)
+        .timeout(Duration::from_secs(if max_tokens > 1024 {
+            180
+        } else {
+            90
+        }))
         .json(&payload)
         .send()
         .await
         .map_err(|e| format!("llama-server request failed: {e}"))?;
+
+    touch_warm_llama_server().await;
 
     if !resp.status().is_success() {
         let code = resp.status();
@@ -1824,14 +2745,25 @@ async fn run_via_warm_llama_server(
     Ok(cleaned)
 }
 
+#[cfg(not(target_os = "android"))]
+struct TempFileGuard(PathBuf);
+
+#[cfg(not(target_os = "android"))]
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 async fn run_local_llama_cpp(
     model_id: &str,
     system_prompt: &str,
     user_prompt: &str,
+    max_tokens: u32,
 ) -> Result<String> {
     #[cfg(target_os = "android")]
     {
-        let _ = (model_id, system_prompt, user_prompt);
+        let _ = (model_id, system_prompt, user_prompt, max_tokens);
         return Err(LocalFlowError::Llm(
             "Local GGUF llama-cli execution on Android requires desktop PC, Ollama, or BYOK cloud API.".into(),
         ));
@@ -1865,6 +2797,7 @@ async fn run_local_llama_cpp(
                     &model_path,
                     system_prompt,
                     user_prompt,
+                    max_tokens,
                 )
                 .await
                 {
@@ -1880,14 +2813,17 @@ async fn run_local_llama_cpp(
 
         let tmp_prompt =
             std::env::temp_dir().join(format!("local_flow_prompt_{}.txt", uuid::Uuid::new_v4()));
+        let _tmp_guard = TempFileGuard(tmp_prompt.clone());
         tokio::fs::write(&tmp_prompt, user_prompt)
             .await
             .map_err(|e| LocalFlowError::Llm(e.to_string()))?;
 
-        let sys_arg = system_prompt.trim().to_string();
+        // Pass `/no_think` on cold llama-cli fallback for Qwen3 models too.
+        let sys_arg = format_system_prompt_for_model(model_id, &model_path, system_prompt);
         let prompt_file_arg = tmp_prompt.clone();
         let model_arg = model_path.clone();
         let threads = optimal_llm_threads().to_string();
+        let max_tok_str = max_tokens.to_string();
 
         let output = tokio::task::spawn_blocking(move || {
             let mut cmd = std::process::Command::new(&bin);
@@ -1899,7 +2835,7 @@ async fn run_local_llama_cpp(
                 "--simple-io",
                 "--no-display-prompt",
                 "-n",
-                "1024",
+                &max_tok_str,
                 "-t",
                 &threads,
                 "--temp",
@@ -1923,7 +2859,7 @@ async fn run_local_llama_cpp(
         .map_err(|e| LocalFlowError::Llm(e.to_string()))?
         .map_err(|e| LocalFlowError::Llm(format!("Failed to launch llama-cli: {e}")))?;
 
-        let _ = tokio::fs::remove_file(&tmp_prompt).await;
+        drop(_tmp_guard);
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -2069,10 +3005,6 @@ async fn resolve_or_bootstrap_llama_bins(models_dir: &Path) -> Option<LlamaRunti
     }
 
     tokio::fs::create_dir_all(&bin_dir).await.ok()?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .ok()?;
 
     #[cfg(target_os = "windows")]
     {
@@ -2081,7 +3013,12 @@ async fn resolve_or_bootstrap_llama_bins(models_dir: &Path) -> Option<LlamaRunti
         } else {
             "https://github.com/ggml-org/llama.cpp/releases/download/b13265/llama-b13265-bin-win-cpu-x64.zip"
         };
-        if let Ok(resp) = client.get(url).send().await {
+        if let Ok(resp) = HTTP_CLIENT
+            .get(url)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 if let Ok(bytes) = resp.bytes().await {
                     let bin_dir_clone = bin_dir.clone();
@@ -2125,20 +3062,37 @@ async fn resolve_or_bootstrap_llama_bins(models_dir: &Path) -> Option<LlamaRunti
         } else {
             "https://github.com/ggml-org/llama.cpp/releases/download/b13265/llama-b13265-bin-ubuntu-x64.tar.gz"
         };
-        if let Ok(resp) = client.get(url).send().await {
+        if let Ok(resp) = HTTP_CLIENT
+            .get(url)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 if let Ok(bytes) = resp.bytes().await {
                     let tgz = std::env::temp_dir()
                         .join(format!("llama_bin_{}.tar.gz", uuid::Uuid::new_v4()));
+                    let _tgz_guard = TempFileGuard(tgz.clone());
                     if tokio::fs::write(&tgz, &bytes).await.is_ok() {
-                        let _ = std::process::Command::new("tar")
+                        match tokio::process::Command::new("tar")
                             .args(["-xzf"])
                             .arg(&tgz)
                             .args(["-C"])
                             .arg(&bin_dir)
                             .arg("--strip-components=1")
-                            .status();
-                        let _ = tokio::fs::remove_file(&tgz).await;
+                            .status()
+                            .await
+                        {
+                            Ok(status) if status.success() => {}
+                            Ok(status) => {
+                                tracing::warn!(
+                                    "Failed to extract llama.cpp tarball (exit status {status})"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!("Failed to spawn tar to extract llama.cpp: {err}");
+                            }
+                        }
                     }
                 }
             }
@@ -2199,6 +3153,9 @@ mod tests {
             created_at: Utc::now(),
             modified_at: Utc::now(),
             is_deleted: false,
+            case_sensitive: false,
+            whole_word: true,
+            category: None,
         }];
         let (txt, ids, count) = apply_dictionary_and_snippets("um hello whispr", &dict, None);
         assert_eq!(ids, vec!["1"]);
@@ -2244,16 +3201,24 @@ mod tests {
         ];
         let summary = generate_extractive_summary("Rust Audio Talk", &segs, "Check latency", None);
         assert!(summary.contains("## Overview: Rust Audio Talk"));
-        assert!(summary.contains("### Key Takeaways"));
-        assert!(summary.contains("### Decisions & Action Items"));
+        assert!(summary.contains("### Decisions Made"));
+        assert!(summary.contains("### Discussion & Ideas"));
+        assert!(summary.contains("### Next Steps / Action Items"));
         assert!(summary.contains("latency"));
         assert!(summary.contains("Check latency"));
+        let structured = parse_structured_summary(&summary);
+        assert!(structured.decisions_md.contains("decided to rewrite"));
     }
 
     #[test]
     fn bengali_punctuation_style_and_utf8_chunking_work() {
         let p = apply_spoken_punctuation("আজকে মিটিং আছে দাঁড়ি পরের পয়েন্ট কমা ঠিক আছে প্রশ্নবোধক");
         assert_eq!(p, "আজকে মিটিং আছে। পরের পয়েন্ট, ঠিক আছে?");
+        // Must NOT corrupt Bengali words that merely start with দাঁড়ি
+        assert_eq!(
+            apply_spoken_punctuation("আমরা এখানে দাঁড়িয়ে আছি"),
+            bangla::normalize_nfc_and_nukta("আমরা এখানে দাঁড়িয়ে আছি")
+        );
         assert_eq!(
             apply_flow_style("আজকে কাজ শেষ।", FlowStyle::Formal),
             "আজকে কাজ শেষ।"
@@ -2284,7 +3249,10 @@ mod tests {
             },
         ];
         let chunks = chunk_formatted_transcript(&bn_segs, 60);
-        assert_eq!(chunks.len(), 2);
+        assert!(chunks.len() >= 2);
+        let joined = chunks.join(" ");
+        assert!(joined.contains("টেস্ট চেক করতে হবে।"));
+        assert!(joined.contains("আর্কিটেকচার ধাপে ধাপে বুঝবো।"));
         let summary = generate_extractive_summary("বাংলা মিটিং", &bn_segs, "", None);
         assert!(summary.contains("- [ ]"));
         assert!(summary.contains("প্রজেক্ট"));
@@ -2494,6 +3462,8 @@ mod tests {
             due_at: Some(due),
             remind_at: Some(due),
             fired_at: None,
+            assignee_contact_id: None,
+            priority: None,
         }];
         let ics = generate_meeting_ics("Weekly Sync", "meet-7", &todos, now);
         assert!(ics.contains("BEGIN:VCALENDAR"));
@@ -2504,6 +3474,319 @@ mod tests {
         assert!(ics.contains("TRIGGER:-PT0M"));
         assert!(ics.contains("END:VTODO"));
         assert!(ics.contains("END:VCALENDAR"));
+    }
+
+    fn make_entry(
+        id: &str,
+        phrase: &str,
+        replacement: Option<&str>,
+        is_snippet: bool,
+    ) -> DictionaryEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "phrase": phrase,
+            "replacement": replacement,
+            "replacement_html": null,
+            "is_snippet": is_snippet,
+            "is_starred": false,
+            "manual_entry": true,
+            "source": "manual",
+            "frequency_used": 0,
+            "last_used": null,
+            "created_at": Utc::now().to_rfc3339(),
+            "modified_at": Utc::now().to_rfc3339(),
+            "is_deleted": false
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn mixed_bengali_banglish_examples_survive_full_pipeline_intact() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = ActiveWindowContext::default();
+        let styles = HashMap::new();
+        let ex1 = "এই গেমটা তো পুরা AI দিয়ে তৈরি বস্তু মনে হয়, হ্যাঁ?";
+        let out1 = rt.block_on(process_dictation(
+            ex1,
+            CleanupLevel::Medium,
+            true,
+            &[],
+            &styles,
+            &ctx,
+            false,
+            &LlmProviderConfig::DeterministicOnly,
+        ));
+        assert_eq!(out1.formatted_text, bangla::normalize_nfc_and_nukta(ex1));
+        assert!(is_predominantly_bengali(&out1.formatted_text));
+
+        let ex2 = "ফ্রি কোর্সের অ্যানিমেশন রেখে 50,000-40,000 টাকার উল্লেখ বাদ যাবে।";
+        let out2 = rt.block_on(process_dictation(
+            ex2,
+            CleanupLevel::Medium,
+            true,
+            &[],
+            &styles,
+            &ctx,
+            false,
+            &LlmProviderConfig::DeterministicOnly,
+        ));
+        assert_eq!(out2.formatted_text, bangla::normalize_nfc_and_nukta(ex2));
+        assert!(out2.formatted_text.contains("50,000-40,000"));
+    }
+
+    #[test]
+    fn backtrack_replaces_last_clause_and_handles_bangla_cues_and_repeats() {
+        // Replaces ONLY last clause, keeping earlier sentences/clauses!
+        assert_eq!(
+            apply_backtrack("We should ship Monday. Meet at 2, scratch that, meet at 4"),
+            "We should ship Monday. meet at 4"
+        );
+        assert_eq!(
+            apply_backtrack("Hi John, tomorrow at 3, never mind, Friday at 2"),
+            "Hi John, Friday at 2"
+        );
+        // End-of-text backtrack
+        assert_eq!(
+            apply_backtrack("First item. Call Bob at 5, scratch that."),
+            "First item."
+        );
+        assert_eq!(apply_backtrack("Let's meet at two, scratch that"), "");
+        // Repeated backtracks
+        assert_eq!(
+            apply_backtrack("meet at 2, scratch that, meet at 3, never mind, meet at 4"),
+            "meet at 4"
+        );
+        // Bengali backtrack cues
+        assert_eq!(
+            apply_backtrack("মিটিং শুরু হবে। কাল যাব, ভুল বললাম, পরশু যাব।"),
+            "মিটিং শুরু হবে। পরশু যাব।"
+        );
+        assert_eq!(
+            apply_backtrack("পিজ্জা অর্ডার করো, বাদ দাও, বার্গার অর্ডার করো"),
+            "বার্গার অর্ডার করো"
+        );
+        assert_eq!(
+            apply_backtrack("দশটায় আসবো আসলে বলতে চেয়েছিলাম এগারোটায় আসবো"),
+            bangla::normalize_nfc_and_nukta("এগারোটায় আসবো")
+        );
+        assert_eq!(apply_backtrack("দাম ৫০০ টাকা না না মানে ৪০০ টাকা"), "৪০০ টাকা");
+        assert_eq!(
+            apply_backtrack("বাজেট বাড়াও, থাক, আগেরটাই ঠিক আছে"),
+            "আগেরটাই ঠিক আছে"
+        );
+        assert_eq!(apply_backtrack("কালকে পাঠাব সরি পরশু পাঠাব"), "পরশু পাঠাব");
+        // False-positive safety (word boundaries + imperative থাক)
+        assert_eq!(apply_backtrack("আপনারা সবাই ভালো থাকবেন"), "আপনারা সবাই ভালো থাকবেন");
+        assert_eq!(apply_backtrack("সরিষা তেল লাগবে"), "সরিষা তেল লাগবে");
+        assert_eq!(apply_backtrack("সবাই ভালো থাক"), "সবাই ভালো থাক");
+    }
+
+    #[test]
+    fn dictionary_longest_match_non_chaining_dollar_literal_and_bangla_boundaries() {
+        let entries = vec![
+            make_entry("1", "new york", Some("New York City"), false),
+            make_entry("2", "new york times", Some("NYT"), false),
+            make_entry("3", "sig", Some("Best regards, Local Flow"), true),
+            make_entry("4", "flow", Some("FLOW_MODIFIED"), false),
+            make_entry("5", "price", Some("$100"), false),
+            make_entry("6", "দিবা", Some("দীপা"), false),
+            make_entry("7", "whispr", Some("Local Flow"), false),
+            make_entry("8", "keep", None, false),
+        ];
+
+        // Longest match wins ("new york times" before "new york"), snippet output NOT chained into "flow",
+        // literal "$100" NOT regex-expanded, দিবা NOT matched inside দিবাকর, possessive 's works,
+        // occurrence count counts actual replacements (not entries, not no-op "keep")!
+        let (out, ids, count) = apply_dictionary_and_snippets(
+            "read new york times and sig; price price; দিবাকর এবং দিবা; whispr's app; keep",
+            &entries,
+            None,
+        );
+        assert!(out.contains("NYT"));
+        assert!(!out.contains("New York City times"));
+        assert!(out.contains("Best regards, Local Flow"));
+        assert!(!out.contains("FLOW_MODIFIED"));
+        assert!(out.contains("$100 $100"));
+        assert!(out.contains("দিবাকর এবং দীপা"));
+        assert!(out.contains("Local Flow's app"));
+        assert!(!ids.contains(&"8".to_string())); // no-op not counted
+        assert_eq!(count, 6); // 1 NYT + 1 sig + 2 price + 1 দিবা + 1 whispr
+
+        // Snippet placeholder locking protects snippets from LLM pass
+        let (masked, _, _, slots) =
+            apply_dictionary_and_snippets_with_placeholders("please add sig", &entries, None);
+        assert_eq!(slots.len(), 1);
+        assert!(masked.contains(&slots[0].0));
+        assert!(!masked.contains("Best regards"));
+    }
+
+    #[test]
+    fn flow_styles_prevent_dari_bang_and_preserve_i_acronyms_and_protected_terms() {
+        // Never emit `।!` or `.!`
+        assert_eq!(
+            apply_flow_style("আজকে কাজ শেষ।", FlowStyle::Excited),
+            "আজকে কাজ শেষ!"
+        );
+        assert_eq!(
+            apply_flow_style("Great job.", FlowStyle::Excited),
+            "Great job!"
+        );
+        assert!(!apply_flow_style("হ্যালো বন্ধু।", FlowStyle::Excited).contains("।!"));
+
+        // Casual strips trailing `।` and `.`
+        assert_eq!(
+            apply_flow_style("আজকে কাজ শেষ।", FlowStyle::Casual),
+            "আজকে কাজ শেষ"
+        );
+        assert_eq!(
+            apply_flow_style("All good today.", FlowStyle::Casual),
+            "All good today"
+        );
+
+        // VeryCasual preserves "I", "I'm", acronyms (AI, API, PDF), and protected dictionary terms!
+        let protected = vec!["Local Flow".to_string(), "GitHub".to_string()];
+        assert_eq!(
+            apply_flow_style_with_protected(
+                "I'm building AI and API tools for PDF in Local Flow on GitHub.",
+                FlowStyle::VeryCasual,
+                &protected
+            ),
+            "I'm building AI and API tools for PDF in Local Flow on GitHub"
+        );
+        assert_eq!(
+            apply_flow_style("আজকে কাজ শেষ।", FlowStyle::VeryCasual),
+            "আজকে কাজ শেষ"
+        );
+    }
+
+    #[test]
+    fn deadline_parser_fixes_sokal_bikal_rat_invalid_hours_and_bn_weekdays() {
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc); // Thursday
+
+        // "আজ সকাল ১০টায় মিটিং আছে" MUST be today (Dec 17 10:00), NOT tomorrow!
+        let (_, d_sokal) = parse_action_item_with_due("- [ ] আজ সকাল ১০টায় মিটিং আছে", base);
+        assert_eq!(d_sokal.unwrap().to_rfc3339(), "2026-12-17T10:00:00+00:00");
+
+        // "বিকাল ৫টায়" without আজ/কাল MUST NOT falsely match "কাল" -> None!
+        let (_, d_bikal_only) = parse_action_item_with_due("- [ ] বিকাল ৫টায় রিভিউ", base);
+        assert!(d_bikal_only.is_none());
+
+        // রাত ১২টা → 00:00, রাত ১টা → 01:00, রাত ৪টা → 04:00, রাত ৯টা → 21:00
+        let (_, d_rat12) = parse_action_item_with_due("- [ ] আজ রাত ১২টায় ডিপ্লয়", base);
+        assert_eq!(d_rat12.unwrap().to_rfc3339(), "2026-12-17T00:00:00+00:00");
+        let (_, d_rat1) = parse_action_item_with_due("- [ ] কাল রাত ১টায় ব্যাকআপ", base);
+        assert_eq!(d_rat1.unwrap().to_rfc3339(), "2026-12-18T01:00:00+00:00");
+        let (_, d_rat4) = parse_action_item_with_due("- [ ] কাল রাত ৪টায় ক্রন জব", base);
+        assert_eq!(d_rat4.unwrap().to_rfc3339(), "2026-12-18T04:00:00+00:00");
+        let (_, d_rat9) = parse_action_item_with_due("- [ ] আজ রাত ৯টায় কল", base);
+        assert_eq!(d_rat9.unwrap().to_rfc3339(), "2026-12-17T21:00:00+00:00");
+
+        // Invalid hours rejected
+        assert!(extract_time_hint("meeting at 13pm").is_none());
+        assert!(extract_time_hint("meeting at 25pm").is_none());
+        assert!(extract_time_hint("meeting at 0am").is_none());
+        assert!(extract_time_hint("meeting at 24:00").is_none());
+        assert!(extract_time_hint("meeting at 25:30").is_none());
+        assert!(extract_time_hint("রাত ১৩টা").is_none());
+
+        // Bengali weekdays (base is Thursday Dec 17 -> Friday Dec 18, Sunday Dec 20)
+        let (_, d_fri) = parse_action_item_with_due("- [ ] শুক্রবার বিকাল ৩টায় ডেমো", base);
+        assert_eq!(d_fri.unwrap().to_rfc3339(), "2026-12-18T15:00:00+00:00");
+        let (_, d_sun) = parse_action_item_with_due("- [ ] রবিবারে রিপোর্ট পাঠাব", base);
+        assert_eq!(d_sun.unwrap().to_rfc3339(), "2026-12-20T09:00:00+00:00");
+
+        // Local timezone helper executes cleanly
+        let (title_loc, d_loc) = parse_action_item_with_due_local("- [ ] কাল সকাল ১০টায় মিটিং");
+        assert!(title_loc.contains("কাল"));
+        assert!(d_loc.is_some());
+    }
+
+    #[test]
+    fn ratio_detection_glossary_prompt_and_extractive_options_work() {
+        // English text with >=6 Bengali chars must NOT be classified as BnToEn!
+        assert_eq!(
+            resolve_translation_direction(
+                "Please render this বাংলায় string properly inside our React layout.",
+                TranslationDirection::Auto
+            ),
+            TranslationDirection::EnToBn
+        );
+
+        let gp = build_translation_system_prompt_with_glossary(
+            TranslationDirection::BnToEn,
+            FlowStyle::Formal,
+            &[
+                ("লোকাল ফ্লো".into(), "Local Flow".into()),
+                ("Supabase".into(), "".into()),
+            ],
+        );
+        assert!(gp.contains("`লোকাল ফ্লো` -> `Local Flow`"));
+        assert!(gp.contains("Preserve `Supabase` verbatim"));
+
+        // Deterministic transform with rules delegates cleanly
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tr = rt
+            .block_on(run_transform_with_rules(
+                &LlmProviderConfig::DeterministicOnly,
+                "Polish",
+                &["Keep concise".into()],
+                &["Sample one".into()],
+                "um hello world",
+            ))
+            .unwrap();
+        assert_eq!(tr, "Hello world");
+
+        // Extractive summary respects SummaryStyle & SummaryOutputLang
+        let segs = vec![
+            TranscriptSegment {
+                entry_id: "1".into(),
+                speaker_id: "s1".into(),
+                speaker_name: "Alice".into(),
+                speaker_color: "#054d3d".into(),
+                start_ms: 0,
+                end_ms: 15_000,
+                text: "We agreed to ship the release next Monday with full Bengali support.".into(),
+            },
+            TranscriptSegment {
+                entry_id: "2".into(),
+                speaker_id: "s2".into(),
+                speaker_name: "Bob".into(),
+                speaker_color: "#2255aa".into(),
+                start_ms: 16_000,
+                end_ms: 30_000,
+                text: "Maybe we could also explore a mobile widget idea later this quarter.".into(),
+            },
+        ];
+        let chapters_bn = generate_extractive_summary_with_options(
+            "রিলিজ মিটিং",
+            &segs,
+            "",
+            None,
+            SummaryStyle::Chapters,
+            SummaryOutputLang::Bengali,
+        );
+        assert!(chapters_bn.contains("## সারাংশ: রিলিজ মিটিং"));
+        assert!(chapters_bn.contains("### অধ্যায়ভিত্তিক নোট"));
+        assert!(chapters_bn.contains("### চূড়ান্ত সিদ্ধান্ত"));
+        assert!(chapters_bn.contains("### আলোচনা ও ধারণা"));
+
+        let parsed_bn = parse_structured_summary(&chapters_bn);
+        assert!(parsed_bn.decisions_md.contains("agreed to ship"));
+        assert!(parsed_bn.discussed_md.contains("mobile widget idea"));
+
+        let actions_en = generate_extractive_summary_with_options(
+            "Release Sync",
+            &segs,
+            "",
+            None,
+            SummaryStyle::ActionFocused,
+            SummaryOutputLang::English,
+        );
+        let action_pos = actions_en.find("### Next Steps / Action Items").unwrap();
+        let dec_pos = actions_en.find("### Decisions Made").unwrap();
+        assert!(action_pos < dec_pos);
     }
 }
 
@@ -2526,62 +3809,127 @@ fn normalize_bengali_digits(s: &str) -> String {
 }
 
 fn extract_time_hint(text: &str) -> Option<NaiveTime> {
-    let norm = normalize_bengali_digits(text).to_ascii_lowercase();
-    static RE_BN_TIME: OnceLock<Regex> = OnceLock::new();
-    let re_bn = RE_BN_TIME.get_or_init(|| {
+    let norm =
+        normalize_bengali_digits(&bangla::normalize_nfc_and_nukta(text)).to_ascii_lowercase();
+    static RE_BN_TIME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(সকাল|দুপুর|বিকাল|বিকেল|সন্ধ্যা|রাত)\s*(\d{1,2})(?::(\d{2}))?\s*টা").unwrap()
     });
-    if let Some(caps) = re_bn.captures(&norm) {
+    if let Some(caps) = RE_BN_TIME.captures(&norm) {
         let period = &caps[1];
         let mut h: u32 = caps[2].parse().ok()?;
         let m: u32 = caps
             .get(3)
             .and_then(|v| v.as_str().parse().ok())
             .unwrap_or(0);
-        if matches!(period, "বিকাল" | "বিকেল" | "সন্ধ্যা" | "রাত" | "দুপুর")
-            && h >= 1
-            && h < 12
-        {
-            h += 12;
+        if h == 0 || h > 12 || m >= 60 {
+            return None;
         }
-        if let Some(t) = NaiveTime::from_hms_opt(h.min(23), m.min(59), 0) {
-            return Some(t);
-        }
+        h = match period {
+            "সকাল" => {
+                if h == 12 {
+                    0
+                } else {
+                    h
+                }
+            }
+            "রাত" => {
+                if h == 12 {
+                    0
+                } else if (1..=4).contains(&h) {
+                    h
+                } else {
+                    h + 12
+                }
+            }
+            "দুপুর" | "বিকাল" | "বিকেল" | "সন্ধ্যা" => {
+                if h < 12 {
+                    h + 12
+                } else {
+                    12
+                }
+            }
+            _ => h,
+        };
+        return NaiveTime::from_hms_opt(h, m, 0);
     }
 
-    static RE_EN_TIME: OnceLock<Regex> = OnceLock::new();
-    let re_en =
-        RE_EN_TIME.get_or_init(|| Regex::new(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b").unwrap());
-    if let Some(caps) = re_en.captures(&norm) {
+    static RE_EN_TIME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b").unwrap());
+    if let Some(caps) = RE_EN_TIME.captures(&norm) {
         let mut h: u32 = caps[1].parse().ok()?;
         let m: u32 = caps
             .get(2)
             .and_then(|v| v.as_str().parse().ok())
             .unwrap_or(0);
         let ap = &caps[3];
+        if h == 0 || h > 12 || m >= 60 {
+            return None;
+        }
         if ap == "pm" && h < 12 {
             h += 12;
         } else if ap == "am" && h == 12 {
             h = 0;
         }
-        if let Some(t) = NaiveTime::from_hms_opt(h.min(23), m.min(59), 0) {
-            return Some(t);
+        return NaiveTime::from_hms_opt(h, m, 0);
+    }
+
+    // Optional 24-hour HH:MM time (ignore `[MM:SS]` transcript brackets and reject >=24h or >=60m).
+    static RE_24H_TIME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(\d{1,2}):(\d{2})\b").unwrap());
+    for caps in RE_24H_TIME.captures_iter(&norm) {
+        let full = caps.get(0).unwrap();
+        let before = norm[..full.start()].chars().next_back();
+        let after = norm[full.end()..].chars().next();
+        if before == Some('[') && after == Some(']') {
+            continue;
         }
+        let h: u32 = caps[1].parse().ok()?;
+        let m: u32 = caps[2].parse().ok()?;
+        if h >= 24 || m >= 60 {
+            return None;
+        }
+        return NaiveTime::from_hms_opt(h, m, 0);
     }
     None
 }
 
-/// Parse an extracted action item (`- [ ] Task · due: <ISO>` or explicit EN/বাংলা deadline keywords).
+fn naive_in_tz_to_utc<Tz: TimeZone>(
+    tz: &Tz,
+    date: NaiveDate,
+    time: NaiveTime,
+) -> Option<DateTime<Utc>> {
+    let ndt = date.and_time(time);
+    match tz.from_local_datetime(&ndt) {
+        chrono::LocalResult::Single(dt) => Some(dt.with_timezone(&Utc)),
+        chrono::LocalResult::Ambiguous(early, _) => Some(early.with_timezone(&Utc)),
+        chrono::LocalResult::None => {
+            // Shift forward 1 hour across spring-forward DST gaps.
+            tz.from_local_datetime(&(ndt + chrono::Duration::hours(1)))
+                .earliest()
+                .map(|dt| dt.with_timezone(&Utc))
+        }
+    }
+}
+
+/// Parse an extracted action item relative to the machine's `chrono::Local` timezone,
+/// converting any resolved deadline cleanly into UTC.
+pub fn parse_action_item_with_due_local(raw_line: &str) -> (String, Option<DateTime<Utc>>) {
+    parse_action_item_with_due_tz(raw_line, Local::now())
+}
+
+/// Parse an extracted action item (`- [ ] Task · due: <ISO>` or explicit EN/বাংলা deadline keywords)
+/// using the timezone carried by `reference`, returning UTC `DateTime<Utc>`.
 /// Unknown dates strictly return `None` without guessing.
-pub fn parse_action_item_with_due(
+pub fn parse_action_item_with_due_tz<Tz: TimeZone>(
     raw_line: &str,
-    reference: DateTime<Utc>,
+    reference: DateTime<Tz>,
 ) -> (String, Option<DateTime<Utc>>) {
     let stripped = raw_line
         .trim()
         .trim_start_matches("- [ ] ")
         .trim_start_matches("* [ ] ")
         .trim();
+    let norm_stripped = bangla::normalize_nfc_and_nukta(stripped);
 
     if let Some(pos) = stripped.to_ascii_lowercase().find("· due:") {
         let clean_title = stripped[..pos].trim().to_string();
@@ -2592,8 +3940,13 @@ pub fn parse_action_item_with_due(
             .or_else(|| {
                 NaiveDate::parse_from_str(raw_date, "%Y-%m-%d")
                     .ok()
-                    .and_then(|d| d.and_hms_opt(9, 0, 0))
-                    .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+                    .and_then(|d| {
+                        naive_in_tz_to_utc(
+                            &reference.timezone(),
+                            d,
+                            NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+                        )
+                    })
             })
             .or_else(|| {
                 NaiveDateTime::parse_from_str(raw_date, "%Y-%m-%dT%H:%M:%S")
@@ -2605,28 +3958,36 @@ pub fn parse_action_item_with_due(
         }
     }
 
-    let time =
-        extract_time_hint(stripped).unwrap_or_else(|| NaiveTime::from_hms_opt(9, 0, 0).unwrap());
-    let low = stripped.to_ascii_lowercase();
+    let time = extract_time_hint(&norm_stripped)
+        .unwrap_or_else(|| NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+    let low = norm_stripped.to_ascii_lowercase();
     let ref_date = reference.date_naive();
+    let tz = reference.timezone();
 
     // Explicit YYYY-MM-DD in line
-    static RE_ISO_DATE: OnceLock<Regex> = OnceLock::new();
-    let re_iso = RE_ISO_DATE.get_or_init(|| Regex::new(r"\b(20\d{2}-\d{2}-\d{2})\b").unwrap());
-    if let Some(caps) = re_iso.captures(&low) {
+    static RE_ISO_DATE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(20\d{2}-\d{2}-\d{2})\b").unwrap());
+    if let Some(caps) = RE_ISO_DATE.captures(&low) {
         if let Ok(d) = NaiveDate::parse_from_str(&caps[1], "%Y-%m-%d") {
-            let dt = DateTime::<Utc>::from_naive_utc_and_offset(d.and_time(time), Utc);
-            return (stripped.to_string(), Some(dt));
+            return (stripped.to_string(), naive_in_tz_to_utc(&tz, d, time));
         }
     }
 
-    // Relative days (EN + বাংলা)
-    let day_offset = if stripped.contains("পরশু") || low.contains("day after tomorrow") {
+    // Relative days (EN + বাংলা) with true Unicode/Bengali word boundaries so
+    // `"আজ সকাল ১০টা"` and `"বিকাল ৫টা"` NEVER falsely match `"কাল"`!
+    let day_offset = if bangla::contains_unicode_word(&norm_stripped, "পরশু", false)
+        || bangla::contains_unicode_word(&low, "day after tomorrow", false)
+    {
         Some(2)
-    } else if stripped.contains("আগামীকাল") || stripped.contains("কাল") || low.contains("tomorrow")
+    } else if bangla::contains_unicode_word(&norm_stripped, "আগামীকাল", false)
+        || bangla::contains_unicode_word(&norm_stripped, "কালকে", false)
+        || bangla::contains_unicode_word(&norm_stripped, "কাল", false)
+        || bangla::contains_unicode_word(&low, "tomorrow", false)
     {
         Some(1)
-    } else if stripped.contains("আজকে") || stripped.contains("আজ") || low.contains("today")
+    } else if bangla::contains_unicode_word(&norm_stripped, "আজকে", false)
+        || bangla::contains_unicode_word(&norm_stripped, "আজ", false)
+        || bangla::contains_unicode_word(&low, "today", false)
     {
         Some(0)
     } else {
@@ -2634,12 +3995,11 @@ pub fn parse_action_item_with_due(
     };
     if let Some(days) = day_offset {
         let target = ref_date + chrono::Duration::days(days);
-        let dt = DateTime::<Utc>::from_naive_utc_and_offset(target.and_time(time), Utc);
-        return (stripped.to_string(), Some(dt));
+        return (stripped.to_string(), naive_in_tz_to_utc(&tz, target, time));
     }
 
-    // Weekday names (Monday..Sunday)
-    let weekdays = [
+    // Weekday names (English + বাংলা including locative `-ে` forms like `শুক্রবারে`).
+    let en_weekdays = [
         ("monday", Weekday::Mon),
         ("tuesday", Weekday::Tue),
         ("wednesday", Weekday::Wed),
@@ -2648,8 +4008,8 @@ pub fn parse_action_item_with_due(
         ("saturday", Weekday::Sat),
         ("sunday", Weekday::Sun),
     ];
-    for (name, wd) in weekdays {
-        if low.contains(name) {
+    for (name, wd) in en_weekdays {
+        if bangla::contains_unicode_word(&low, name, false) {
             let force_next = low.contains(&format!("next {name}"));
             let cur_num = ref_date.weekday().num_days_from_monday() as i64;
             let tgt_num = wd.num_days_from_monday() as i64;
@@ -2658,12 +4018,46 @@ pub fn parse_action_item_with_due(
                 delta += 7;
             }
             let target = ref_date + chrono::Duration::days(delta);
-            let dt = DateTime::<Utc>::from_naive_utc_and_offset(target.and_time(time), Utc);
-            return (stripped.to_string(), Some(dt));
+            return (stripped.to_string(), naive_in_tz_to_utc(&tz, target, time));
+        }
+    }
+
+    let bn_weekdays = [
+        ("রবিবার", "রবিবারে", Weekday::Sun),
+        ("সোমবার", "সোমবারে", Weekday::Mon),
+        ("মঙ্গলবার", "মঙ্গলবারে", Weekday::Tue),
+        ("বুধবার", "বুধবারে", Weekday::Wed),
+        ("বৃহস্পতিবার", "বৃহস্পতিবারে", Weekday::Thu),
+        ("শুক্রবার", "শুক্রবারে", Weekday::Fri),
+        ("শনিবার", "শনিবারে", Weekday::Sat),
+    ];
+    for (name, locative, wd) in bn_weekdays {
+        if bangla::contains_unicode_word(&norm_stripped, name, false)
+            || bangla::contains_unicode_word(&norm_stripped, locative, false)
+        {
+            let force_next = bangla::contains_unicode_word(&norm_stripped, "আগামী", false)
+                || bangla::contains_unicode_word(&norm_stripped, "সামনের", false);
+            let cur_num = ref_date.weekday().num_days_from_monday() as i64;
+            let tgt_num = wd.num_days_from_monday() as i64;
+            let mut delta = (tgt_num - cur_num).rem_euclid(7);
+            if delta == 0 || force_next {
+                delta += 7;
+            }
+            let target = ref_date + chrono::Duration::days(delta);
+            return (stripped.to_string(), naive_in_tz_to_utc(&tz, target, time));
         }
     }
 
     (stripped.to_string(), None)
+}
+
+/// Deterministic UTC-referenced action item parser (kept for backward compatibility and tests).
+/// Unknown dates strictly return `None` without guessing.
+pub fn parse_action_item_with_due(
+    raw_line: &str,
+    reference: DateTime<Utc>,
+) -> (String, Option<DateTime<Utc>>) {
+    parse_action_item_with_due_tz(raw_line, reference)
 }
 
 fn escape_ics_text(s: &str) -> String {

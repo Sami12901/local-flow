@@ -46,6 +46,10 @@ pub struct ActiveWindowContext {
     pub ide_workspace_files: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Single entry in the `history` table (Dictation & Command Mode activity).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryItem {
@@ -73,6 +77,12 @@ pub struct HistoryItem {
     pub feedback: Option<String>,
     #[serde(default)]
     pub translated_text: Option<String>,
+    #[serde(default)]
+    pub is_flagged: bool,
+    #[serde(default)]
+    pub audio_mime: Option<String>,
+    #[serde(default)]
+    pub audio_expires_at: Option<String>,
 }
 
 /// Entry in `dictionary` table (supports both Vocabulary entries and Snippets).
@@ -91,6 +101,26 @@ pub struct DictionaryEntry {
     pub created_at: DateTime<Utc>,
     pub modified_at: DateTime<Utc>,
     pub is_deleted: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default = "default_true")]
+    pub whole_word: bool,
+    #[serde(default)]
+    pub category: Option<String>,
+}
+
+/// Suggested vocabulary correction learned from user edits or repeated ASR fixes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictionarySuggestion {
+    pub id: String,
+    pub phrase: String,
+    pub suggested_replacement: String,
+    pub occurrences: i32,
+    pub status: String,
+    #[serde(default)]
+    pub source_history_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Scratchpad note stored in `notes` table.
@@ -157,6 +187,80 @@ pub struct MeetingItem {
     pub calendar_event_id: Option<String>,
     pub folder_id: Option<String>,
     pub is_deleted: bool,
+    #[serde(default)]
+    pub decisions_md: Option<String>,
+    #[serde(default)]
+    pub discussed_md: Option<String>,
+    #[serde(default)]
+    pub summary_language: Option<String>,
+    #[serde(default)]
+    pub import_source: Option<String>,
+    #[serde(default)]
+    pub has_audio_blob: bool,
+}
+
+/// Contact / person tracked across meetings and action item assignments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactItem {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub notes: String,
+    pub created_at: DateTime<Utc>,
+    pub modified_at: DateTime<Utc>,
+}
+
+/// Link recording when a contact is mentioned or participates in a meeting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeetingMention {
+    pub id: String,
+    pub meeting_id: String,
+    pub contact_id: String,
+    #[serde(default)]
+    pub context_snippet: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Reusable Ask Anything prompt skill template (built-in or user-defined).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskSkill {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub prompt_template: String,
+    #[serde(default)]
+    pub output_language: Option<String>,
+    #[serde(default)]
+    pub is_builtin: bool,
+    #[serde(default)]
+    pub sort_order: i32,
+    pub created_at: DateTime<Utc>,
+    pub modified_at: DateTime<Utc>,
+}
+
+/// Validation error returned when verifying a global shortcut string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "code", content = "message", rename_all = "snake_case")]
+pub enum ShortcutValidationError {
+    #[error("shortcut cannot be empty")]
+    Empty,
+    #[error("shortcut allows at most {0} keys")]
+    TooManyKeys(usize),
+    #[error("standalone key '{0}' is not allowed as a global shortcut")]
+    StandaloneKeyNotAllowed(String),
+    #[error("shortcut '{0}' is reserved by the operating system")]
+    OsReserved(String),
+    #[error("shortcut contains duplicate keys")]
+    DuplicateKey,
+    #[error("invalid key token '{0}'")]
+    InvalidKey(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,13 +273,30 @@ pub struct FolderItem {
     pub modified_at: DateTime<Utc>,
 }
 
+/// Summary metadata for a persisted Ask Anything / Notetaker chat thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotetakerChatThread {
+    pub id: String,
+    #[serde(default)]
+    pub meeting_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub message_count: i32,
+    pub created_at: DateTime<Utc>,
+    pub modified_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NotetakerChatMessage {
     pub id: String,
     pub chat_id: String,
     pub role: String,
     pub content: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub citations: Vec<KbSearchResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +314,10 @@ pub struct TodoItem {
     pub remind_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub fired_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub assignee_contact_id: Option<String>,
+    #[serde(default)]
+    pub priority: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +328,43 @@ pub struct NotificationItem {
     pub body: String,
     pub is_read: bool,
     pub created_at: DateTime<Utc>,
+}
+
+/// Date range window selector for Insights aggregations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InsightsRange {
+    #[default]
+    Days28,
+    Days90,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppCategoryStat {
+    pub category: crate::AppCategory,
+    pub words: i64,
+    pub dictations: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanguageStat {
+    pub language: String,
+    pub words: i64,
+    pub dictations: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicStat {
+    pub topic: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonStat {
+    #[serde(default)]
+    pub contact_id: Option<String>,
+    pub name: String,
+    pub mentions: i64,
 }
 
 /// Aggregated statistics for Home & Insights pages.
@@ -218,6 +380,24 @@ pub struct UsageStats {
     pub week_streak: i32,
     pub top_apps: Vec<(String, i64)>,
     pub heatmap_days: Vec<HeatmapDay>,
+    #[serde(default)]
+    pub longest_streak: u32,
+    #[serde(default)]
+    pub meeting_minutes_total: f64,
+    #[serde(default)]
+    pub typing_baseline_wpm: u32,
+    #[serde(default)]
+    pub apps_by_category: Vec<AppCategoryStat>,
+    #[serde(default)]
+    pub language_breakdown: Vec<LanguageStat>,
+    #[serde(default)]
+    pub top_topics: Vec<TopicStat>,
+    #[serde(default)]
+    pub top_people: Vec<PersonStat>,
+    #[serde(default)]
+    pub voice_profile_milestone: u64,
+    #[serde(default)]
+    pub voice_profile_next_milestone: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +448,10 @@ pub struct KbChunk {
     pub created_at: String,
     #[serde(default)]
     pub is_deleted: bool,
+    #[serde(default)]
+    pub embedding_model: Option<String>,
+    #[serde(default)]
+    pub embedding_dim: Option<i32>,
 }
 
 /// Ranked result returned by Personal Knowledge Base hybrid (FTS5 + Cosine) retrieval.

@@ -1,9 +1,12 @@
-use crate::components::brand::{FlowMark, SparkleMark};
-use crate::components::icons::{IconCheck, IconClose, IconGrip, IconPanelLeft};
+use crate::components::brand::{FlowMark, MicMark, SparkleMark};
+use crate::components::icons::{IconAlert, IconCheck, IconClose, IconGrip, IconPanelLeft};
 use crate::tauri_bridge;
 use leptos::prelude::*;
-use local_flow_core::{DictationPhase, MeetingPhase, SharedAppState, ShortcutAction};
-use serde::Serialize;
+use local_flow_core::{
+    AppCategory, DictationPhase, FlowStyle, MeetingPhase, SharedAppState, ShortcutAction, StyleTab,
+    ThemeMode, UserPrefs,
+};
+use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
 struct ToggleDictationArgs {
@@ -21,6 +24,30 @@ struct RunChipArgs {
     chip: String,
 }
 
+#[derive(Serialize)]
+struct OpenHubArgs {
+    target: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SetStyleArgs {
+    category: AppCategory,
+    style: FlowStyle,
+}
+
+#[derive(Serialize)]
+struct UpdatePrefsArg {
+    prefs: UserPrefs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+struct AudioDeviceLite {
+    id: String,
+    name: String,
+    is_default: bool,
+    is_virtual: bool,
+}
+
 /// Keep the transparent overlay window glued to its content so no dead
 /// transparent padding is ever left floating on the desktop.
 fn sync_overlay_size(width: f64, height: f64) {
@@ -30,14 +57,84 @@ fn sync_overlay_size(width: f64, height: f64) {
     });
 }
 
+fn resolve_theme(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::Light => "light",
+        ThemeMode::Dark => "dark",
+        ThemeMode::System => {
+            let prefers_dark = web_sys::window()
+                .and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten())
+                .map(|m| m.matches())
+                .unwrap_or(true);
+            if prefers_dark {
+                "dark"
+            } else {
+                "light"
+            }
+        }
+    }
+}
+
+fn style_short_label(style: FlowStyle) -> &'static str {
+    match style {
+        FlowStyle::Formal => "Formal.",
+        FlowStyle::Casual => "Casual",
+        FlowStyle::VeryCasual => "very casual",
+        FlowStyle::Excited => "Excited!",
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoticeKind {
+    SilentMic,
+    LanguageNudge,
+    Info,
+}
+
+fn classify_notice(msg: &str) -> NoticeKind {
+    let low = msg.to_ascii_lowercase();
+    if low.contains("silent")
+        || low.contains("no audio")
+        || low.contains("check mic")
+        || low.contains("check input")
+    {
+        NoticeKind::SilentMic
+    } else if low.contains("speaking")
+        || low.contains("enable বাংলা")
+        || low.contains("enable bangla")
+        || low.contains("languages")
+    {
+        NoticeKind::LanguageNudge
+    } else {
+        NoticeKind::Info
+    }
+}
+
+fn shorten_mic_name(name: &str) -> String {
+    let clean = name.trim();
+    if clean.chars().count() <= 10 {
+        clean.to_string()
+    } else {
+        let mut s: String = clean.chars().take(9).collect();
+        s.push('…');
+        s
+    }
+}
+
 #[component]
 pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
+    let (style_menu_open, set_style_menu_open) = signal(false);
+    let (mic_menu_open, set_mic_menu_open) = signal(false);
+    let (mic_devices, set_mic_devices) = signal::<Vec<AudioDeviceLite>>(Vec::new());
+
     let phase = move || state.get().dictation_phase;
     let meeting = move || state.get().meeting_phase;
     let levels = move || state.get().audio_levels;
     let show_always = move || state.get().prefs.show_flow_bar_always;
     let is_translating = move || state.get().is_translating;
     let flow_notice = move || state.get().flow_bar_notice;
+    let resolved_theme = move || resolve_theme(state.get().prefs.theme);
+
     let chips_visible = move || {
         let s = state.get();
         matches!(s.dictation_phase, DictationPhase::Idle)
@@ -46,34 +143,68 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
             && s.last_dictation.is_some()
     };
 
-    // Re-fit the OS window whenever the visible pill or action chips change shape.
+    let active_style = move || {
+        let s = state.get();
+        let tab = StyleTab::from(s.active_context.category);
+        s.prefs
+            .category_styles
+            .get(&tab)
+            .copied()
+            .unwrap_or(FlowStyle::Formal)
+    };
+
+    let active_mic_badge = move || {
+        let s = state.get();
+        if let Some(ref ov) = s.prefs.override_audio_device_id {
+            if let Some(dev) = mic_devices.get().into_iter().find(|d| &d.id == ov) {
+                return shorten_mic_name(&dev.name);
+            }
+            return shorten_mic_name(ov);
+        }
+        "Mic".to_string()
+    };
+
+    // Re-fit the OS window whenever the visible pill, popovers, or action chips change shape.
     Effect::new(move |_| {
         let has_chips = chips_visible();
+        let has_style = style_menu_open.get();
+        let has_mic = mic_menu_open.get();
+        let popover_h = if has_mic {
+            122.0
+        } else if has_style {
+            46.0
+        } else {
+            0.0
+        };
         let (w, h) = match phase() {
             DictationPhase::Idle => {
                 if has_chips {
-                    (520.0, 92.0)
+                    (580.0, 128.0)
                 } else if is_translating() {
-                    (184.0, 44.0)
-                } else if flow_notice().is_some() {
-                    (260.0, 44.0)
+                    (206.0, 48.0)
+                } else if let Some(msg) = flow_notice() {
+                    match classify_notice(&msg) {
+                        NoticeKind::SilentMic => (356.0, 50.0 + popover_h),
+                        NoticeKind::LanguageNudge => (356.0, 50.0),
+                        NoticeKind::Info => (310.0, 48.0),
+                    }
                 } else if matches!(meeting(), MeetingPhase::Recording { .. }) {
-                    (214.0, 44.0)
+                    (236.0, 48.0)
                 } else if show_always() {
-                    (170.0, 44.0)
+                    (336.0, 50.0 + popover_h)
                 } else {
-                    (86.0, 46.0)
+                    (118.0, 50.0)
                 }
             }
             DictationPhase::Processing => {
                 if is_translating() {
-                    (184.0, 44.0)
+                    (206.0, 48.0)
                 } else {
-                    (164.0, 44.0)
+                    (182.0, 48.0)
                 }
             }
-            DictationPhase::Error(_) => (324.0, 46.0),
-            _ => (212.0, 44.0),
+            DictationPhase::Error(_) => (356.0, 50.0),
+            _ => (234.0, 48.0),
         };
         sync_overlay_size(w, h);
     });
@@ -81,11 +212,34 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
     let open_hub = move |ev: web_sys::MouseEvent| {
         ev.stop_propagation();
         wasm_bindgen_futures::spawn_local(async {
-            let _ = tauri_bridge::invoke_empty::<()>("open_hub_window").await;
+            let _ = tauri_bridge::invoke::<_, ()>("open_hub_window", &OpenHubArgs { target: None })
+                .await;
+        });
+    };
+
+    let open_notetaker = move |ev: web_sys::MouseEvent| {
+        ev.stop_propagation();
+        wasm_bindgen_futures::spawn_local(async {
+            let _ = tauri_bridge::invoke::<_, ()>(
+                "open_hub_window",
+                &OpenHubArgs {
+                    target: Some("notetaker".to_string()),
+                },
+            )
+            .await;
+        });
+    };
+
+    let start_drag = move |ev: web_sys::MouseEvent| {
+        ev.stop_propagation();
+        wasm_bindgen_futures::spawn_local(async {
+            let _ = tauri_bridge::invoke_empty::<()>("start_drag_overlay").await;
         });
     };
 
     let start_hands_free = move |_| {
+        set_style_menu_open.set(false);
+        set_mic_menu_open.set(false);
         wasm_bindgen_futures::spawn_local(async {
             let _ = tauri_bridge::invoke::<_, ()>(
                 "start_dictation",
@@ -137,50 +291,157 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
         });
     };
 
-    // The collapsed orb and the idle pill are click targets, so dragging is
-    // exposed through the tray menu instead of a drag region that would eat
-    // the click that starts dictation.
+    let toggle_mic_menu = move |ev: web_sys::MouseEvent| {
+        ev.stop_propagation();
+        set_style_menu_open.set(false);
+        let opening = !mic_menu_open.get_untracked();
+        set_mic_menu_open.set(opening);
+        if opening {
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(list) =
+                    tauri_bridge::invoke_empty::<Vec<AudioDeviceLite>>("list_audio_devices").await
+                {
+                    set_mic_devices.set(list);
+                }
+            });
+        }
+    };
+
+    let toggle_style_menu = move |ev: web_sys::MouseEvent| {
+        ev.stop_propagation();
+        set_mic_menu_open.set(false);
+        set_style_menu_open.update(|v| *v = !*v);
+    };
+
+    let enable_bangla_quick = move |ev: web_sys::MouseEvent| {
+        ev.stop_propagation();
+        let mut p = state.get().prefs;
+        if !p
+            .selected_languages
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("bn"))
+        {
+            p.selected_languages.push("bn".to_string());
+        }
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ =
+                tauri_bridge::invoke::<_, ()>("update_prefs", &UpdatePrefsArg { prefs: p }).await;
+            let _ = tauri_bridge::invoke_empty::<()>("dismiss_flow_bar_notice").await;
+        });
+    };
 
     view! {
-        <div class="overlay-stage" on:contextmenu=open_context_menu>
+        <div
+            class="overlay-stage"
+            data-theme=resolved_theme
+            on:contextmenu=open_context_menu
+        >
             <div class="overlay-stack">
             {move || match phase() {
                 DictationPhase::Idle => {
                     if is_translating() {
                         view! {
                             <div class="flow-bar is-processing" title="Translating in background…">
+                                <span
+                                    class="flow-bar-grip"
+                                    title="Drag to move"
+                                    data-tauri-drag-region=""
+                                    on:click=move |ev| ev.stop_propagation()
+                                    on:mousedown=start_drag
+                                >
+                                    <IconGrip size=11 />
+                                </span>
                                 <span class="flow-bar-spin"></span>
-                                <span class="flow-bar-label">"🌐 Translating…"</span>
+                                <span class="flow-bar-label">"Translating…"</span>
                             </div>
                         }.into_any()
                     } else if let Some(notice) = flow_notice() {
+                        let kind = classify_notice(&notice);
                         let notice_title = notice.clone();
-                        view! {
-                            <div class="flow-bar is-notice" title=notice_title on:click=dismiss_notice>
-                                <span class="flow-bar-notice-text">{notice}</span>
-                                <button class="bar-btn bar-btn-ghost" title="Dismiss" on:click=dismiss_notice>
-                                    <IconClose size=11 />
-                                </button>
-                            </div>
-                        }.into_any()
+                        match kind {
+                            NoticeKind::SilentMic => view! {
+                                <div class="flow-bar is-warning" title=notice_title>
+                                    <span
+                                        class="flow-bar-grip"
+                                        title="Drag to move"
+                                        data-tauri-drag-region=""
+                                        on:click=move |ev| ev.stop_propagation()
+                                        on:mousedown=start_drag
+                                    >
+                                        <IconGrip size=11 />
+                                    </span>
+                                    <span style="display:inline-flex;color:var(--fb-warn);flex-shrink:0;">
+                                        <IconAlert size=13 />
+                                    </span>
+                                    <span class="flow-bar-warning-text">{notice}</span>
+                                    <button
+                                        class="bar-mini-pill"
+                                        title="Switch microphone"
+                                        on:click=toggle_mic_menu
+                                    >
+                                        "Mic"
+                                    </button>
+                                    <button class="bar-btn bar-btn-ghost" title="Dismiss" on:click=dismiss_notice>
+                                        <IconClose size=11 />
+                                    </button>
+                                </div>
+                            }.into_any(),
+                            NoticeKind::LanguageNudge => view! {
+                                <div class="flow-bar is-lang-nudge" title=notice_title>
+                                    <span
+                                        class="flow-bar-grip"
+                                        title="Drag to move"
+                                        data-tauri-drag-region=""
+                                        on:click=move |ev| ev.stop_propagation()
+                                        on:mousedown=start_drag
+                                    >
+                                        <IconGrip size=11 />
+                                    </span>
+                                    <span class="flow-bar-lang-text">{notice}</span>
+                                    <button
+                                        class="bar-mini-pill"
+                                        title="Enable বাংলা"
+                                        on:click=enable_bangla_quick
+                                    >
+                                        "Enable"
+                                    </button>
+                                    <button class="bar-btn bar-btn-ghost" title="Dismiss" on:click=dismiss_notice>
+                                        <IconClose size=11 />
+                                    </button>
+                                </div>
+                            }.into_any(),
+                            NoticeKind::Info => view! {
+                                <div class="flow-bar is-notice" title=notice_title on:click=dismiss_notice>
+                                    <span class="flow-bar-notice-text">{notice}</span>
+                                    <button class="bar-btn bar-btn-ghost" title="Dismiss" on:click=dismiss_notice>
+                                        <IconClose size=11 />
+                                    </button>
+                                </div>
+                            }.into_any(),
+                        }
                     } else if let MeetingPhase::Recording { elapsed_secs, .. } = meeting() {
                         let mins = elapsed_secs / 60;
                         let secs = elapsed_secs % 60;
                         view! {
                             <div class="flow-bar is-live" title="Meeting recording is running">
+                                <span
+                                    class="flow-bar-grip"
+                                    title="Drag to move"
+                                    data-tauri-drag-region=""
+                                    on:click=move |ev| ev.stop_propagation()
+                                    on:mousedown=start_drag
+                                >
+                                    <IconGrip size=11 />
+                                </span>
                                 <span class="live-dot" data-tauri-drag-region=""></span>
                                 <span class="flow-bar-clock" data-tauri-drag-region="">{format!("{mins:02}:{secs:02}")}</span>
                                 <span class="flow-bar-sep"></span>
                                 <button
                                     class="bar-btn bar-btn-quiet"
-                                    title="Open Meeting Notepad"
-                                    on:click=move |_| {
-                                        wasm_bindgen_futures::spawn_local(async {
-                                            let _ = tauri_bridge::invoke_empty::<()>("open_hub_window").await;
-                                        });
-                                    }
+                                    title="Open Meeting Notetaker"
+                                    on:click=open_notetaker
                                 >
-                                    "Open"
+                                    "Notetaker"
                                 </button>
                             </div>
                         }.into_any()
@@ -188,7 +449,7 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                         view! {
                             <div
                                 class="flow-bar is-idle"
-                                title="Click to dictate (Ctrl+Win). Drag grip to move. Right-click for options."
+                                title="Click to dictate. Drag grip to move. Right-click for options."
                                 on:click=start_hands_free
                             >
                                 <span
@@ -196,20 +457,37 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                                     title="Drag to move"
                                     data-tauri-drag-region=""
                                     on:click=move |ev| ev.stop_propagation()
-                                    on:mousedown=move |ev| {
-                                        ev.stop_propagation();
-                                        wasm_bindgen_futures::spawn_local(async {
-                                            let _ = tauri_bridge::invoke_empty::<()>("start_drag_overlay").await;
-                                        });
-                                    }
+                                    on:mousedown=start_drag
                                 >
                                     <IconGrip size=11 />
                                 </span>
-                                <span class="flow-bar-mic"><FlowMark size=16 tone="light" /></span>
+                                <span class="flow-bar-mic">
+                                    {move || if resolved_theme() == "light" {
+                                        view! { <FlowMark size=15 tone="dark" /> }
+                                    } else {
+                                        view! { <FlowMark size=15 tone="light" /> }
+                                    }}
+                                </span>
                                 <span class="flow-bar-label">"Dictate"</span>
                                 <span class="idle-bars" aria-hidden="true">
                                     <span></span><span></span><span></span>
                                 </span>
+                                <span class="flow-bar-sep"></span>
+                                <button
+                                    class=move || if style_menu_open.get() { "bar-mini-pill active" } else { "bar-mini-pill" }
+                                    title="Quick switch writing style"
+                                    on:click=toggle_style_menu
+                                >
+                                    {move || style_short_label(active_style())}
+                                </button>
+                                <button
+                                    class=move || if mic_menu_open.get() { "bar-mini-pill active" } else { "bar-mini-pill" }
+                                    title="Quick switch microphone"
+                                    on:click=toggle_mic_menu
+                                >
+                                    <MicMark size=11 />
+                                    <span>{active_mic_badge}</span>
+                                </button>
                                 <button
                                     class="bar-btn bar-btn-quiet flow-hub-btn"
                                     title="Open Local Flow Hub"
@@ -228,11 +506,24 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                             .find(|s| s.action == ShortcutAction::PushToTalk)
                             .map(|s| s.label.clone())
                             .unwrap_or_else(|| "Ctrl+Win".to_string());
-                        // Collapsed: clean translucent orb with reveal-on-hover Open Hub pill.
+                        // Collapsed: translucent orb with drag grip and open hub button.
                         view! {
                             <div class="flow-orb-wrap">
+                                <span
+                                    class="flow-orb-grip"
+                                    title="Drag to move"
+                                    data-tauri-drag-region=""
+                                    on:click=move |ev| ev.stop_propagation()
+                                    on:mousedown=start_drag
+                                >
+                                    <IconGrip size=10 />
+                                </span>
                                 <button class="flow-orb" title=format!("Click to Dictate ({ptt_label})") on:click=start_hands_free>
-                                    <FlowMark size=24 tone="light" />
+                                    {move || if resolved_theme() == "light" {
+                                        view! { <FlowMark size=22 tone="dark" /> }
+                                    } else {
+                                        view! { <FlowMark size=22 tone="light" /> }
+                                    }}
                                 </button>
                                 <button
                                     class="flow-orb-hub"
@@ -251,6 +542,15 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                     let is_cmd = matches!(phase(), DictationPhase::RecordingCommand);
                     view! {
                         <div class="flow-bar is-recording">
+                            <span
+                                class="flow-bar-grip"
+                                title="Drag to move"
+                                data-tauri-drag-region=""
+                                on:click=move |ev| ev.stop_propagation()
+                                on:mousedown=start_drag
+                            >
+                                <IconGrip size=11 />
+                            </span>
                             <button
                                 class="bar-btn bar-btn-ghost"
                                 title="Cancel (Esc)"
@@ -296,7 +596,7 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                     <div class="flow-bar is-processing">
                         <span class="flow-bar-spin"></span>
                         <span class="flow-bar-label">
-                            {move || if is_translating() { "🌐 Translating…" } else { "Transcribing…" }}
+                            {move || if is_translating() { "Translating…" } else { "Transcribing…" }}
                         </span>
                     </div>
                 }.into_any(),
@@ -307,6 +607,91 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
                     </div>
                 }.into_any(),
             }}
+
+            // Quick Style Switcher Popover
+            <Show when=move || style_menu_open.get() && matches!(phase(), DictationPhase::Idle)>
+                <div class="bar-popover" on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()>
+                    {[
+                        (FlowStyle::Formal, "Formal."),
+                        (FlowStyle::Casual, "Casual"),
+                        (FlowStyle::VeryCasual, "very casual"),
+                        (FlowStyle::Excited, "Excited!"),
+                    ].into_iter().map(|(st, label)| {
+                        view! {
+                            <button
+                                class=move || if active_style() == st { "popover-opt active" } else { "popover-opt" }
+                                on:click=move |_| {
+                                    let cat = state.get().active_context.category;
+                                    set_style_menu_open.set(false);
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        let _ = tauri_bridge::invoke::<_, ()>(
+                                            "set_active_style",
+                                            &SetStyleArgs {
+                                                category: cat,
+                                                style: st,
+                                            },
+                                        )
+                                        .await;
+                                    });
+                                }
+                            >
+                                {label}
+                            </button>
+                        }
+                    }).collect_view()}
+                </div>
+            </Show>
+
+            // Quick Microphone Switcher Popover
+            <Show when=move || mic_menu_open.get() && matches!(phase(), DictationPhase::Idle)>
+                <div class="bar-popover mic-list" on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()>
+                    <button
+                        class=move || if state.get().prefs.override_audio_device_id.is_none() { "popover-opt active" } else { "popover-opt" }
+                        on:click=move |_| {
+                            let mut p = state.get().prefs;
+                            p.override_audio_device_id = None;
+                            set_mic_menu_open.set(false);
+                            wasm_bindgen_futures::spawn_local(async move {
+                                let _ = tauri_bridge::invoke::<_, ()>("update_prefs", &UpdatePrefsArg { prefs: p }).await;
+                            });
+                        }
+                    >
+                        <span>"System default (ranked)"</span>
+                    </button>
+                    <For
+                        each=move || {
+                            let show_virt = state.get().prefs.show_virtual_audio_devices;
+                            mic_devices
+                                .get()
+                                .into_iter()
+                                .filter(|d| show_virt || !d.is_virtual)
+                                .collect::<Vec<_>>()
+                        }
+                        key=|d| format!("{}|{}", d.id, d.name)
+                        children=move |dev| {
+                            let dev_id = dev.id.clone();
+                            let dev_id_check = dev.id.clone();
+                            view! {
+                                <button
+                                    class=move || if state.get().prefs.override_audio_device_id.as_deref() == Some(dev_id_check.as_str()) { "popover-opt active" } else { "popover-opt" }
+                                    on:click=move |_| {
+                                        let mut p = state.get().prefs;
+                                        p.override_audio_device_id = Some(dev_id.clone());
+                                        set_mic_menu_open.set(false);
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            let _ = tauri_bridge::invoke::<_, ()>("update_prefs", &UpdatePrefsArg { prefs: p }).await;
+                                        });
+                                    }
+                                >
+                                    <span>{dev.name}</span>
+                                </button>
+                            }
+                        }
+                    />
+                </div>
+            </Show>
+
+            // Post-dictation Action Chips Bar (wraps cleanly, zero silent clipping)
             {move || {
                 if !chips_visible() {
                     return view! { <span></span> }.into_any();

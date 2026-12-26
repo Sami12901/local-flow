@@ -267,3 +267,180 @@ pub fn IconSparkles(#[prop(default = 14)] size: u32) -> impl IntoView {
         </svg>
     }
 }
+
+#[component]
+pub fn IconPlay(#[prop(default = 13)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <polygon points="6 4 20 12 6 20 6 4" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconFlag(
+    #[prop(default = 13)] size: u32,
+    #[prop(default = false)] filled: bool,
+) -> impl IntoView {
+    let fill = if filled { "currentColor" } else { "none" };
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill=fill stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 22V4a1 1 0 0 1 1-1h11l-2.5 4.5L16 12H5" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconMore(#[prop(default = 14)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <circle cx="5" cy="12" r="2" />
+            <circle cx="12" cy="12" r="2" />
+            <circle cx="19" cy="12" r="2" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconSearch(#[prop(default = 14)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7.5" />
+            <line x1="20.5" y1="20.5" x2="16.4" y2="16.4" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconRefresh(#[prop(default = 14)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconStar(
+    #[prop(default = 13)] size: u32,
+    #[prop(default = false)] filled: bool,
+) -> impl IntoView {
+    let fill = if filled { "currentColor" } else { "none" };
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill=fill stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="12 2.5 15.1 8.8 22 9.8 17 14.6 18.2 21.5 12 18.2 5.8 21.5 7 14.6 2 9.8 8.9 8.8 12 2.5" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconEdit(#[prop(default = 13)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 20h9" />
+            <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconPlus(#[prop(default = 14)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconChevronDown(#[prop(default = 14)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="6 9 12 15 18 9" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconChevronRight(#[prop(default = 14)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="9 18 15 12 9 6" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconUpload(#[prop(default = 14)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="17 8 12 3 7 8" />
+            <line x1="12" y1="3" x2="12" y2="15" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconArrowUp(#[prop(default = 13)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="18 15 12 9 6 15" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconArrowDown(#[prop(default = 13)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="6 9 12 15 18 9" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconMenu(#[prop(default = 16)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7" />
+            <line x1="4" y1="12" x2="20" y2="12" />
+            <line x1="4" y1="17" x2="20" y2="17" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconMic(#[prop(default = 15)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="2.5" width="6" height="11" rx="3" />
+            <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0" />
+            <path d="M12 18v3.5" />
+            <path d="M8.5 21.5h7" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconShield(#[prop(default = 15)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2.5l7.5 3.3v5.6c0 5-3.2 8.7-7.5 10.1-4.3-1.4-7.5-5.1-7.5-10.1V5.8L12 2.5z" />
+        </svg>
+    }
+}
+
+#[component]
+pub fn IconPlug(#[prop(default = 15)] size: u32) -> impl IntoView {
+    view! {
+        <svg width=size height=size viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22v-5" />
+            <path d="M9 8V2" />
+            <path d="M15 8V2" />
+            <path d="M18 8H6v4a6 6 0 0 0 12 0V8z" />
+        </svg>
+    }
+}

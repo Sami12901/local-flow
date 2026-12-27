@@ -2,6 +2,30 @@
 
 All notable changes to **Local Flow** are documented in this file.
 
+## [0.4.1] — 2026-12-26 — Live Notetaker v2, Local MCP Server, Android Polish & Docs Release Packaging (Updates 4–5)
+
+### Added
+- **Update 4 — Live Notetaker v2, Contacts/`@mentions`, Markdown Ask Skills & Local MCP Server**:
+  - **Live Streaming Meeting Transcript**: Background capture worker transcribes new non-silent audio chunks every ~12s during live recording, streaming timestamped segments into Notetaker via `local-flow://meeting-live-transcript` (with generation guard and optional meeting WAV archival cleaned up on delete).
+  - **Inline Speaker Rename**: Click any speaker chip (`Captured Audio`, `Speaker 1`, etc.) to rename across the transcript and participant metadata (`update_meeting_speakers`) with automatic Knowledge Base re-indexing.
+  - **Wispr-Aligned Notetaker Layout**: `TODAY` summary strip, dismissible `Import your meeting notes` banner, `Past notes` / `Pinned` / `Folders` tabs (with Create, Rename & Delete), date-grouped rows, right-hand `OVERVIEW` preview pane, and clearly separated **`Decisions Made`**, **`Discussion & Ideas`**, and **`Next Steps / Action Items`** sections.
+  - **Contacts & `@mentions`**: Full local contacts CRUD (`list_contacts`, `upsert_contact`, `delete_contact`), `@` mention picker, meeting mention associations, and hover contact cards.
+  - **Reusable Markdown Ask Skills**: Built-in and custom Markdown skill chips (`list_ask_skills`, `upsert_ask_skill`, `delete_ask_skill`, `run_ask_skill_on_meeting`) to analyze any meeting in one click.
+  - **Multi-Turn Ask Anything & Transcript Imports**: Persisted chat threads (`notetaker_chats` / `notetaker_chat_messages`), natural-language folder command confirmations, clickable citations across `meeting`, `note` (Scratchpad), and `history`, plus **Otter**, **Granola**, **SRT**, and **VTT** transcript import (`import_transcript_file`).
+  - **Opt-In Local `127.0.0.1` HTTP JSON-RPC 2.0 MCP Server** (`src-tauri/src/mcp.rs`): Zero-extra-dependency localhost-only MCP server with constant-time `Authorization: Bearer` validation, `2 MiB` body limit, and strict privacy boundary exposing **only** meetings, folders, action items, and Ask Skills (`search_meetings`, `list_meetings`, `get_meeting`, `list_folders`, `create_folder`, `move_meeting_to_folder`, `list_action_items`, `run_ask_skill`) — never dictations, history, dictionary, Scratchpad notes, or API keys.
+  - **GitHub Release Update Checker**: Safe non-restarting `check_for_updates_cmd` comparing current version against GitHub Releases latest tag.
+- **Update 5 — Android Bubble & Voice Keyboard IME Polish, AudioFocus/BT SCO & Share-to-Notetaker**:
+  - **Overlay Bubble Reliability**: Automatic 10-minute snooze wake runnable, persisted bubble edge + Y fraction across status changes, screen-rotation bounds clamping, `android_shake_to_wake` preference with 400ms debounce, `START_STICKY` lifecycle, verified mic start before switching to recording state, and accessibility `contentDescription` labels.
+  - **Voice Keyboard IME Upgrade**: Password/PIN field safety guard blocking auto-commit into password inputs, `Speak` button always starts fresh dictation, persisted `EN / বাংলা` toggle & `Formal / Casual` style pill, compact utility row (`Space`, `.`/`।`, `,`, `Enter`, `⌫`, `⌨`), system light/dark mode support, and accessibility labels.
+  - **AudioFocus, Bluetooth SCO & Notifications**: `AudioManager` focus management + safe BT SCO fallback, `AudioRecord.read` error reporting, 1.5s silent-mic detector, `NotificationChannel` (`postNotification`) gated on `POST_NOTIFICATIONS`, real permission result reporting from `setOverlayBubbleActive`, and `Intent.ACTION_SEND` audio/video share-to-Notetaker cache forwarding.
+
+### Fixed
+- **Scratchpad Critical Data-Loss & Toolbar Fixes**: Hoisted `title_v` / `body_v` signals out of reactive closures so background refreshes never discard unsaved typing; fixed `wrap_selection_snippet` to wrap real `<textarea>` selection ranges inside `body_v`; added `Delete Note` with inline confirm, 2s debounced autosave status, safe escaped Markdown `Write / Split / Preview` modes, and `Undo` / inline diff on AI Transforms.
+- **Notetaker Bug Fixes**: Reset `ask_answer`, citations, `.ics` notice, and copy status on meeting switch; replaced hardcoded Windows import path hint with cross-platform path; allowed editing past due dates with an `Overdue` badge; fixed stale `<For>` keying; removed duplicate Enter-key ask handler.
+- **Website & Docs Cleanup (`v0.4.1`)**: Removed verbatim duplicated `.wf-ribbon-section` and `<section id="showcase">` block in `docs/index.html` (zero duplicate HTML `id` attributes); removed outdated Android `"Accessibility paste"` claim; aligned Bengali model sizes (`175 MB`, `539 MB`, `610 MB`, `786 MB`); updated stale `v0.2.4+` reinstall warning; fixed `1.5s` intro timer comment in `docs/app.js`; updated claims for Dictionary Suggestions, Rich-text Snippets, Markdown Scratchpad, and 12-week Insights.
+
+---
+
 ## [0.4.0] — 2026-12-26 — Bangla Engine v2 & Wispr-Inspired Architecture (Updates 1–3)
 
 ### Added

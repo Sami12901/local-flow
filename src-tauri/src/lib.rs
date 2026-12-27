@@ -1,3 +1,5 @@
+mod mcp;
+
 use chrono::{SecondsFormat, TimeZone, Utc};
 #[cfg(desktop)]
 use local_flow_asr::prewarm_local_asr;
@@ -9,16 +11,18 @@ use local_flow_asr::{
 use local_flow_audio::{
     decode_media_bytes_to_mono_16k, decode_media_to_mono_16k, decode_wav_16k_to_f32,
     encode_wav_16k, estimate_speech_duration_secs, list_input_devices, play_chime_async,
-    resolve_preferred_device, AudioInputDevice, ChimeKind, RecordingSession,
+    resolve_preferred_device, trim_silence_adaptive_16k, AudioInputDevice, ChimeKind,
+    RecordingSession,
 };
 use local_flow_core::{
     detect_shortcut_conflicts, recommended_cloud_presets, validate_shortcut_binding,
     ActiveWindowContext, AiProfileConfig, AndroidPermissionStatus, AppCategory,
-    AskNotetakerResponse, AsrDecodingProfile, AsrProviderConfig, ChipGenerationTracker,
-    DictationPhase, DictionaryEntry, DictionarySuggestion, FlowStyle, FolderItem, HistoryItem,
-    InsightsRange, KbSearchResult, KbStats, LastDictation, LlmProviderConfig, LocalDataPolicy,
-    MeetingItem, MeetingPhase, ModelCatalogEntry, ModelDownloadProgress, ModelKind, NoteItem,
-    NoteVersion, NotetakerCaptureSource, NotificationItem, SharedAppState, ShortcutAction,
+    AskNotetakerResponse, AskSkill, AsrDecodingProfile, AsrProviderConfig, ChipGenerationTracker,
+    ContactItem, DictationPhase, DictionaryEntry, DictionarySuggestion, FlowStyle, FolderItem,
+    HistoryItem, InsightsRange, KbSearchResult, KbStats, LastDictation, LlmProviderConfig,
+    LocalDataPolicy, MeetingItem, MeetingMention, MeetingPhase, ModelCatalogEntry,
+    ModelDownloadProgress, ModelKind, NoteItem, NoteVersion, NotetakerCaptureSource,
+    NotetakerChatMessage, NotetakerChatThread, NotificationItem, SharedAppState, ShortcutAction,
     ShortcutEntry, ShortcutStateMachine, StyleTab, TodoItem, TranscriptSegment, TransformRule,
     UsageStats, UserPrefs,
 };
@@ -37,6 +41,7 @@ use local_flow_llm::{
 use local_flow_platform::{
     create_platform_bridge, prefers_shift_insert, set_ctrl_win_swallow_enabled, PlatformBridge,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -51,16 +56,58 @@ use tauri::{
     WebviewUrl, WebviewWindowBuilder,
 };
 
+const GITHUB_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/Sami12901/local-flow/releases/latest";
+const GITHUB_LATEST_RELEASE_PAGE: &str = "https://github.com/Sami12901/local-flow/releases/latest";
+
+/// Optional pending folder command returned by `ask_notetaker` so the UI asks for confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFolderAction {
+    pub kind: String,
+    pub folder_name: String,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub meeting_id: Option<String>,
+    #[serde(default)]
+    pub meeting_title: Option<String>,
+    pub description: String,
+}
+
+/// Backward-compatible superset of `AskNotetakerResponse` with thread ID & optional folder confirmation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct AskNotetakerReply {
+    pub answer: String,
+    #[serde(default)]
+    pub citations: Vec<KbSearchResult>,
+    #[serde(default)]
+    pub chat_id: Option<String>,
+    #[serde(default)]
+    pub pending_action: Option<PendingFolderAction>,
+}
+
+/// Result returned by `check_for_updates_cmd` without auto-restarting or installing anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub release_url: String,
+    pub update_available: bool,
+    pub notes_snippet: Option<String>,
+}
+
 pub struct ActiveMeetingCapture {
     pub meeting_id: String,
     pub session: RecordingSession,
     pub audio_language: Option<String>,
     pub summary_language: Option<String>,
+    pub live_ticket: u64,
 }
 
 pub struct AppController {
-    pub db: Database,
+    pub db: Arc<Database>,
     pub platform: Box<dyn PlatformBridge>,
+    pub data_dir: PathBuf,
     pub config_path: PathBuf,
     pub models_dir: PathBuf,
     pub shared: Arc<Mutex<SharedAppState>>,
@@ -77,6 +124,8 @@ pub struct AppController {
     pub chip_gen: Arc<ChipGenerationTracker>,
     /// Monotonic generation counter for aborting in-flight ASR/LLM dictation tasks on cancel.
     pub dictation_gen: Arc<AtomicU64>,
+    /// Monotonic generation counter stopping stale live meeting transcript chunks after stop.
+    pub live_gen: Arc<AtomicU64>,
     /// Watch channel waking abortable dictation tasks immediately when `dictation_gen` increments.
     pub dictation_cancel_tx: tokio::sync::watch::Sender<u64>,
     pub dictation_cancel_rx: tokio::sync::watch::Receiver<u64>,
@@ -86,6 +135,8 @@ pub struct AppController {
     pub last_chip_replaced_paste: AtomicBool,
     /// Stores pre-expansion Flow Bar position so it glides back after chips auto-hide.
     pub overlay_pre_chip_pos: Mutex<Option<(i32, i32)>>,
+    /// Opt-in localhost (`127.0.0.1`) HTTP JSON-RPC 2.0 MCP server handle.
+    pub mcp_handle: tokio::sync::Mutex<Option<mcp::McpServerHandle>>,
 }
 
 fn fmt_db_rfc3339(dt: chrono::DateTime<Utc>) -> String {
@@ -355,6 +406,32 @@ impl AppController {
                 guard.active_model_ready = ready;
             }
         }
+    }
+
+    async fn sync_mcp_server(&self, prefs: &UserPrefs) -> mcp::McpStatus {
+        let mut slot = self.mcp_handle.lock().await;
+        let port = if prefs.mcp_port == 0 {
+            49152
+        } else {
+            prefs.mcp_port
+        };
+        let token = prefs.mcp_token.as_deref().unwrap_or("").trim().to_string();
+        if !prefs.mcp_enabled {
+            mcp::stop_mcp_server(&mut slot);
+            return mcp::McpStatus {
+                running: false,
+                url: format!("http://127.0.0.1:{port}/mcp"),
+                port,
+                has_token: !token.is_empty(),
+                last_error: None,
+            };
+        }
+        mcp::spawn_or_restart_mcp_server(&mut slot, Arc::clone(&self.db), port, token)
+    }
+
+    async fn stop_mcp_server(&self) {
+        let mut slot = self.mcp_handle.lock().await;
+        mcp::stop_mcp_server(&mut slot);
     }
 }
 
@@ -1968,6 +2045,12 @@ fn list_meetings(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<MeetingItem>
 
 #[tauri::command(rename_all = "snake_case")]
 fn delete_meeting(ctrl: State<'_, Arc<AppController>>, id: String) -> Result<(), String> {
+    if let Ok(Some(audio_path)) = ctrl.db.get_meeting_audio_path(&id) {
+        if !audio_path.trim().is_empty() {
+            let _ = std::fs::remove_file(&audio_path);
+        }
+        let _ = ctrl.db.set_meeting_audio_path(&id, None);
+    }
     ctrl.db.soft_delete_meeting(&id).map_err(|e| e.to_string())
 }
 
@@ -2184,14 +2267,19 @@ fn get_cloud_ai_presets() -> Vec<AiProfileConfig> {
 }
 
 #[tauri::command]
-fn regenerate_mcp_token(
+async fn regenerate_mcp_token(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<String, String> {
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    if let Ok(mut guard) = ctrl.shared.lock() {
+    let updated_prefs = {
+        let mut guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
         guard.prefs.mcp_token = Some(token.clone());
         ctrl.save_prefs_to_disk(&guard.prefs);
+        guard.prefs.clone()
+    };
+    if updated_prefs.mcp_enabled {
+        let _ = ctrl.sync_mcp_server(&updated_prefs).await;
     }
     ctrl.broadcast_state(&app);
     Ok(token)
@@ -2314,21 +2402,111 @@ fn start_meeting_recording(
             .map_err(|e| e.to_string())?;
     }
 
+    let live_ticket = ctrl
+        .live_gen
+        .fetch_add(1, Ordering::SeqCst)
+        .saturating_add(1);
+    let live_audio_lang = audio_language.clone();
     if let Ok(mut mr) = ctrl.meeting_recording.lock() {
         *mr = Some(ActiveMeetingCapture {
             meeting_id: meeting_id.clone(),
             session,
             audio_language,
             summary_language,
+            live_ticket,
         });
     }
     if let Ok(mut guard) = ctrl.shared.lock() {
         guard.meeting_phase = MeetingPhase::Recording {
-            meeting_id,
+            meeting_id: meeting_id.clone(),
             started_at: now,
             elapsed_secs: 0,
         };
     }
+
+    // Live streaming meeting transcript worker (~12s incremental chunks, guarded by live_gen).
+    if prefs.live_transcript_enabled {
+        let ctrl_live = Arc::clone(&ctrl);
+        let app_live = app.clone();
+        let live_mid = meeting_id;
+        let langs =
+            resolve_meeting_languages(live_audio_lang.as_deref(), &prefs.selected_languages);
+        let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
+        let asr_opts = build_transcribe_options(&prefs, &ctrl.models_dir);
+        let asr_provider = prefs.asr_provider.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut offset: usize = 0;
+            let mut live_segments: Vec<TranscriptSegment> = Vec::new();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                if ctrl_live.live_gen.load(Ordering::SeqCst) != live_ticket {
+                    break;
+                }
+                let snap = {
+                    let Ok(mr) = ctrl_live.meeting_recording.lock() else {
+                        break;
+                    };
+                    let Some(ref cap) = *mr else {
+                        break;
+                    };
+                    if cap.meeting_id != live_mid || cap.live_ticket != live_ticket {
+                        break;
+                    }
+                    // RecordingSession::snapshot_samples clones the buffered PCM; cap live previews at 45 min.
+                    if cap.session.duration_secs() > 2700.0 {
+                        break;
+                    }
+                    cap.session.snapshot_samples()
+                };
+                if snap.len() <= offset + 16_000 {
+                    continue;
+                }
+                let start_ms = ((offset as f64 / 16_000.0) * 1000.0) as u64;
+                let end_ms = ((snap.len() as f64 / 16_000.0) * 1000.0) as u64;
+                let chunk = snap[offset..].to_vec();
+                offset = snap.len();
+
+                let trimmed = trim_silence_adaptive_16k(&chunk);
+                if trimmed.len() < 4_800 {
+                    continue;
+                }
+                let res = transcribe_audio_with_options(
+                    &asr_provider,
+                    &ctrl_live.models_dir,
+                    &trimmed,
+                    &langs,
+                    &dict_terms,
+                    asr_opts,
+                )
+                .await;
+                if ctrl_live.live_gen.load(Ordering::SeqCst) != live_ticket {
+                    break;
+                }
+                if let Ok(out) = res {
+                    let text = out.text.trim();
+                    if !text.is_empty() {
+                        live_segments.push(TranscriptSegment {
+                            entry_id: Uuid::new_v4().to_string(),
+                            speaker_id: "speaker_live".into(),
+                            speaker_name: "Live Transcript".into(),
+                            speaker_color: "#054D3D".into(),
+                            start_ms,
+                            end_ms: end_ms.max(start_ms + 1000),
+                            text: text.to_string(),
+                        });
+                        let _ = app_live.emit(
+                            "local-flow://meeting-live-transcript",
+                            serde_json::json!({
+                                "meeting_id": live_mid,
+                                "segments": &live_segments,
+                            }),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     ctrl.broadcast_state(&app);
     Ok(())
 }
@@ -2338,6 +2516,8 @@ async fn stop_meeting_recording(
     app: AppHandle,
     ctrl: State<'_, Arc<AppController>>,
 ) -> Result<(), String> {
+    // Invalidate live transcript worker immediately so no stale chunks leak after stop.
+    ctrl.live_gen.fetch_add(1, Ordering::SeqCst);
     let taken = ctrl
         .meeting_recording
         .lock()
@@ -2400,6 +2580,27 @@ async fn stop_meeting_recording(
     };
 
     if persist_meeting {
+        let archived_audio_path: Option<String> =
+            if prefs.audio_retention_days > 0 && !samples.is_empty() {
+                let audio_dir = ctrl.data_dir.join("meeting_audio");
+                if std::fs::create_dir_all(&audio_dir).is_ok() {
+                    if let Ok(wav_bytes) = encode_wav_16k(&samples) {
+                        let dest = audio_dir.join(format!("{meeting_id}.wav"));
+                        if std::fs::write(&dest, &wav_bytes).is_ok() {
+                            Some(dest.display().to_string())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         if let Ok(mut meetings) = ctrl.db.list_meetings() {
             if let Some(m) = meetings.iter_mut().find(|m| m.id == meeting_id) {
                 m.ended_at = Some(Utc::now());
@@ -2430,6 +2631,9 @@ async fn stop_meeting_recording(
                 };
                 m.summary = summary_md;
                 let _ = ctrl.db.upsert_meeting(m);
+                if let Some(ref audio_path) = archived_audio_path {
+                    let _ = ctrl.db.set_meeting_audio_path(&m.id, Some(audio_path));
+                }
                 extract_todos_from_summary(&ctrl.db, Some(&m.id), &m.summary);
                 let mut kb_full = format!("Meeting: {}\n{}\n{}\n", m.title, m.summary, m.notes);
                 for s in &m.transcript {
@@ -2793,16 +2997,784 @@ async fn test_ai_provider(provider: LlmProviderConfig) -> Result<String, String>
     ))
 }
 
+const SPEAKER_COLORS: [&str; 6] = [
+    "#054D3D", "#2563EB", "#9333EA", "#B45309", "#BE123C", "#0F766E",
+];
+
+fn speaker_color_for(name: &str) -> String {
+    let mut hash = 0usize;
+    for b in name.bytes() {
+        hash = hash.wrapping_mul(31).wrapping_add(b as usize);
+    }
+    SPEAKER_COLORS[hash % SPEAKER_COLORS.len()].to_string()
+}
+
+fn speaker_id_for(name: &str) -> String {
+    let slug: String = name
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    let cleaned = slug.trim_matches('_').to_string();
+    if cleaned.is_empty() {
+        "speaker_1".to_string()
+    } else {
+        format!("spk_{cleaned}")
+    }
+}
+
+fn parse_timestamp_to_ms(raw: &str) -> Option<u64> {
+    let cleaned = raw.trim().replace(',', ".");
+    let parts: Vec<&str> = cleaned.split(':').collect();
+    match parts.as_slice() {
+        [mm, ss] => {
+            let m: u64 = mm.trim().parse().ok()?;
+            let s: f64 = ss.trim().parse().ok()?;
+            Some((m * 60_000).saturating_add((s * 1000.0).round() as u64))
+        }
+        [hh, mm, ss] => {
+            let h: u64 = hh.trim().parse().ok()?;
+            let m: u64 = mm.trim().parse().ok()?;
+            let s: f64 = ss.trim().parse().ok()?;
+            Some((h * 3_600_000 + m * 60_000).saturating_add((s * 1000.0).round() as u64))
+        }
+        _ => None,
+    }
+}
+
+fn strip_simple_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+fn split_speaker_prefix(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("**") {
+        if let Some((spk, after)) = rest.split_once(":**") {
+            let s = spk.trim();
+            let t = after.trim();
+            if !s.is_empty() && s.chars().count() <= 40 && !t.is_empty() {
+                return Some((s.to_string(), t.to_string()));
+            }
+        }
+        if let Some((spk, after)) = rest.split_once("**") {
+            let after_t = after.trim().strip_prefix(':')?.trim();
+            let s = spk.trim();
+            if !s.is_empty() && s.chars().count() <= 40 && !after_t.is_empty() {
+                return Some((s.to_string(), after_t.to_string()));
+            }
+        }
+    }
+    let (left, right) = trimmed.split_once(':')?;
+    let speaker = left.trim();
+    let text = right.trim();
+    if speaker.is_empty()
+        || text.is_empty()
+        || speaker.chars().count() > 40
+        || speaker.eq_ignore_ascii_case("http")
+        || speaker.eq_ignore_ascii_case("https")
+        || speaker.contains('/')
+        || speaker.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((speaker.to_string(), text.to_string()))
+}
+
+fn extract_leading_timestamp(line: &str) -> (Option<u64>, &str) {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((ts_str, after)) = rest.split_once(']') {
+            if let Some(ms) = parse_timestamp_to_ms(ts_str) {
+                return (Some(ms), after.trim());
+            }
+        }
+    }
+    (None, trimmed)
+}
+
+fn make_segment(speaker: &str, start_ms: u64, end_ms: u64, text: &str) -> TranscriptSegment {
+    let spk = if speaker.trim().is_empty() {
+        "Speaker 1"
+    } else {
+        speaker.trim()
+    };
+    TranscriptSegment {
+        entry_id: Uuid::new_v4().to_string(),
+        speaker_id: speaker_id_for(spk),
+        speaker_name: spk.to_string(),
+        speaker_color: speaker_color_for(spk),
+        start_ms,
+        end_ms: end_ms.max(start_ms),
+        text: text.trim().to_string(),
+    }
+}
+
+fn parse_srt_or_vtt(content: &str, is_vtt: bool) -> Vec<TranscriptSegment> {
+    let mut segments = Vec::new();
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let body = if is_vtt {
+        normalized
+            .trim_start_matches('\u{feff}')
+            .strip_prefix("WEBVTT")
+            .unwrap_or(&normalized)
+    } else {
+        normalized.trim_start_matches('\u{feff}')
+    };
+
+    for block in body.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        if is_vtt
+            && (lines[0].starts_with("NOTE")
+                || lines[0].starts_with("STYLE")
+                || lines[0].starts_with("REGION"))
+        {
+            continue;
+        }
+        let Some(ts_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let ts_line = lines[ts_idx];
+        let Some((start_raw, end_raw_full)) = ts_line.split_once("-->") else {
+            continue;
+        };
+        let start_ms = parse_timestamp_to_ms(start_raw).unwrap_or(0);
+        let end_raw = end_raw_full.split_whitespace().next().unwrap_or("");
+        let end_ms = parse_timestamp_to_ms(end_raw).unwrap_or(start_ms + 3000);
+
+        let text_raw = lines[(ts_idx + 1)..].join(" ");
+        if text_raw.trim().is_empty() {
+            continue;
+        }
+        let mut speaker = "Speaker 1".to_string();
+        let mut cleaned = text_raw.as_str();
+        if let Some(after_v) = text_raw.strip_prefix("<v ") {
+            if let Some((v_name, rest)) = after_v.split_once('>') {
+                if !v_name.trim().is_empty() {
+                    speaker = v_name.trim().to_string();
+                }
+                cleaned = rest;
+            }
+        }
+        let plain = strip_simple_tags(cleaned);
+        if plain.is_empty() {
+            continue;
+        }
+        if speaker == "Speaker 1" {
+            if let Some((sp, tx)) = split_speaker_prefix(&plain) {
+                segments.push(make_segment(&sp, start_ms, end_ms, &tx));
+                continue;
+            }
+        }
+        segments.push(make_segment(&speaker, start_ms, end_ms, &plain));
+    }
+    segments
+}
+
+fn parse_otter_txt(content: &str) -> Vec<TranscriptSegment> {
+    let mut segments = Vec::new();
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut cur_speaker: Option<String> = None;
+    let mut cur_ms: u64 = 0;
+    let mut cur_lines: Vec<String> = Vec::new();
+
+    let flush = |segs: &mut Vec<TranscriptSegment>,
+                 spk: &mut Option<String>,
+                 ms: u64,
+                 lines: &mut Vec<String>| {
+        if !lines.is_empty() {
+            let txt = lines.join(" ").trim().to_string();
+            if !txt.is_empty() {
+                let s = spk.as_deref().unwrap_or("Speaker 1");
+                segs.push(make_segment(s, ms, ms + 5000, &txt));
+            }
+            lines.clear();
+        }
+    };
+
+    for raw in normalized.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            flush(&mut segments, &mut cur_speaker, cur_ms, &mut cur_lines);
+            continue;
+        }
+        // Otter exports headers like "Speaker 1  0:05" or "Alice Smith  12:34"
+        if let Some((left, right)) = line.rsplit_once("  ") {
+            let right_t = right.trim();
+            if let Some(ms) = parse_timestamp_to_ms(right_t) {
+                flush(&mut segments, &mut cur_speaker, cur_ms, &mut cur_lines);
+                cur_speaker = Some(left.trim().to_string());
+                cur_ms = ms;
+                continue;
+            }
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() >= 2 && tokens.len() <= 5 {
+            if let Some(ms) = parse_timestamp_to_ms(tokens[tokens.len() - 1]) {
+                let name = tokens[..tokens.len() - 1].join(" ");
+                if !name.is_empty() && name.chars().count() <= 40 && !name.ends_with(':') {
+                    flush(&mut segments, &mut cur_speaker, cur_ms, &mut cur_lines);
+                    cur_speaker = Some(name);
+                    cur_ms = ms;
+                    continue;
+                }
+            }
+        }
+        let (ts_opt, rest) = extract_leading_timestamp(line);
+        if let Some(ms) = ts_opt {
+            flush(&mut segments, &mut cur_speaker, cur_ms, &mut cur_lines);
+            cur_ms = ms;
+            if let Some((sp, tx)) = split_speaker_prefix(rest) {
+                cur_speaker = Some(sp);
+                cur_lines.push(tx);
+            } else if !rest.is_empty() {
+                cur_lines.push(rest.to_string());
+            }
+            continue;
+        }
+        if let Some((sp, tx)) = split_speaker_prefix(line) {
+            flush(&mut segments, &mut cur_speaker, cur_ms, &mut cur_lines);
+            cur_speaker = Some(sp);
+            cur_lines.push(tx);
+            cur_ms = cur_ms.saturating_add(4000);
+            continue;
+        }
+        cur_lines.push(line.to_string());
+    }
+    flush(&mut segments, &mut cur_speaker, cur_ms, &mut cur_lines);
+    segments
+}
+
+fn json_ts_to_ms(v: Option<&serde_json::Value>) -> Option<u64> {
+    let val = v?;
+    if let Some(f) = val.as_f64() {
+        if f > 100_000.0 {
+            return Some(f.round() as u64);
+        }
+        return Some((f * 1000.0).round() as u64);
+    }
+    if let Some(s) = val.as_str() {
+        if let Some(ms) = parse_timestamp_to_ms(s) {
+            return Some(ms);
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            return Some(dt.timestamp_millis().max(0) as u64);
+        }
+    }
+    None
+}
+
+fn parse_json_transcript(content: &str) -> (Vec<TranscriptSegment>, String, &'static str) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(content.trim_start_matches('\u{feff}'))
+    else {
+        return (parse_plain_or_markdown(content), String::new(), "plain");
+    };
+
+    let mut segments = Vec::new();
+    let mut notes = String::new();
+    let mut detected = "json_import";
+
+    if let Some(monologues) = val.get("monologues").and_then(serde_json::Value::as_array) {
+        detected = "otter_json";
+        for mono in monologues {
+            let speaker = match mono.get("speaker") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Number(n)) => format!("Speaker {n}"),
+                _ => "Speaker 1".to_string(),
+            };
+            let mut text_parts = Vec::new();
+            let mut start_ms: Option<u64> = None;
+            let mut end_ms: u64 = 0;
+            if let Some(elements) = mono.get("elements").and_then(serde_json::Value::as_array) {
+                for el in elements {
+                    if let Some(s) = el.get("value").and_then(serde_json::Value::as_str) {
+                        text_parts.push(s);
+                    }
+                    if start_ms.is_none() {
+                        start_ms = json_ts_to_ms(el.get("ts"));
+                    }
+                    if let Some(e) = json_ts_to_ms(el.get("end_ts")) {
+                        end_ms = e;
+                    }
+                }
+            } else if let Some(t) = mono.get("text").and_then(serde_json::Value::as_str) {
+                text_parts.push(t);
+            }
+            let joined = text_parts.join("").trim().to_string();
+            if !joined.is_empty() {
+                let s_ms = start_ms.unwrap_or(segments.len() as u64 * 5000);
+                segments.push(make_segment(
+                    &speaker,
+                    s_ms,
+                    end_ms.max(s_ms + 3000),
+                    &joined,
+                ));
+            }
+        }
+    }
+
+    if segments.is_empty() {
+        let arr_opt = val
+            .get("transcript")
+            .and_then(serde_json::Value::as_array)
+            .or_else(|| val.get("segments").and_then(serde_json::Value::as_array))
+            .or_else(|| val.as_array());
+        if let Some(arr) = arr_opt {
+            detected = if val.get("notes").is_some() || val.get("document").is_some() {
+                "granola_json"
+            } else {
+                "otter_json"
+            };
+            let mut base_ms: Option<u64> = None;
+            for (i, item) in arr.iter().enumerate() {
+                let Some(text) = item
+                    .get("text")
+                    .or_else(|| item.get("value"))
+                    .or_else(|| item.get("content"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let speaker = item
+                    .get("speaker")
+                    .or_else(|| item.get("speaker_name"))
+                    .or_else(|| item.get("source"))
+                    .and_then(|v| match v {
+                        serde_json::Value::String(s) => Some(s.clone()),
+                        serde_json::Value::Number(n) => Some(format!("Speaker {n}")),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "Speaker 1".to_string());
+                let raw_start = json_ts_to_ms(
+                    item.get("start_ms")
+                        .or_else(|| item.get("start"))
+                        .or_else(|| item.get("ts"))
+                        .or_else(|| item.get("start_timestamp")),
+                );
+                let raw_end = json_ts_to_ms(
+                    item.get("end_ms")
+                        .or_else(|| item.get("end"))
+                        .or_else(|| item.get("end_ts"))
+                        .or_else(|| item.get("end_timestamp")),
+                );
+                let start_ms = match raw_start {
+                    Some(ms) if ms > 1_000_000_000_000 => {
+                        let base = *base_ms.get_or_insert(ms);
+                        ms.saturating_sub(base)
+                    }
+                    Some(ms) => ms,
+                    None => i as u64 * 4000,
+                };
+                let end_ms = match raw_end {
+                    Some(ms) if ms > 1_000_000_000_000 => {
+                        let base = *base_ms.get_or_insert(ms);
+                        ms.saturating_sub(base)
+                    }
+                    Some(ms) => ms,
+                    None => start_ms + 3500,
+                };
+                segments.push(make_segment(&speaker, start_ms, end_ms, text));
+            }
+        }
+    }
+
+    if let Some(n) = val
+        .get("notes")
+        .or_else(|| val.get("notes_markdown"))
+        .or_else(|| val.get("summary"))
+        .and_then(serde_json::Value::as_str)
+    {
+        notes = n.trim().to_string();
+        if detected == "json_import" {
+            detected = "granola_json";
+        }
+    }
+    if segments.is_empty() && !notes.is_empty() {
+        segments = parse_plain_or_markdown(&notes);
+    }
+    (segments, notes, detected)
+}
+
+fn parse_plain_or_markdown(content: &str) -> Vec<TranscriptSegment> {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut text = normalized.trim_start_matches('\u{feff}');
+    // Strip optional YAML frontmatter.
+    if let Some(rest) = text.strip_prefix("---\n") {
+        if let Some((_, after)) = rest.split_once("\n---") {
+            text = after.trim_start();
+        }
+    }
+    // Prefer ## Transcript section if present (Granola markdown export).
+    if let Some(pos) = text
+        .lines()
+        .position(|l| l.trim().eq_ignore_ascii_case("## transcript"))
+    {
+        let tail: Vec<&str> = text.lines().skip(pos + 1).collect();
+        let joined = tail.join("\n");
+        let parsed = parse_otter_txt(&joined);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
+    let mut segments = Vec::new();
+    let mut cursor_ms = 0u64;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line == "---" {
+            continue;
+        }
+        let (ts_opt, rest) = extract_leading_timestamp(line);
+        if let Some(ms) = ts_opt {
+            cursor_ms = ms;
+        }
+        let (speaker, body) = split_speaker_prefix(rest)
+            .unwrap_or_else(|| ("Speaker 1".to_string(), rest.to_string()));
+        if body.trim().is_empty() {
+            continue;
+        }
+        segments.push(make_segment(&speaker, cursor_ms, cursor_ms + 4000, &body));
+        cursor_ms = cursor_ms.saturating_add(4500);
+    }
+    segments
+}
+
+fn parse_transcript_content(
+    content: &str,
+    format_hint: Option<&str>,
+) -> (Vec<TranscriptSegment>, String, &'static str) {
+    let hint = format_hint
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let trimmed = content.trim_start_matches('\u{feff}').trim_start();
+
+    match hint.as_str() {
+        "srt" => (parse_srt_or_vtt(content, false), String::new(), "srt"),
+        "vtt" | "webvtt" => (parse_srt_or_vtt(content, true), String::new(), "vtt"),
+        "otter_json" | "granola_json" | "json" => parse_json_transcript(content),
+        "otter" | "otter_txt" => (parse_otter_txt(content), String::new(), "otter_txt"),
+        "granola" | "granola_md" | "md" | "markdown" => (
+            parse_plain_or_markdown(content),
+            String::new(),
+            "granola_md",
+        ),
+        "txt" | "plain" => (parse_plain_or_markdown(content), String::new(), "plain"),
+        _ => {
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                parse_json_transcript(content)
+            } else if trimmed.starts_with("WEBVTT") {
+                (parse_srt_or_vtt(content, true), String::new(), "vtt")
+            } else if content.contains("-->")
+                && content
+                    .lines()
+                    .any(|l| l.contains(',') && l.contains("-->"))
+            {
+                (parse_srt_or_vtt(content, false), String::new(), "srt")
+            } else if content.lines().any(|l| {
+                l.trim().eq_ignore_ascii_case("## transcript") || l.trim().starts_with("**")
+            }) {
+                (
+                    parse_plain_or_markdown(content),
+                    String::new(),
+                    "granola_md",
+                )
+            } else {
+                let otter = parse_otter_txt(content);
+                if !otter.is_empty() {
+                    (otter, String::new(), "otter_txt")
+                } else {
+                    (parse_plain_or_markdown(content), String::new(), "plain")
+                }
+            }
+        }
+    }
+}
+
+fn tokenize_search_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| {
+                !c.is_alphanumeric() && !('\u{0980}'..='\u{09FF}').contains(&c)
+            })
+            .to_lowercase()
+        })
+        .filter(|w| w.chars().count() >= 2)
+        .collect()
+}
+
+fn score_meeting_for_query(m: &MeetingItem, query_lower: &str, words: &[String]) -> i64 {
+    let title_l = m.title.to_lowercase();
+    let summary_l = m.summary.to_lowercase();
+    let dec_l = m.decisions_md.as_deref().unwrap_or("").to_lowercase();
+    let disc_l = m.discussed_md.as_deref().unwrap_or("").to_lowercase();
+    let notes_l = m.notes.to_lowercase();
+    let mut score = 0i64;
+    if !query_lower.is_empty() {
+        if title_l.contains(query_lower) {
+            score += 12;
+        }
+        if summary_l.contains(query_lower) || dec_l.contains(query_lower) {
+            score += 6;
+        }
+    }
+    for w in words {
+        if title_l.contains(w) {
+            score += 5;
+        }
+        if summary_l.contains(w) {
+            score += 3;
+        }
+        if dec_l.contains(w) || disc_l.contains(w) {
+            score += 3;
+        }
+        if notes_l.contains(w) {
+            score += 2;
+        }
+    }
+    let mut seg_hits = 0i64;
+    for seg in &m.transcript {
+        let low = seg.text.to_lowercase();
+        let hits = words.iter().filter(|w| low.contains(w.as_str())).count() as i64;
+        if hits > 0 {
+            seg_hits += 1;
+            score += hits.min(4);
+            if seg_hits >= 10 {
+                break;
+            }
+        }
+    }
+    score
+}
+
+fn detect_pending_folder_action(
+    question: &str,
+    meeting_id: Option<&str>,
+    meetings: &[MeetingItem],
+    folders: &[FolderItem],
+) -> Option<PendingFolderAction> {
+    let trimmed = question.trim().trim_end_matches(['.', '!', '?']);
+    let low = trimmed.to_lowercase();
+
+    for prefix in [
+        "create a folder called ",
+        "create a folder named ",
+        "create folder called ",
+        "create folder named ",
+        "create folder ",
+        "make a folder called ",
+        "make folder ",
+        "new folder ",
+    ] {
+        if low.starts_with(prefix) {
+            let name = trimmed[prefix.len()..]
+                .trim()
+                .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+                .trim();
+            if !name.is_empty() && name.chars().count() <= 80 {
+                return Some(PendingFolderAction {
+                    kind: "create_folder".to_string(),
+                    folder_name: name.to_string(),
+                    folder_id: None,
+                    meeting_id: None,
+                    meeting_title: None,
+                    description: format!("Create a new meeting folder named \"{name}\"?"),
+                });
+            }
+        }
+    }
+
+    let move_rest = low
+        .strip_prefix("move ")
+        .or_else(|| low.strip_prefix("put "));
+    if let Some(rest_low) = move_rest {
+        let sep = if rest_low.contains(" to folder ") {
+            Some(" to folder ")
+        } else if rest_low.contains(" into folder ") {
+            Some(" into folder ")
+        } else if rest_low.contains(" to ") {
+            Some(" to ")
+        } else if rest_low.contains(" into ") {
+            Some(" into ")
+        } else {
+            None
+        };
+        if let Some(s) = sep {
+            let orig_prefix_len = trimmed.len() - rest_low.len();
+            let orig_rest = &trimmed[orig_prefix_len..];
+            if let Some(pos) = rest_low.rfind(s) {
+                let target_raw = orig_rest[..pos]
+                    .trim()
+                    .trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+                let folder_raw = orig_rest[(pos + s.len())..]
+                    .trim()
+                    .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+                    .trim_end_matches(" folder")
+                    .trim();
+                if !folder_raw.is_empty() && folder_raw.chars().count() <= 80 {
+                    let target_low = target_raw.to_lowercase();
+                    let matched_meeting = if matches!(
+                        target_low.as_str(),
+                        "this" | "this meeting" | "this note" | "it" | "current meeting"
+                    ) {
+                        meeting_id.and_then(|mid| meetings.iter().find(|m| m.id == mid))
+                    } else {
+                        meetings
+                            .iter()
+                            .find(|m| m.title.to_lowercase().contains(&target_low))
+                            .or_else(|| {
+                                meeting_id.and_then(|mid| meetings.iter().find(|m| m.id == mid))
+                            })
+                    };
+                    if let Some(m) = matched_meeting {
+                        let matched_folder = folders
+                            .iter()
+                            .find(|f| f.name.eq_ignore_ascii_case(folder_raw));
+                        return Some(PendingFolderAction {
+                            kind: "move_meeting".to_string(),
+                            folder_name: matched_folder
+                                .map(|f| f.name.clone())
+                                .unwrap_or_else(|| folder_raw.to_string()),
+                            folder_id: matched_folder.map(|f| f.id.clone()),
+                            meeting_id: Some(m.id.clone()),
+                            meeting_title: Some(m.title.clone()),
+                            description: format!(
+                                "Move meeting \"{}\" into folder \"{}\"?",
+                                m.title, folder_raw
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let stripped = raw
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()?;
+    let mut parts = stripped.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
 #[tauri::command(rename_all = "snake_case")]
 async fn ask_notetaker(
     ctrl: State<'_, Arc<AppController>>,
     meeting_id: Option<String>,
     question: String,
     scope: Option<String>,
-) -> Result<AskNotetakerResponse, String> {
+    chat_id: Option<String>,
+) -> Result<AskNotetakerReply, String> {
     let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
     let use_everything = scope.as_deref() == Some("everything");
     let provider = prefs.effective_summarizer_provider().clone();
+    let resolved_chat_id = chat_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if use_everything {
+                "kb_global".to_string()
+            } else {
+                meeting_id.clone().unwrap_or_else(|| "global".into())
+            }
+        });
+
+    let all_meetings = ctrl.db.list_meetings().unwrap_or_default();
+    let all_folders = ctrl.db.list_folders().unwrap_or_default();
+    if let Some(pending) = detect_pending_folder_action(
+        &question,
+        meeting_id.as_deref(),
+        &all_meetings,
+        &all_folders,
+    ) {
+        let answer = format!(
+            "Please confirm: **{}**\n\nI won't modify your folders until you approve this action.",
+            pending.description
+        );
+        let scope_tag = if use_everything {
+            "everything"
+        } else {
+            "meeting"
+        };
+        let _ = ctrl.db.append_notetaker_chat_with_citations(
+            &resolved_chat_id,
+            meeting_id.as_deref(),
+            "Ask Local Flow",
+            "user",
+            &question,
+            Some(scope_tag),
+            &[],
+        );
+        let _ = ctrl.db.append_notetaker_chat_with_citations(
+            &resolved_chat_id,
+            meeting_id.as_deref(),
+            "Ask Local Flow",
+            "assistant",
+            &answer,
+            Some(scope_tag),
+            &[],
+        );
+        return Ok(AskNotetakerReply {
+            answer,
+            citations: Vec::new(),
+            chat_id: Some(resolved_chat_id),
+            pending_action: Some(pending),
+        });
+    }
+
+    // Load recent conversation turns so follow-up questions keep multi-turn context.
+    let history_turns = ctrl
+        .db
+        .list_notetaker_chat_messages(&resolved_chat_id)
+        .unwrap_or_default();
+    let recent_history_blob = history_turns
+        .iter()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|m| {
+            let role_label = if m.role == "user" {
+                "User"
+            } else {
+                "Assistant"
+            };
+            let snippet: String = m.content.chars().take(400).collect();
+            format!("{role_label}: {snippet}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let history_section = if recent_history_blob.is_empty() {
+        String::new()
+    } else {
+        format!("Previous turns:\n{recent_history_blob}\n\n")
+    };
 
     let (answer, citations) = if use_everything {
         let q_vec = if resolve_embedding_model_path(&ctrl.models_dir).is_some() {
@@ -2814,13 +3786,13 @@ async fn ask_notetaker(
         };
         let mut hits = ctrl
             .db
-            .search_kb_hybrid(&question, q_vec.as_deref(), 5)
+            .search_kb_hybrid(&question, q_vec.as_deref(), 8)
             .map_err(|e| e.to_string())?;
         if hits.is_empty() {
             let _ = ctrl.db.rebuild_kb_text_from_sources();
             hits = ctrl
                 .db
-                .search_kb_hybrid(&question, q_vec.as_deref(), 5)
+                .search_kb_hybrid(&question, q_vec.as_deref(), 8)
                 .map_err(|e| e.to_string())?;
         }
         let rag_ctx = hits
@@ -2841,19 +3813,43 @@ async fn ask_notetaker(
         } else if !has_usable_llm(&provider) {
             format!("Top matching sources across your Knowledge Base:\n\n{rag_ctx}")
         } else {
-            let sys = "You are Local Flow Knowledge Base assistant. Answer concisely using ONLY the retrieved context blocks below, preserve English or বাংলা (Bengali), and cite exact sources inline in square brackets like `[history · Title · Time]` or `[note · Title]`.";
-            let user_msg = format!("Question: {question}\n\nRetrieved Context:\n{rag_ctx}");
+            let sys = "You are Local Flow Knowledge Base assistant. Answer concisely using ONLY the retrieved context blocks below, preserve English or বাংলা (Bengali), and cite exact sources inline in square brackets like `[meeting · Title · Time]`, `[note · Title]`, or `[history · Title · Time]`.";
+            let user_msg =
+                format!("{history_section}Question: {question}\n\nRetrieved Context:\n{rag_ctx}");
             run_llm_prompt(&provider, sys, &user_msg)
                 .await
                 .unwrap_or_else(|_| format!("Matching sources:\n\n{rag_ctx}"))
         };
         (ans, hits)
     } else {
-        let meetings = ctrl.db.list_meetings().map_err(|e| e.to_string())?;
-        let context_blob = meetings
+        let query_lower = question.trim().to_lowercase();
+        let q_words = tokenize_search_words(&question);
+        let selected_meetings: Vec<&MeetingItem> = if let Some(ref mid) = meeting_id {
+            all_meetings.iter().filter(|m| &m.id == mid).collect()
+        } else {
+            let mut ranked: Vec<(i64, &MeetingItem)> = all_meetings
+                .iter()
+                .map(|m| (score_meeting_for_query(m, &query_lower, &q_words), m))
+                .collect();
+            ranked.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.modified_at.cmp(&a.1.modified_at))
+            });
+            let positive: Vec<&MeetingItem> = ranked
+                .iter()
+                .filter(|(score, _)| *score > 0)
+                .take(5)
+                .map(|(_, m)| *m)
+                .collect();
+            if positive.is_empty() {
+                all_meetings.iter().take(5).collect()
+            } else {
+                positive
+            }
+        };
+
+        let context_blob = selected_meetings
             .iter()
-            .filter(|m| meeting_id.as_ref().is_none_or(|id| id == &m.id))
-            .take(5)
             .map(|m| {
                 let t = m
                     .transcript
@@ -2862,28 +3858,51 @@ async fn ask_notetaker(
                     .collect::<Vec<_>>()
                     .join("\n");
                 format!(
-                    "### {}\nSummary:\n{}\nNotes:\n{}\nTranscript:\n{}",
-                    m.title, m.summary, m.notes, t
+                    "### {}\nSummary:\n{}\nDecisions:\n{}\nDiscussed:\n{}\nNotes:\n{}\nTranscript:\n{}",
+                    m.title,
+                    m.summary,
+                    m.decisions_md.as_deref().unwrap_or(""),
+                    m.discussed_md.as_deref().unwrap_or(""),
+                    m.notes,
+                    t
                 )
             })
             .collect::<Vec<_>>()
             .join("\n\n---\n\n");
 
+        let citations: Vec<KbSearchResult> = selected_meetings
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let snippet_src = if !m.summary.trim().is_empty() {
+                    m.summary.as_str()
+                } else if let Some(seg) = m.transcript.iter().find(|seg| {
+                    let low = seg.text.to_lowercase();
+                    q_words.iter().any(|w| low.contains(w.as_str()))
+                }) {
+                    seg.text.as_str()
+                } else {
+                    m.transcript
+                        .first()
+                        .map(|s| s.text.as_str())
+                        .unwrap_or(&m.notes)
+                };
+                let snippet: String = snippet_src.chars().take(200).collect();
+                KbSearchResult {
+                    chunk_id: format!("meeting_{}_{idx}", m.id),
+                    source_type: "meeting".to_string(),
+                    source_id: m.id.clone(),
+                    source_title: m.title.clone(),
+                    snippet,
+                    created_at: m.modified_at.to_rfc3339(),
+                    score: 1.0 - (idx as f32 * 0.05),
+                }
+            })
+            .collect();
+
         let ans = if !has_usable_llm(&provider) {
-            let q_words: Vec<String> = question
-                .split_whitespace()
-                .map(|w| {
-                    w.trim_matches(|c: char| !c.is_alphanumeric())
-                        .to_lowercase()
-                })
-                .filter(|w| w.len() >= 3)
-                .collect();
             let mut hits: Vec<String> = Vec::new();
-            'outer: for m in meetings
-                .iter()
-                .filter(|m| meeting_id.as_ref().is_none_or(|id| id == &m.id))
-                .take(5)
-            {
+            'outer: for m in &selected_meetings {
                 for seg in &m.transcript {
                     let low = seg.text.to_lowercase();
                     if q_words.is_empty() || q_words.iter().any(|w| low.contains(w)) {
@@ -2906,34 +3925,584 @@ async fn ask_notetaker(
             }
         } else {
             let sys = "You are Local Flow Ask Anything. Answer concisely using ONLY the provided meeting or video records, preserving the user's language (English or Bengali বাংলা).";
-            let user_msg = format!("Question: {question}\n\nRecords:\n{context_blob}");
+            let user_msg =
+                format!("{history_section}Question: {question}\n\nRecords:\n{context_blob}");
             run_llm_prompt(&provider, sys, &user_msg)
                 .await
                 .unwrap_or_else(|e| format!("AI Q&A fallback ({e}):\n\n{context_blob}"))
         };
-        (ans, Vec::new())
+        (ans, citations)
     };
 
-    let chat_id = if use_everything {
-        "kb_global".to_string()
+    let scope_tag = if use_everything {
+        "everything"
     } else {
-        meeting_id.clone().unwrap_or_else(|| "global".into())
+        "meeting"
     };
-    let _ = ctrl.db.append_notetaker_chat(
-        &chat_id,
+    let chat_title: String = question.trim().chars().take(48).collect();
+    let title_label = if chat_title.is_empty() {
+        "Ask Local Flow"
+    } else {
+        chat_title.as_str()
+    };
+    let _ = ctrl.db.append_notetaker_chat_with_citations(
+        &resolved_chat_id,
         meeting_id.as_deref(),
-        "Ask Local Flow",
+        title_label,
         "user",
         &question,
+        Some(scope_tag),
+        &[],
     );
-    let _ = ctrl.db.append_notetaker_chat(
-        &chat_id,
+    let _ = ctrl.db.append_notetaker_chat_with_citations(
+        &resolved_chat_id,
         meeting_id.as_deref(),
-        "Ask Local Flow",
+        title_label,
         "assistant",
         &answer,
+        Some(scope_tag),
+        &citations,
     );
+    Ok(AskNotetakerReply {
+        answer,
+        citations,
+        chat_id: Some(resolved_chat_id),
+        pending_action: None,
+    })
+}
+
+#[tauri::command]
+async fn get_mcp_status(ctrl: State<'_, Arc<AppController>>) -> Result<mcp::McpStatus, String> {
+    let (enabled, port, has_token) = {
+        let guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
+        let has_tok = guard
+            .prefs
+            .mcp_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        let port = if guard.prefs.mcp_port == 0 {
+            49152
+        } else {
+            guard.prefs.mcp_port
+        };
+        (guard.prefs.mcp_enabled, port, has_tok)
+    };
+    let slot = ctrl.mcp_handle.lock().await;
+    if let Some(ref handle) = *slot {
+        return Ok(handle.status(has_token));
+    }
+    Ok(mcp::McpStatus {
+        running: false,
+        url: format!("http://127.0.0.1:{port}/mcp"),
+        port,
+        has_token,
+        last_error: if enabled && !has_token {
+            Some("Generate an MCP bearer token before starting the server.".into())
+        } else {
+            None
+        },
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn rename_folder(
+    ctrl: State<'_, Arc<AppController>>,
+    id: String,
+    name: String,
+    description: Option<String>,
+) -> Result<Option<FolderItem>, String> {
+    ctrl.db
+        .rename_folder(&id, &name, description.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn delete_folder(ctrl: State<'_, Arc<AppController>>, id: String) -> Result<bool, String> {
+    ctrl.db.delete_folder(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_contacts(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<ContactItem>, String> {
+    ctrl.db.list_contacts().map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn upsert_contact(
+    ctrl: State<'_, Arc<AppController>>,
+    contact: ContactItem,
+) -> Result<ContactItem, String> {
+    ctrl.db.upsert_contact(&contact).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn delete_contact(ctrl: State<'_, Arc<AppController>>, id: String) -> Result<bool, String> {
+    ctrl.db.delete_contact(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn list_meeting_mentions(
+    ctrl: State<'_, Arc<AppController>>,
+    meeting_id: String,
+) -> Result<Vec<MeetingMention>, String> {
+    ctrl.db
+        .list_meeting_mentions(&meeting_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn add_meeting_mention(
+    ctrl: State<'_, Arc<AppController>>,
+    mention: MeetingMention,
+) -> Result<MeetingMention, String> {
+    ctrl.db
+        .add_meeting_mention(&mention)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn delete_meeting_mention(ctrl: State<'_, Arc<AppController>>, id: String) -> Result<bool, String> {
+    ctrl.db
+        .delete_meeting_mention(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_ask_skills(ctrl: State<'_, Arc<AppController>>) -> Result<Vec<AskSkill>, String> {
+    ctrl.db.list_ask_skills().map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn upsert_ask_skill(
+    ctrl: State<'_, Arc<AppController>>,
+    skill: AskSkill,
+) -> Result<AskSkill, String> {
+    ctrl.db.upsert_ask_skill(&skill).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn delete_ask_skill(ctrl: State<'_, Arc<AppController>>, id: String) -> Result<bool, String> {
+    ctrl.db.delete_ask_skill(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn list_notetaker_chats(
+    ctrl: State<'_, Arc<AppController>>,
+    meeting_id: Option<String>,
+) -> Result<Vec<NotetakerChatThread>, String> {
+    ctrl.db
+        .list_notetaker_chats(meeting_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn list_notetaker_chat_messages(
+    ctrl: State<'_, Arc<AppController>>,
+    chat_id: String,
+) -> Result<Vec<NotetakerChatMessage>, String> {
+    ctrl.db
+        .list_notetaker_chat_messages(&chat_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn clear_notetaker_chat(
+    ctrl: State<'_, Arc<AppController>>,
+    chat_id: String,
+) -> Result<usize, String> {
+    ctrl.db
+        .clear_notetaker_chat(&chat_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn update_meeting_speakers(
+    ctrl: State<'_, Arc<AppController>>,
+    meeting_id: String,
+    rename_map: HashMap<String, String>,
+) -> Result<MeetingItem, String> {
+    let mut meeting = ctrl
+        .db
+        .get_meeting(&meeting_id)
+        .map_err(|e| e.to_string())?
+        .filter(|m| !m.is_deleted)
+        .ok_or_else(|| "Meeting not found".to_string())?;
+
+    let mut clean_map = HashMap::new();
+    for (k, v) in rename_map {
+        let new_name = v.trim();
+        if !new_name.is_empty() {
+            clean_map.insert(k, new_name.to_string());
+        }
+    }
+
+    for seg in &mut meeting.transcript {
+        if let Some(target) = clean_map
+            .get(&seg.speaker_id)
+            .or_else(|| clean_map.get(&seg.speaker_name))
+        {
+            seg.speaker_name = target.clone();
+            seg.speaker_color = speaker_color_for(target);
+        }
+    }
+
+    let mut participants: Vec<String> = Vec::new();
+    for p in &meeting.participant_names {
+        let mapped = clean_map.get(p).cloned().unwrap_or_else(|| p.clone());
+        let trimmed = mapped.trim();
+        if !trimmed.is_empty() && !participants.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+            participants.push(trimmed.to_string());
+        }
+    }
+    for seg in &meeting.transcript {
+        let trimmed = seg.speaker_name.trim();
+        if !trimmed.is_empty() && !participants.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+            participants.push(trimmed.to_string());
+        }
+    }
+    meeting.participant_names = participants;
+    meeting.modified_at = Utc::now();
+
+    ctrl.db
+        .upsert_meeting(&meeting)
+        .map_err(|e| e.to_string())?;
+    let mut kb_full = format!(
+        "Meeting: {}\n{}\n{}\n",
+        meeting.title, meeting.summary, meeting.notes
+    );
+    for s in &meeting.transcript {
+        kb_full.push_str(&format!("{}: {}\n", s.speaker_name, s.text));
+    }
+    spawn_kb_index_source(
+        Arc::clone(&ctrl),
+        "meeting",
+        meeting.id.clone(),
+        meeting.title.clone(),
+        kb_full,
+        meeting.modified_at.to_rfc3339(),
+    );
+    Ok(meeting)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn import_transcript_file(
+    ctrl: State<'_, Arc<AppController>>,
+    title: String,
+    content: String,
+    format: Option<String>,
+) -> Result<MeetingItem, String> {
+    if content.trim().is_empty() {
+        return Err("Transcript content cannot be empty.".to_string());
+    }
+    let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    let (segments, imported_notes, detected_fmt) =
+        parse_transcript_content(&content, format.as_deref());
+    if segments.is_empty() && imported_notes.trim().is_empty() {
+        return Err("Could not parse any transcript segments from the provided content.".into());
+    }
+
+    let final_title = if title.trim().is_empty() {
+        format!("Imported Transcript ({detected_fmt})")
+    } else {
+        title.trim().to_string()
+    };
+    let recorded_ms = segments.iter().map(|s| s.end_ms).max().unwrap_or(0) as i64;
+    let mut participants: Vec<String> = Vec::new();
+    for seg in &segments {
+        if !participants
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&seg.speaker_name))
+        {
+            participants.push(seg.speaker_name.clone());
+        }
+    }
+
+    let summary_md = summarize_meeting_with_options(
+        prefs.effective_summarizer_provider(),
+        &final_title,
+        &segments,
+        &imported_notes,
+        SummaryStyle::Balanced,
+        SummaryOutputLang::Auto,
+    )
+    .await
+    .unwrap_or_default();
+    let structured = parse_structured_summary(&summary_md);
+    let now = Utc::now();
+    let meeting = MeetingItem {
+        id: Uuid::new_v4().to_string(),
+        title: final_title,
+        created_at: now,
+        modified_at: now,
+        ended_at: Some(now),
+        recorded_ms,
+        notes: imported_notes,
+        summary: summary_md.clone(),
+        transcript: segments,
+        participant_names: participants,
+        calendar_event_id: None,
+        folder_id: None,
+        is_deleted: false,
+        decisions_md: if structured.decisions_md.trim().is_empty() {
+            None
+        } else {
+            Some(structured.decisions_md)
+        },
+        discussed_md: if structured.discussed_md.trim().is_empty() {
+            None
+        } else {
+            Some(structured.discussed_md)
+        },
+        summary_language: None,
+        import_source: Some(detected_fmt.to_string()),
+        has_audio_blob: false,
+    };
+
+    if !matches!(prefs.local_data_policy, LocalDataPolicy::NeverStore) {
+        ctrl.db
+            .upsert_meeting(&meeting)
+            .map_err(|e| e.to_string())?;
+        extract_todos_from_summary(&ctrl.db, Some(&meeting.id), &summary_md);
+        let mut kb_full = format!(
+            "Meeting: {}\n{}\n{}\n",
+            meeting.title, meeting.summary, meeting.notes
+        );
+        for s in &meeting.transcript {
+            kb_full.push_str(&format!("{}: {}\n", s.speaker_name, s.text));
+        }
+        spawn_kb_index_source(
+            Arc::clone(&ctrl),
+            "meeting",
+            meeting.id.clone(),
+            meeting.title.clone(),
+            kb_full,
+            meeting.modified_at.to_rfc3339(),
+        );
+    }
+    Ok(meeting)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn run_ask_skill_on_meeting(
+    ctrl: State<'_, Arc<AppController>>,
+    skill_id: String,
+    meeting_id: Option<String>,
+    profile_id: Option<String>,
+) -> Result<AskNotetakerResponse, String> {
+    let prefs = ctrl.shared.lock().map_err(|e| e.to_string())?.prefs.clone();
+    let provider = profile_id
+        .as_deref()
+        .and_then(|pid| prefs.ai_profiles.iter().find(|p| p.id == pid))
+        .map(|p| p.provider.clone())
+        .unwrap_or_else(|| prefs.effective_summarizer_provider().clone());
+
+    let skills = ctrl.db.list_ask_skills().map_err(|e| e.to_string())?;
+    let skill = skills
+        .into_iter()
+        .find(|s| s.id == skill_id || s.name.eq_ignore_ascii_case(&skill_id))
+        .ok_or_else(|| "Ask skill not found".to_string())?;
+
+    let (context_blob, citations) = if let Some(ref mid) = meeting_id {
+        let m = ctrl
+            .db
+            .get_meeting(mid)
+            .map_err(|e| e.to_string())?
+            .filter(|m| !m.is_deleted)
+            .ok_or_else(|| "Meeting not found".to_string())?;
+        let mut t = String::new();
+        for s in &m.transcript {
+            let mins = s.start_ms / 60_000;
+            let secs = (s.start_ms % 60_000) / 1000;
+            t.push_str(&format!(
+                "[{mins:02}:{secs:02}] {}: {}\n",
+                s.speaker_name, s.text
+            ));
+        }
+        let ctx = format!(
+            "Title: {}\nParticipants: {}\nSummary:\n{}\nDecisions:\n{}\nDiscussed:\n{}\nNotes:\n{}\nTranscript:\n{}",
+            m.title,
+            m.participant_names.join(", "),
+            m.summary,
+            m.decisions_md.as_deref().unwrap_or(""),
+            m.discussed_md.as_deref().unwrap_or(""),
+            m.notes,
+            t
+        );
+        let cit = vec![KbSearchResult {
+            chunk_id: format!("skill_meeting_{}", m.id),
+            source_type: "meeting".to_string(),
+            source_id: m.id.clone(),
+            source_title: m.title.clone(),
+            snippet: m.summary.chars().take(200).collect(),
+            created_at: m.modified_at.to_rfc3339(),
+            score: 1.0,
+        }];
+        (ctx, cit)
+    } else {
+        let meetings = ctrl.db.list_meetings().map_err(|e| e.to_string())?;
+        let top: Vec<MeetingItem> = meetings.into_iter().take(5).collect();
+        let ctx = top
+            .iter()
+            .map(|m| {
+                format!(
+                    "### {}\nSummary:\n{}\nDecisions:\n{}",
+                    m.title,
+                    m.summary,
+                    m.decisions_md.as_deref().unwrap_or("")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n---\n\n");
+        let cit = top
+            .iter()
+            .enumerate()
+            .map(|(i, m)| KbSearchResult {
+                chunk_id: format!("skill_global_{}_{i}", m.id),
+                source_type: "meeting".to_string(),
+                source_id: m.id.clone(),
+                source_title: m.title.clone(),
+                snippet: m.summary.chars().take(200).collect(),
+                created_at: m.modified_at.to_rfc3339(),
+                score: 1.0 - (i as f32 * 0.05),
+            })
+            .collect();
+        (ctx, cit)
+    };
+
+    let lang_directive = match skill
+        .output_language
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("bn") | Some("bengali") | Some("bangla") => {
+            "\nWrite the final response strictly in natural Bengali (বাংলা)."
+        }
+        Some("en") | Some("english") => "\nWrite the final response in clear English.",
+        _ => "",
+    };
+
+    let answer = if has_usable_llm(&provider) {
+        let sys = format!(
+            "You are Local Flow executing the reusable Ask Skill '{}'. Follow the instructions carefully and stay strictly grounded in the provided meeting context.{lang_directive}",
+            skill.name
+        );
+        let user_msg = format!(
+            "Skill Instructions:\n{}\n\nContext:\n{context_blob}",
+            skill.prompt_template
+        );
+        run_llm_prompt(&provider, &sys, &user_msg)
+            .await
+            .unwrap_or_else(|e| {
+                format!(
+                    "### {} (Prompt Ready — AI error: {e})\n\n{}\n\n---\n\n{}",
+                    skill.name, skill.prompt_template, context_blob
+                )
+            })
+    } else {
+        format!(
+            "### {} (Prompt Ready)\n\nNo AI engine is active yet. Copy this prompt into your preferred AI tool, connect Claude/Gemini via Local MCP, or configure an engine in Settings -> AI Engines.\n\n**Instructions:**\n{}\n\n**Context:**\n{}",
+            skill.name,
+            skill.prompt_template,
+            context_blob.chars().take(2400).collect::<String>()
+        )
+    };
+
     Ok(AskNotetakerResponse { answer, citations })
+}
+
+#[tauri::command]
+async fn check_for_updates_cmd() -> Result<UpdateCheckResult, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let default_res = UpdateCheckResult {
+        current_version: current_version.clone(),
+        latest_version: None,
+        release_url: GITHUB_LATEST_RELEASE_PAGE.to_string(),
+        update_available: false,
+        notes_snippet: None,
+    };
+
+    #[cfg(target_os = "android")]
+    {
+        Ok(default_res)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let ua = format!("LocalFlow/{}", current_version);
+        let mut cmd = tokio::process::Command::new("curl");
+        cmd.args([
+            "-sS",
+            "-L",
+            "--max-redirs",
+            "3",
+            "--max-time",
+            "6",
+            "-H",
+            &format!("User-Agent: {ua}"),
+            "-H",
+            "Accept: application/vnd.github+json",
+            GITHUB_LATEST_RELEASE_API,
+        ]);
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let output =
+            match tokio::time::timeout(std::time::Duration::from_secs(7), cmd.output()).await {
+                Ok(Ok(o)) if o.status.success() => o,
+                _ => return Ok(default_res),
+            };
+
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+            return Ok(default_res);
+        };
+        let Some(tag) = json
+            .get("tag_name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(default_res);
+        };
+
+        let latest_clean = tag.trim_start_matches(['v', 'V']).to_string();
+        let update_available = match (
+            parse_semver_tuple(&current_version),
+            parse_semver_tuple(&latest_clean),
+        ) {
+            (Some(cur), Some(lat)) => lat > cur,
+            _ => false,
+        };
+        let release_url = json
+            .get("html_url")
+            .and_then(serde_json::Value::as_str)
+            .filter(|u| u.starts_with("https://"))
+            .unwrap_or(GITHUB_LATEST_RELEASE_PAGE)
+            .to_string();
+        let notes_snippet = json
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(|b| {
+                let s: String = b.chars().take(280).collect();
+                if b.chars().count() > 280 {
+                    format!("{s}…")
+                } else {
+                    s
+                }
+            });
+
+        Ok(UpdateCheckResult {
+            current_version,
+            latest_version: Some(latest_clean),
+            release_url,
+            update_available,
+            notes_snippet,
+        })
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -3654,8 +5223,9 @@ pub fn run() {
             }));
 
             let ctrl = Arc::new(AppController {
-                db,
+                db: Arc::new(db),
                 platform: create_platform_bridge(),
+                data_dir,
                 config_path,
                 models_dir,
                 shared,
@@ -3667,14 +5237,23 @@ pub fn run() {
                 translation_hint_shown: AtomicBool::new(false),
                 chip_gen: Arc::new(ChipGenerationTracker::new()),
                 dictation_gen: Arc::new(AtomicU64::new(0)),
+                live_gen: Arc::new(AtomicU64::new(0)),
                 dictation_cancel_tx,
                 dictation_cancel_rx,
                 last_paste_target: Mutex::new(None),
                 last_chip_replaced_paste: AtomicBool::new(false),
                 overlay_pre_chip_pos: Mutex::new(None),
+                mcp_handle: tokio::sync::Mutex::new(None),
             });
             app.manage(Arc::clone(&ctrl));
             spawn_model_prewarm(ctrl.models_dir.clone(), prefs.clone());
+            if prefs.mcp_enabled {
+                let ctrl_mcp = Arc::clone(&ctrl);
+                let prefs_mcp = prefs.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = ctrl_mcp.sync_mcp_server(&prefs_mcp).await;
+                });
+            }
 
             // Background startup KB initial index/backfill + 60s desktop reminder, audio purge & idle LLM unload loop
             let app_bg_loop = app.handle().clone();
@@ -3846,6 +5425,10 @@ pub fn run() {
                                 let _ = tokio::time::timeout(
                                     std::time::Duration::from_secs(3),
                                     async {
+                                        if let Some(ctrl) = app_q.try_state::<Arc<AppController>>()
+                                        {
+                                            ctrl.stop_mcp_server().await;
+                                        }
                                         local_flow_asr::shutdown_warm_whisper_server().await;
                                         local_flow_llm::shutdown_warm_llama_servers().await;
                                     },
@@ -4308,12 +5891,41 @@ pub fn run() {
             show_flow_bar,
             snooze_flow_bar_1h,
             set_shortcut_recording,
+            get_mcp_status,
+            rename_folder,
+            delete_folder,
+            list_contacts,
+            upsert_contact,
+            delete_contact,
+            list_meeting_mentions,
+            add_meeting_mention,
+            delete_meeting_mention,
+            list_ask_skills,
+            upsert_ask_skill,
+            delete_ask_skill,
+            list_notetaker_chats,
+            list_notetaker_chat_messages,
+            clear_notetaker_chat,
+            update_meeting_speakers,
+            import_transcript_file,
+            run_ask_skill_on_meeting,
+            check_for_updates_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Local Flow");
 
-    app.run(|_app_handle, event| {
+    app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            if let Some(ctrl) = app_handle.try_state::<Arc<AppController>>() {
+                let ctrl_exit = Arc::clone(&*ctrl);
+                let _ = tauri::async_runtime::block_on(async move {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        ctrl_exit.stop_mcp_server(),
+                    )
+                    .await;
+                });
+            }
             #[cfg(desktop)]
             {
                 let _ = tauri::async_runtime::block_on(async {

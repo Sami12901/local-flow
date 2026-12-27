@@ -56,6 +56,10 @@ pub struct SettingsTargetTab(pub RwSignal<Option<&'static str>>);
 #[derive(Clone, Copy)]
 pub struct KbDeepLinkCtx(pub RwSignal<Option<KbDeepLink>>);
 
+/// High-frequency decoupled audio equalizer signal updated at 65ms without replacing `SharedAppState`.
+#[derive(Clone, Copy)]
+pub struct AudioLevelsCtx(pub RwSignal<Vec<f32>>);
+
 fn current_view_param() -> String {
     let Some(win) = web_sys::window() else {
         return "hub".to_string();
@@ -77,6 +81,36 @@ fn apply_shell_prefs_to_dom(
     zoom_factor: f32,
     app_language: &str,
 ) {
+    let clamped_zoom = if zoom_factor.is_finite() && zoom_factor >= 0.85 && zoom_factor <= 1.35 {
+        zoom_factor
+    } else {
+        1.0
+    };
+    let zoom_pct = (clamped_zoom * 100.0).round() as u32;
+    let lang = if app_language.eq_ignore_ascii_case("bn") {
+        "bn"
+    } else {
+        "en"
+    };
+
+    thread_local! {
+        static LAST_SHELL: std::cell::RefCell<Option<(ThemeMode, bool, u32, &'static str)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let key = (mode, reduce_motion, zoom_pct, lang);
+    let unchanged = LAST_SHELL.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.as_ref() == Some(&key) {
+            true
+        } else {
+            *guard = Some(key);
+            false
+        }
+    });
+    if unchanged {
+        return;
+    }
+
     let Some(win) = web_sys::window() else { return };
     let Some(doc) = win.document() else { return };
     let Some(root) = doc.document_element() else {
@@ -102,22 +136,11 @@ fn apply_shell_prefs_to_dom(
     };
     let _ = root.set_attribute("data-theme", resolved);
 
-    let clamped_zoom = if zoom_factor.is_finite() && zoom_factor >= 0.85 && zoom_factor <= 1.35 {
-        zoom_factor
-    } else {
-        1.0
-    };
-    let zoom_pct = (clamped_zoom * 100.0).round() as u32;
     let _ = root.set_attribute("data-zoom", &format!("{zoom_pct}"));
     if let Some(html_el) = root.dyn_ref::<web_sys::Element>() {
         let _ = html_el.set_attribute("style", &format!("font-size:{zoom_pct}%;"));
     }
 
-    let lang = if app_language.eq_ignore_ascii_case("bn") {
-        "bn"
-    } else {
-        "en"
-    };
     let _ = root.set_attribute("data-lang", lang);
     let _ = root.set_attribute("lang", lang);
 
@@ -198,6 +221,8 @@ fn is_editable_target(target: Option<web_sys::EventTarget>) -> bool {
 pub fn App() -> impl IntoView {
     let view_kind = current_view_param();
     let (state, set_state) = signal(SharedAppState::default());
+    let audio_levels = RwSignal::new(vec![0.1_f32; 16]);
+    provide_context(AudioLevelsCtx(audio_levels));
     let (show_perm_popup, set_show_perm_popup) = signal(false);
     let (show_onboarding, set_show_onboarding) = signal(false);
     let (nav_request, set_nav_request) = signal::<Option<(u64, String)>>(None);
@@ -262,9 +287,17 @@ pub fn App() -> impl IntoView {
                     next.prefs.ui_zoom_factor,
                     &next.prefs.app_language,
                 );
+                audio_levels.set(next.audio_levels.clone());
                 set_state.set(next);
             }
         });
+
+        let audio_guard =
+            tauri_bridge::listen_event_managed("local-flow://audio-levels", move |val| {
+                if let Ok(lv) = serde_json::from_value::<Vec<f32>>(val) {
+                    audio_levels.set(lv);
+                }
+            });
 
         let nav_guard = tauri_bridge::listen_event_managed("local-flow://navigate", move |val| {
             if let Some(target) = val.as_str() {
@@ -275,9 +308,11 @@ pub fn App() -> impl IntoView {
         });
 
         let state_guard_holder = StoredValue::new_local(state_guard);
+        let audio_guard_holder = StoredValue::new_local(audio_guard);
         let nav_guard_holder = StoredValue::new_local(nav_guard);
         on_cleanup(move || {
             let _ = state_guard_holder.try_with_value(|g| g.unlisten());
+            let _ = audio_guard_holder.try_with_value(|g| g.unlisten());
             let _ = nav_guard_holder.try_with_value(|g| g.unlisten());
         });
     });

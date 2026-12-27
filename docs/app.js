@@ -56,10 +56,36 @@
   var REPO = 'Sami12901/local-flow';
   var RELEASES_API = 'https://api.github.com/repos/' + REPO + '/releases?per_page=12';
   var SITE_URL = 'https://sami12901.github.io/local-flow/';
-  var CACHE_KEY = 'lf_releases_cache_v4';
+  var CACHE_KEY = 'lf_releases_cache_v5';
   var CACHE_TTL_MS = 10 * 60 * 1000;
 
   var FALLBACK_RELEASES = [
+    {
+      tag_name: 'v0.4.2',
+      name: 'Local Flow v0.4.2 — Wispr-Speed Performance Overhaul, Zero-Focus Flow Bar & Fast Bangla ASR',
+      published_at: '2026-12-27T13:45:00Z',
+      html_url: 'https://github.com/' + REPO + '/releases/tag/v0.4.2',
+      body:
+        '### Performance Overhaul & Wispr Flow Parity\n' +
+        '- **Zero 65ms IPC / Win32 Resize Storm**: Decoupled reactive meter levels onto a tiny `audio-levels` signal, throttled meeting ticks to 1 Hz, deduplicated DOM & overlay window resizes, and moved KB index rebuilds off async worker threads.\n' +
+        '- **3–5x Faster Default Whisper Decoding & Pause Chunking**: Kept `Balanced` on fast greedy (`beam=1`) with temperature fallback (leaving `Accurate Bangla` `beam=5` explicit), wired `use_gpu`, and added background pause-clause chunking on >4s dictations.\n' +
+        '- **Non-Activating Flow Bar (`WS_EX_NOACTIVATE`) & Instant Paste**: Clicking Flow Bar or Action Chips no longer steals active app focus; deterministic text pastes in <2ms before optional background `Medium` LLM cleanup, reduced PTT min-hold (`180ms`), and `900ms` safe clipboard restore.\n' +
+        '- **Android JNI Caching & Smart Startup**: Cached `libwhisper_lf.so` context + `best_of=1` in C++ (`lf_whisper_prewarm`), warmed only ASR at startup, and lowered idle `llama-server` unload to 5 minutes.',
+      assets: [
+        {
+          name: 'Local.Flow_0.4.2_x64-setup.exe',
+          size: 10800000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+        {
+          name: 'local-flow-android.apk',
+          size: 33200000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+      ],
+    },
     {
       tag_name: 'v0.4.1',
       name: 'Local Flow v0.4.1 — Live Notetaker v2, Local MCP Server, Android Bubble/IME Polish & Docs Fixes',

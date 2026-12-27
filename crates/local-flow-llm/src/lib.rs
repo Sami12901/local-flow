@@ -166,17 +166,8 @@ pub enum CommandOutcome {
     OpenWebSearchUrl(String),
 }
 
-/// Complete text-processing pipeline for dictation:
-/// 1) Spoken punctuation & newlines
-/// 2) Backtrack self-corrections ("scratch that", "ভুল বললাম", etc.) — replaces last clause only
-/// 3) Deterministic cleanup (fillers, spacing, capitalization)
-/// 4) Bengali Unicode NFC/Nukta/ZWJ/দাঁড়ি normalization
-/// 5) Whisper repetition & silence hallucination deduplication
-/// 6) Dictionary & Snippet expansion (longest-first, non-chaining, snippet sentinels protected)
-/// 7) Optional Medium LLM cleanup (preserving snippet sentinel placeholders verbatim)
-/// 8) Flow Style tone adaptation (Formal / Casual / very casual / Excited!)
-/// 9) Optional IDE `@file` voice tagging
-pub async fn process_dictation(
+/// Zero-network, sub-millisecond deterministic dictation pipeline (for instant paste before background LLM).
+pub fn process_dictation_fast(
     raw_asr: &str,
     cleanup_level: CleanupLevel,
     ai_formatting: bool,
@@ -184,7 +175,6 @@ pub async fn process_dictation(
     category_styles: &HashMap<StyleTab, FlowStyle>,
     context: &ActiveWindowContext,
     ide_file_tagging: bool,
-    llm_provider: &LlmProviderConfig,
 ) -> FormattingOutcome {
     let tab: StyleTab = context.category.into();
     let style = category_styles
@@ -223,21 +213,118 @@ pub async fn process_dictation(
         corrections += 1;
     }
 
-    let use_llm = cleanup_level == CleanupLevel::Medium
+    let (with_dict, matched_ids, dict_reps, _slots, protected_terms) =
+        apply_dictionary_and_snippets_inner(
+            &text,
+            dictionary,
+            context.surrounding_text.as_deref(),
+            false,
+        );
+    text = apply_flow_style_with_protected(&with_dict, style, &protected_terms);
+
+    if ide_file_tagging && !context.ide_workspace_files.is_empty() {
+        text = apply_ide_file_tagging(&text, &context.ide_workspace_files);
+    }
+
+    FormattingOutcome {
+        raw_asr: raw_asr.to_string(),
+        formatted_text: text,
+        matched_dictionary_ids: matched_ids,
+        num_dictionary_replacements: dict_reps,
+        num_words_corrected: corrections,
+        applied_style: style,
+    }
+}
+
+/// Optional background LLM cleanup pass (`CleanupLevel::Medium`) executed after fast paste.
+pub async fn refine_dictation_with_llm(
+    text: &str,
+    applied_style: FlowStyle,
+    llm_provider: &LlmProviderConfig,
+) -> Option<String> {
+    if text.trim().is_empty() || matches!(llm_provider, LlmProviderConfig::DeterministicOnly) {
+        return None;
+    }
+    let sys = "Clean up filler words, false starts, and punctuation in this dictated transcript while preserving exact meaning, proper nouns, and the original language (if Bengali, English, or mixed Banglish, keep each word in its natural script — do NOT translate Bengali to English). Return ONLY the cleaned text.";
+    let refined = run_llm_prompt_with_max_tokens(llm_provider, sys, text, 1024)
+        .await
+        .ok()?;
+    let trimmed = refined.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(apply_flow_style(trimmed, applied_style))
+}
+
+/// Complete text-processing pipeline for dictation:
+/// 1) Spoken punctuation & newlines
+/// 2) Backtrack self-corrections ("scratch that", "ভুল বললাম", etc.) — replaces last clause only
+/// 3) Deterministic cleanup (fillers, spacing, capitalization)
+/// 4) Bengali Unicode NFC/Nukta/ZWJ/দাঁড়ি normalization
+/// 5) Whisper repetition & silence hallucination deduplication
+/// 6) Dictionary & Snippet expansion (longest-first, non-chaining, snippet sentinels protected)
+/// 7) Optional Medium LLM cleanup (preserving snippet sentinel placeholders verbatim)
+/// 8) Flow Style tone adaptation (Formal / Casual / very casual / Excited!)
+/// 9) Optional IDE `@file` voice tagging
+pub async fn process_dictation(
+    raw_asr: &str,
+    cleanup_level: CleanupLevel,
+    ai_formatting: bool,
+    dictionary: &[DictionaryEntry],
+    category_styles: &HashMap<StyleTab, FlowStyle>,
+    context: &ActiveWindowContext,
+    ide_file_tagging: bool,
+    llm_provider: &LlmProviderConfig,
+) -> FormattingOutcome {
+    let use_llm = ai_formatting
+        && cleanup_level == CleanupLevel::Medium
         && !matches!(llm_provider, LlmProviderConfig::DeterministicOnly);
+    if !use_llm {
+        return process_dictation_fast(
+            raw_asr,
+            cleanup_level,
+            ai_formatting,
+            dictionary,
+            category_styles,
+            context,
+            ide_file_tagging,
+        );
+    }
+
+    let tab: StyleTab = context.category.into();
+    let style = category_styles
+        .get(&tab)
+        .copied()
+        .unwrap_or(FlowStyle::Formal);
+
+    let mut text = apply_spoken_punctuation(raw_asr);
+    let after_backtrack = apply_backtrack(&text);
+    let mut corrections = i32::from(after_backtrack != text);
+    text = after_backtrack;
+
+    let before_cleanup = text.clone();
+    text = apply_deterministic_cleanup(&text, cleanup_level);
+    if text != before_cleanup {
+        corrections += 1;
+    }
+
+    let before_norm = text.clone();
+    text = bangla::normalize_bengali_text(&text);
+    text = bangla::deduplicate_whisper_hallucinations(&text);
+    if text != before_norm {
+        corrections += 1;
+    }
 
     let (with_dict, matched_ids, dict_reps, snippet_slots, protected_terms) =
         apply_dictionary_and_snippets_inner(
             &text,
             dictionary,
             context.surrounding_text.as_deref(),
-            use_llm,
+            true,
         );
     text = with_dict;
 
-    // If an external/local LLM is configured and cleanup is Medium, refine grammar & flow
-    // while keeping expanded snippets locked behind sentinel tokens.
-    if use_llm && !text.trim().is_empty() {
+    if !text.trim().is_empty() {
         let mut sys = "Clean up filler words, false starts, and punctuation in this dictated transcript while preserving exact meaning, proper nouns, and the original language (if Bengali, English, or mixed Banglish, keep each word in its natural script — do NOT translate Bengali to English). Return ONLY the cleaned text.".to_string();
         if !snippet_slots.is_empty() {
             sys.push_str(
@@ -3124,6 +3211,27 @@ async fn resolve_or_bootstrap_llama_bins(models_dir: &Path) -> Option<LlamaRunti
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    #[test]
+    fn fast_deterministic_dictation_skips_llm_and_preserves_style_and_backtrack() {
+        let styles = HashMap::from([(StyleTab::Work, FlowStyle::Casual)]);
+        let ctx = ActiveWindowContext {
+            category: local_flow_core::AppCategory::WorkMessaging,
+            ..Default::default()
+        };
+        let out = process_dictation_fast(
+            "um let's meet at 3, scratch that, let's meet at 4",
+            CleanupLevel::Medium,
+            true,
+            &[],
+            &styles,
+            &ctx,
+            false,
+        );
+        assert_eq!(out.applied_style, FlowStyle::Casual);
+        assert!(out.formatted_text.contains("meet at 4"));
+        assert!(!out.formatted_text.contains("meet at 3"));
+    }
 
     #[test]
     fn backtrack_removes_false_starts_without_breaking_normal_actually() {

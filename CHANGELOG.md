@@ -2,6 +2,18 @@
 
 All notable changes to **Local Flow** are documented in this file.
 
+## [0.4.2] — 2026-12-27 — Wispr-Speed Performance Overhaul & Zero-Focus Flow Bar
+
+### Performance & Architecture
+- **Eliminated 65ms Full-State IPC & Win32 Resize Storm**: Decoupled reactive meter telemetry onto a dedicated `local-flow://audio-levels` signal (`AudioLevelsCtx`) instead of broadcasting full `SharedAppState` JSON 15×/sec; throttled meeting timer updates to 1 Hz; memoized `apply_shell_prefs_to_dom` DOM attribute updates and deduplicated Win32 `resize_overlay` (`SetWindowPos`) calls.
+- **3–5× Faster Default ASR & `use_gpu` Fix**: Stopped `Balanced` mode from silently forcing `AccurateBangla` (`beam_size = 5, best_of = 5`), keeping `Balanced` at fast greedy decoding (`beam_size = 1, best_of = 1` with fallback thresholds while preserving explicit `Accurate Bangla` in Settings); wired `use_gpu` (`--no-gpu` / `-ng`); tightened `whisper-server` startup polling (`60ms` -> `150ms`).
+- **Incremental Speech-Pause Clause Chunking**: Added `RecordingSession::read_samples_range` & `tail_rms` so long (`4s+`) desktop dictations pre-transcribe completed clauses on `650ms` speech pauses before hotkey release.
+- **Smart Startup Prewarm & Non-Blocking Instant Paste**: Prewarm only Whisper ASR at startup (eliminating startup CPU/RAM contention with `llama-server`), kept `llama-server` lazy with 5-minute (`300s`) idle unload, added deterministic `process_dictation_fast` (`<2ms`) so cleaned text pastes immediately while `Medium` LLM cleanup, `বাংলা শুদ্ধি`, and Live Translate complete asynchronously in background, and offloaded KB index rebuilds onto `spawn_blocking` with a single-flight backfill guard.
+
+### Fixed
+- **Non-Activating Win32 Overlay (`WS_EX_NOACTIVATE`) & Paste Reliability**: Configured overlay `WebviewWindow` with `.focusable(false)` + Win32 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` so clicking Flow Bar buttons or Action Chips never steals keyboard focus from your active app; reduced Push-to-Talk accidental-tap threshold from `380ms` to `180ms` (so short 1-word replies aren't dropped); increased `CLIPBOARD_RESTORE_DELAY_MS` to `900ms` for slower Electron apps.
+- **Android JNI Whisper Caching & Latency**: Cached `libwhisper_lf.so` in `OnceLock` instead of reloading per dictation, added `lf_whisper_prewarm`, enabled single-pass `greedy.best_of = 1` + `no_context = true` + `suppress_blank = true` in `lf_whisper.cpp`, and throttled recording JNI status updates to ~130ms.
+
 ## [0.4.1] — 2026-12-26 — Live Notetaker v2, Local MCP Server, Android Polish & Docs Release Packaging (Updates 4–5)
 
 ### Added

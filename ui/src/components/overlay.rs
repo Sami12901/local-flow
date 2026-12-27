@@ -1,6 +1,6 @@
 use crate::components::brand::{FlowMark, MicMark, SparkleMark};
 use crate::components::icons::{IconAlert, IconCheck, IconClose, IconGrip, IconPanelLeft};
-use crate::tauri_bridge;
+use crate::{tauri_bridge, AudioLevelsCtx};
 use leptos::prelude::*;
 use local_flow_core::{
     AppCategory, DictationPhase, FlowStyle, MeetingPhase, SharedAppState, ShortcutAction, StyleTab,
@@ -50,7 +50,23 @@ struct AudioDeviceLite {
 
 /// Keep the transparent overlay window glued to its content so no dead
 /// transparent padding is ever left floating on the desktop.
+/// Deduplicates dimensions so Win32 SetWindowPos isn't spammed on identical ticks.
 fn sync_overlay_size(width: f64, height: f64) {
+    let key = (width.round() as i32, height.round() as i32);
+    thread_local! {
+        static LAST_SIZE: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+    }
+    let changed = LAST_SIZE.with(|cell| {
+        if cell.get() == Some(key) {
+            false
+        } else {
+            cell.set(Some(key));
+            true
+        }
+    });
+    if !changed {
+        return;
+    }
     wasm_bindgen_futures::spawn_local(async move {
         let _ = tauri_bridge::invoke::<_, ()>("resize_overlay", &OverlaySizeArgs { width, height })
             .await;
@@ -127,9 +143,14 @@ pub fn OverlayView(state: ReadSignal<SharedAppState>) -> impl IntoView {
     let (mic_menu_open, set_mic_menu_open) = signal(false);
     let (mic_devices, set_mic_devices) = signal::<Vec<AudioDeviceLite>>(Vec::new());
 
+    let audio_ctx = use_context::<AudioLevelsCtx>();
     let phase = move || state.get().dictation_phase;
     let meeting = move || state.get().meeting_phase;
-    let levels = move || state.get().audio_levels;
+    let levels = move || {
+        audio_ctx
+            .map(|c| c.0.get())
+            .unwrap_or_else(|| state.get().audio_levels)
+    };
     let show_always = move || state.get().prefs.show_flow_bar_always;
     let is_translating = move || state.get().is_translating;
     let flow_notice = move || state.get().flow_bar_notice;

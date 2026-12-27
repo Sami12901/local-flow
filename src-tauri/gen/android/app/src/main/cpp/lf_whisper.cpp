@@ -21,7 +21,36 @@ char* alloc_cstr(const std::string& s) {
     return out;
 }
 
+bool ensure_model_loaded_locked(const char* model_path) {
+    std::string requested(model_path);
+    if (!g_ctx || g_loaded_model != requested) {
+        if (g_ctx) {
+            whisper_free(g_ctx);
+            g_ctx = nullptr;
+            g_loaded_model.clear();
+        }
+        whisper_context_params cparams = whisper_context_default_params();
+        cparams.use_gpu = false;
+        g_ctx = whisper_init_from_file_with_params(model_path, cparams);
+        if (!g_ctx) {
+            return false;
+        }
+        g_loaded_model = requested;
+    }
+    return true;
+}
+
 } // namespace
+
+extern "C" __attribute__((visibility("default"))) int lf_whisper_prewarm(
+    const char* model_path
+) {
+    if (!model_path || model_path[0] == '\0') {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_whisper_mutex);
+    return ensure_model_loaded_locked(model_path) ? 0 : -2;
+}
 
 extern "C" __attribute__((visibility("default"))) char* lf_whisper_transcribe(
     const char* model_path,
@@ -35,25 +64,16 @@ extern "C" __attribute__((visibility("default"))) char* lf_whisper_transcribe(
     }
 
     std::lock_guard<std::mutex> lock(g_whisper_mutex);
-    std::string requested(model_path);
-    if (!g_ctx || g_loaded_model != requested) {
-        if (g_ctx) {
-            whisper_free(g_ctx);
-            g_ctx = nullptr;
-            g_loaded_model.clear();
-        }
-        whisper_context_params cparams = whisper_context_default_params();
-        cparams.use_gpu = false;
-        g_ctx = whisper_init_from_file_with_params(model_path, cparams);
-        if (!g_ctx) {
-            return alloc_cstr("ERR:Failed to load Whisper GGML model file");
-        }
-        g_loaded_model = requested;
+    if (!ensure_model_loaded_locked(model_path)) {
+        return alloc_cstr("ERR:Failed to load Whisper GGML model file");
     }
 
     whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     const unsigned hw = std::thread::hardware_concurrency();
     params.n_threads = static_cast<int>(std::min<unsigned>(4u, std::max<unsigned>(1u, hw)));
+    params.greedy.best_of = 1;
+    params.no_context = true;
+    params.suppress_blank = true;
     params.print_progress = false;
     params.print_realtime = false;
     params.print_special = false;

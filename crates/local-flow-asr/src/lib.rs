@@ -82,19 +82,13 @@ struct DecodeParams {
 
 fn resolve_decode_params(
     profile: DecodingProfile,
-    model_id: &str,
-    normalized_langs: &[String],
+    _model_id: &str,
+    _normalized_langs: &[String],
 ) -> (DecodingProfile, DecodeParams) {
-    let is_bangla_context = model_id.starts_with("bangla-whisper")
-        || normalized_langs
-            .iter()
-            .any(|l| matches!(l.as_str(), "bn" | "ben"));
-    let effective = if profile == DecodingProfile::Balanced && is_bangla_context {
-        DecodingProfile::AccurateBangla
-    } else {
-        profile
-    };
-    let params = match effective {
+    // Keep Balanced fast single-pass greedy (`beam_size = 1`) with fallback thresholds so real-time
+    // dictation feels snappy on laptops (3-5x faster than beam=5). `AccurateBangla` stays explicitly
+    // selectable in Settings for noisy/maximum-precision Bengali recordings.
+    let params = match profile {
         DecodingProfile::Fast => DecodeParams {
             beam_size: 1,
             best_of: 1,
@@ -105,8 +99,8 @@ fn resolve_decode_params(
             logprob_thold: None,
         },
         DecodingProfile::Balanced => DecodeParams {
-            beam_size: 3,
-            best_of: 3,
+            beam_size: 1,
+            best_of: 1,
             temperature: "0.0",
             temperature_inc: Some("0.2"),
             no_speech_thold: Some("0.6"),
@@ -123,7 +117,7 @@ fn resolve_decode_params(
             logprob_thold: Some("-0.9"),
         },
     };
-    (effective, params)
+    (profile, params)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -857,7 +851,7 @@ pub fn optimal_cpu_threads() -> usize {
 }
 
 /// Pre-warm the configured local Whisper model in background RAM so first dictation has low latency.
-pub async fn prewarm_local_asr(models_dir: &Path, model_id: &str) {
+pub async fn prewarm_local_asr(models_dir: &Path, model_id: &str, use_gpu: bool) {
     #[cfg(all(not(feature = "local-whisper"), not(target_os = "android")))]
     {
         if let Some(model_path) = resolve_model_path(models_dir, model_id) {
@@ -868,12 +862,20 @@ pub async fn prewarm_local_asr(models_dir: &Path, model_id: &str) {
                 beam_size: params.beam_size,
                 best_of: params.best_of,
                 vad_model_path: vad_model,
+                use_gpu,
             };
             let _ = prewarm_whisper_server(models_dir, cfg).await;
         }
     }
-    #[cfg(any(feature = "local-whisper", target_os = "android"))]
-    let _ = (models_dir, model_id);
+    #[cfg(all(not(feature = "local-whisper"), target_os = "android"))]
+    {
+        let _ = use_gpu;
+        if let Some(model_path) = resolve_model_path(models_dir, model_id) {
+            let _ = tokio::task::spawn_blocking(move || prewarm_android_whisper(&model_path)).await;
+        }
+    }
+    #[cfg(feature = "local-whisper")]
+    let _ = (models_dir, model_id, use_gpu);
 }
 
 fn resolve_silero_vad_path(models_dir: &Path) -> Option<PathBuf> {
@@ -1390,6 +1392,41 @@ async fn run_local_whisper(
 }
 
 #[cfg(all(not(feature = "local-whisper"), target_os = "android"))]
+static ANDROID_WHISPER_LIB: std::sync::OnceLock<std::result::Result<libloading::Library, String>> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(not(feature = "local-whisper"), target_os = "android"))]
+fn android_whisper_library() -> Result<&'static libloading::Library> {
+    let res = ANDROID_WHISPER_LIB.get_or_init(|| {
+        unsafe { libloading::Library::new("libwhisper_lf.so") }
+            .map_err(|e| format!("Native Android Whisper engine not loaded: {e}"))
+    });
+    match res {
+        Ok(lib) => Ok(lib),
+        Err(msg) => Err(LocalFlowError::Asr(msg.clone())),
+    }
+}
+
+#[cfg(all(not(feature = "local-whisper"), target_os = "android"))]
+fn prewarm_android_whisper(model_path: &Path) {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int};
+    let Ok(lib) = android_whisper_library() else {
+        return;
+    };
+    let Ok(model_c) = CString::new(model_path.to_string_lossy().as_bytes()) else {
+        return;
+    };
+    if let Ok(prewarm_fn) =
+        unsafe { lib.get::<unsafe extern "C" fn(*const c_char) -> c_int>(b"lf_whisper_prewarm\0") }
+    {
+        unsafe {
+            let _ = prewarm_fn(model_c.as_ptr());
+        }
+    }
+}
+
+#[cfg(all(not(feature = "local-whisper"), target_os = "android"))]
 async fn run_local_whisper(
     _models_dir: &Path,
     model_path: &Path,
@@ -1417,9 +1454,7 @@ async fn run_local_whisper(
     let lang_owned = lang_hint.map(str::to_string);
 
     tokio::task::spawn_blocking(move || {
-        let lib = unsafe { libloading::Library::new("libwhisper_lf.so") }.map_err(|e| {
-            LocalFlowError::Asr(format!("Native Android Whisper engine not loaded: {e}"))
-        })?;
+        let lib = android_whisper_library()?;
         let transcribe: libloading::Symbol<
             unsafe extern "C" fn(
                 *const c_char,
@@ -1475,6 +1510,7 @@ struct WarmServerConfig {
     beam_size: u8,
     best_of: u8,
     vad_model_path: Option<PathBuf>,
+    use_gpu: bool,
 }
 
 #[cfg(all(not(feature = "local-whisper"), not(target_os = "android")))]
@@ -1683,6 +1719,9 @@ fn spawn_whisper_server_process(
             cmd.arg("--vad").arg("--vad-model").arg(vad_path);
         }
     }
+    if !cfg.use_gpu {
+        cmd.arg("--no-gpu");
+    }
     cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(target_os = "windows")]
@@ -1710,7 +1749,7 @@ async fn ensure_whisper_server_locked(
     }
 
     let health_client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(450))
+        .timeout(Duration::from_millis(250))
         .build()
         .ok()?;
 
@@ -1729,7 +1768,7 @@ async fn ensure_whisper_server_locked(
         };
         let health_url = format!("http://127.0.0.1:{port}/");
         let mut ready = false;
-        for _ in 0..32 {
+        for step in 0..40 {
             if !matches!(child.try_wait(), Ok(None)) {
                 break;
             }
@@ -1739,7 +1778,8 @@ async fn ensure_whisper_server_locked(
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            let delay_ms = if step < 20 { 60 } else { 150 };
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
         if ready {
             *guard = Some(WarmWhisperServer {
@@ -1828,7 +1868,7 @@ async fn run_local_whisper(
     samples_16k: &[f32],
     lang_hint: Option<&str>,
     initial_prompt: &str,
-    _use_gpu: bool,
+    use_gpu: bool,
     decode_params: DecodeParams,
     vad_model_path: Option<&Path>,
 ) -> Result<TranscriptionOutput> {
@@ -1842,6 +1882,7 @@ async fn run_local_whisper(
             beam_size: decode_params.beam_size,
             best_of: decode_params.best_of,
             vad_model_path: vad_model_path.map(Path::to_path_buf),
+            use_gpu,
         };
         let mutex = WARM_WHISPER_SERVER
             .get_or_init(|| async { tokio::sync::Mutex::new(None) })
@@ -1943,6 +1984,9 @@ async fn run_local_whisper(
     if let Some(l) = lang_hint {
         args.push("-l".to_string());
         args.push(l.to_string());
+    }
+    if !use_gpu {
+        args.push("-ng".to_string());
     }
     // Windows C/C++ CLI `argv` corrupts non-ASCII UTF-8 bytes into CP1252 mojibake; pass ASCII-only on CLI fallback.
     let cli_prompt: String = if cfg!(windows) {
@@ -2255,9 +2299,18 @@ mod tests {
             "bangla-whisper-medium-q6_k",
             &["auto".into()],
         );
-        assert_eq!(eff, DecodingProfile::AccurateBangla);
-        assert_eq!(params.beam_size, 5);
-        assert_eq!(params.best_of, 5);
+        assert_eq!(eff, DecodingProfile::Balanced);
+        assert_eq!(params.beam_size, 1);
+        assert_eq!(params.best_of, 1);
+
+        let (eff_acc, params_acc) = resolve_decode_params(
+            DecodingProfile::AccurateBangla,
+            "bangla-whisper-medium-q6_k",
+            &["bn".into()],
+        );
+        assert_eq!(eff_acc, DecodingProfile::AccurateBangla);
+        assert_eq!(params_acc.beam_size, 5);
+        assert_eq!(params_acc.best_of, 5);
 
         let (eff_en, params_en) = resolve_decode_params(
             DecodingProfile::Balanced,
@@ -2265,7 +2318,7 @@ mod tests {
             &["en".into()],
         );
         assert_eq!(eff_en, DecodingProfile::Balanced);
-        assert_eq!(params_en.beam_size, 3);
+        assert_eq!(params_en.beam_size, 1);
     }
 
     #[test]

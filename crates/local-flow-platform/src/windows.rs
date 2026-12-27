@@ -23,10 +23,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetWindowTextW, GetWindowThreadProcessId, SetWindowDisplayAffinity,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    GetMessageW, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, GWL_EXSTYLE, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 static HOOK_TX: OnceLock<std::sync::Mutex<Option<Sender<GlobalInputEvent>>>> = OnceLock::new();
@@ -45,7 +47,7 @@ static WIN_SUPPRESSED: AtomicBool = AtomicBool::new(false);
 /// Records which Windows key (`VK_LWIN` or `VK_RWIN`) was swallowed so we can replay it for virtual desktop chords.
 static SUPPRESSED_WIN_VK: AtomicU16 = AtomicU16::new(VK_LWIN);
 
-const CLIPBOARD_RESTORE_DELAY_MS: u64 = 600;
+const CLIPBOARD_RESTORE_DELAY_MS: u64 = 900;
 const COPY_POLL_TIMEOUT_MS: u64 = 120;
 const COPY_POLL_INTERVAL_MS: u64 = 15;
 const LLKHF_INJECTED: u32 = 0x10;
@@ -284,6 +286,30 @@ impl PlatformBridge for WindowsPlatform {
                 return Err(LocalFlowError::Platform(
                     "SetWindowDisplayAffinity failed".to_string(),
                 ));
+            }
+        }
+        Ok(())
+    }
+
+    fn set_window_non_activating(&self, raw_handle: isize) -> Result<()> {
+        unsafe {
+            let hwnd = raw_handle as HWND;
+            if hwnd.is_null() {
+                return Ok(());
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let target_flags = (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize;
+            if (ex_style & target_flags) != target_flags {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | target_flags);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
         }
         Ok(())

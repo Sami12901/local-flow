@@ -1,12 +1,10 @@
 mod mcp;
 
 use chrono::{SecondsFormat, TimeZone, Utc};
-#[cfg(desktop)]
-use local_flow_asr::prewarm_local_asr;
 use local_flow_asr::{
     builtin_model_catalog, delete_model, detect_text_language, download_model_resumable,
-    transcribe_audio_with_options, transcribe_long_audio_chunked_with_options, DecodingProfile,
-    TranscribeOptions,
+    merge_overlapping_transcripts, prewarm_local_asr, transcribe_audio_with_options,
+    transcribe_long_audio_chunked_with_options, DecodingProfile, TranscribeOptions,
 };
 use local_flow_audio::{
     decode_media_bytes_to_mono_16k, decode_media_to_mono_16k, decode_wav_16k_to_f32,
@@ -18,25 +16,24 @@ use local_flow_core::{
     detect_shortcut_conflicts, recommended_cloud_presets, validate_shortcut_binding,
     ActiveWindowContext, AiProfileConfig, AndroidPermissionStatus, AppCategory,
     AskNotetakerResponse, AskSkill, AsrDecodingProfile, AsrProviderConfig, ChipGenerationTracker,
-    ContactItem, DictationPhase, DictionaryEntry, DictionarySuggestion, FlowStyle, FolderItem,
-    HistoryItem, InsightsRange, KbSearchResult, KbStats, LastDictation, LlmProviderConfig,
-    LocalDataPolicy, MeetingItem, MeetingMention, MeetingPhase, ModelCatalogEntry,
-    ModelDownloadProgress, ModelKind, NoteItem, NoteVersion, NotetakerCaptureSource,
-    NotetakerChatMessage, NotetakerChatThread, NotificationItem, SharedAppState, ShortcutAction,
-    ShortcutEntry, ShortcutStateMachine, StyleTab, TodoItem, TranscriptSegment, TransformRule,
-    UsageStats, UserPrefs,
+    CleanupLevel, ContactItem, DictationPhase, DictionaryEntry, DictionarySuggestion, FlowStyle,
+    FolderItem, HistoryItem, InsightsRange, KbSearchResult, KbStats, LastDictation,
+    LlmProviderConfig, LocalDataPolicy, MeetingItem, MeetingMention, MeetingPhase,
+    ModelCatalogEntry, ModelDownloadProgress, ModelKind, NoteItem, NoteVersion,
+    NotetakerCaptureSource, NotetakerChatMessage, NotetakerChatThread, NotificationItem,
+    SharedAppState, ShortcutAction, ShortcutEntry, ShortcutStateMachine, StyleTab, TodoItem,
+    TranscriptSegment, TransformRule, UsageStats, UserPrefs,
 };
 #[cfg(desktop)]
 use local_flow_core::{DockEdge, ShortcutEvent, STUCK_MODIFIER_TIMEOUT_MS};
 use local_flow_db::{chunk_text_for_kb, Database};
-#[cfg(desktop)]
-use local_flow_llm::prewarm_local_llm;
 use local_flow_llm::{
     compute_embedding, execute_command_mode, generate_meeting_ics, has_usable_llm,
     is_predominantly_bengali, parse_action_item_with_due_local, parse_structured_summary,
-    process_dictation, proofread_bengali_text, resolve_embedding_model_path, run_llm_prompt,
-    run_post_dictation_chip, run_transform_with_rules, summarize_meeting_with_options,
-    translate_text, CommandOutcome, SummaryOutputLang, SummaryStyle,
+    process_dictation, process_dictation_fast, proofread_bengali_text, refine_dictation_with_llm,
+    resolve_embedding_model_path, run_llm_prompt, run_post_dictation_chip,
+    run_transform_with_rules, summarize_meeting_with_options, translate_text, CommandOutcome,
+    SummaryOutputLang, SummaryStyle,
 };
 use local_flow_platform::{
     create_platform_bridge, prefers_shift_insert, set_ctrl_win_swallow_enabled, PlatformBridge,
@@ -104,6 +101,15 @@ pub struct ActiveMeetingCapture {
     pub live_ticket: u64,
 }
 
+#[derive(Default)]
+pub struct LiveDictationChunkState {
+    pub gen_ticket: u64,
+    pub transcribed_until: usize,
+    pub accumulated_text: String,
+    pub detected_language: Option<String>,
+    pub in_flight: bool,
+}
+
 pub struct AppController {
     pub db: Arc<Database>,
     pub platform: Box<dyn PlatformBridge>,
@@ -120,6 +126,11 @@ pub struct AppController {
     pub downloads: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     /// Guard so missing-LLM hint notifications only fire once per app run.
     pub translation_hint_shown: AtomicBool,
+    /// Single-flight guard so concurrent updates don't spawn overlapping KB embedding backfills.
+    pub kb_backfill_running: AtomicBool,
+    /// Background incremental speech-pause clause transcription state for active dictations.
+    pub live_dictation_chunk: Arc<Mutex<LiveDictationChunkState>>,
+    pub live_dictation_task: tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     /// Monotonic generation tracker preventing stale post-dictation chip results from applying.
     pub chip_gen: Arc<ChipGenerationTracker>,
     /// Monotonic generation counter for aborting in-flight ASR/LLM dictation tasks on cancel.
@@ -329,23 +340,13 @@ fn resolve_meeting_languages(audio_language: Option<&str>, fallback: &[String]) 
 }
 
 fn spawn_model_prewarm(models_dir: PathBuf, prefs: UserPrefs) {
-    #[cfg(desktop)]
-    {
-        let asr_dir = models_dir.clone();
-        if let AsrProviderConfig::LocalWhisper { model_id, .. } = prefs.asr_provider.clone() {
-            tauri::async_runtime::spawn(async move {
-                prewarm_local_asr(&asr_dir, &model_id).await;
-            });
-        }
-        let llm_provider = prefs.effective_summarizer_provider().clone();
-        if let LlmProviderConfig::LocalLlamaCpp { model_id } = llm_provider {
-            tauri::async_runtime::spawn(async move {
-                prewarm_local_llm(&models_dir, &model_id).await;
-            });
-        }
+    // Smart Lazy Warmup: warm Whisper ASR only at startup (uncontested CPU threads + respecting use_gpu).
+    // Local llama-server stays on-demand with 5m idle unload so laptops keep RAM & CPU free until needed.
+    if let AsrProviderConfig::LocalWhisper { model_id, use_gpu } = prefs.asr_provider.clone() {
+        tauri::async_runtime::spawn(async move {
+            prewarm_local_asr(&models_dir, &model_id, use_gpu).await;
+        });
     }
-    #[cfg(not(desktop))]
-    let _ = (models_dir, prefs);
 }
 
 impl AppController {
@@ -515,23 +516,47 @@ fn spawn_kb_index_source(
 }
 
 fn spawn_kb_backfill_embeddings(ctrl: Arc<AppController>) {
+    if ctrl
+        .kb_backfill_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    struct BackfillResetGuard(Arc<AppController>);
+    impl Drop for BackfillResetGuard {
+        fn drop(&mut self) {
+            self.0.kb_backfill_running.store(false, Ordering::SeqCst);
+        }
+    }
     tauri::async_runtime::spawn(async move {
+        let _reset_guard = BackfillResetGuard(Arc::clone(&ctrl));
         if resolve_embedding_model_path(&ctrl.models_dir).is_none() {
             return;
         }
         for _ in 0..10 {
-            let pending = ctrl
-                .db
-                .list_kb_null_embedding_chunks(64)
-                .unwrap_or_default();
+            let db = Arc::clone(&ctrl.db);
+            let pending = tokio::task::spawn_blocking(move || {
+                db.list_kb_null_embedding_chunks(64).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
             if pending.is_empty() {
                 break;
             }
             let mut updated_any = false;
             for (chunk_id, text) in pending {
                 if let Ok(vec) = compute_embedding(&ctrl.models_dir, &text, false).await {
-                    if !vec.is_empty() && ctrl.db.set_kb_chunk_embedding(&chunk_id, &vec).is_ok() {
-                        updated_any = true;
+                    if !vec.is_empty() {
+                        let db_set = Arc::clone(&ctrl.db);
+                        if tokio::task::spawn_blocking(move || {
+                            db_set.set_kb_chunk_embedding(&chunk_id, &vec).is_ok()
+                        })
+                        .await
+                        .unwrap_or(false)
+                        {
+                            updated_any = true;
+                        }
                     }
                 }
             }
@@ -642,7 +667,7 @@ async fn start_dictation_internal(
     ctrl: &AppController,
     mode: &str,
 ) -> Result<(), String> {
-    {
+    let next_gen = {
         let mut guard = ctrl.shared.lock().map_err(|e| e.to_string())?;
         if !matches!(
             guard.dictation_phase,
@@ -650,7 +675,7 @@ async fn start_dictation_internal(
         ) {
             return Ok(());
         }
-        ctrl.cancel_in_flight_dictation();
+        let next_gen = ctrl.cancel_in_flight_dictation();
         ctrl.chip_gen.invalidate();
         guard.last_dictation = None;
         if guard
@@ -660,6 +685,16 @@ async fn start_dictation_internal(
         {
             guard.flow_bar_notice = None;
         }
+        next_gen
+    };
+    if let Ok(mut chunk) = ctrl.live_dictation_chunk.lock() {
+        *chunk = LiveDictationChunkState {
+            gen_ticket: next_gen,
+            ..Default::default()
+        };
+    }
+    if let Some(prev_task) = ctrl.live_dictation_task.lock().await.take() {
+        prev_task.abort();
     }
     if let Ok(mut target) = ctrl.last_paste_target.lock() {
         *target = None;
@@ -759,6 +794,12 @@ async fn start_dictation_internal(
 async fn stop_and_discard_to_idle(app: &AppHandle, ctrl: &AppController) {
     ctrl.cancel_in_flight_dictation();
     ctrl.chip_gen.invalidate();
+    if let Ok(mut chunk) = ctrl.live_dictation_chunk.lock() {
+        *chunk = LiveDictationChunkState::default();
+    }
+    if let Some(task) = ctrl.live_dictation_task.lock().await.take() {
+        task.abort();
+    }
     #[cfg(target_os = "android")]
     {
         local_flow_platform::android::stop_android_audio_capture();
@@ -812,6 +853,12 @@ async fn stop_and_transcribe_internal(
         play_chime_async(ChimeKind::DictationStop);
     }
     if was_silent {
+        if let Ok(mut chunk) = ctrl.live_dictation_chunk.lock() {
+            *chunk = LiveDictationChunkState::default();
+        }
+        if let Some(task) = ctrl.live_dictation_task.lock().await.take() {
+            task.abort();
+        }
         let _ = session.stop_and_take_samples();
         let msg = "Mic seems silent — check input device".to_string();
         if let Ok(mut guard) = ctrl.shared.lock() {
@@ -828,16 +875,52 @@ async fn stop_and_transcribe_internal(
     let duration_secs = samples.len() as f64 / 16_000.0;
     let speech_secs = estimate_speech_duration_secs(&samples);
 
-    let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
-    let asr_opts = build_transcribe_options(&prefs, &ctrl.models_dir);
+    // Wait briefly for any in-flight pause-chunk transcription matching this dictation so we never
+    // re-decode already finished speech clauses.
+    if let Some(chunk_handle) = ctrl.live_dictation_task.lock().await.take() {
+        tokio::select! {
+            _ = chunk_handle => {}
+            _ = wait_for_cancel(&mut cancel_rx, gen_ticket) => {
+                return Ok(());
+            }
+        }
+    }
     if is_cancelled() {
         return Ok(());
     }
+
+    let (chunk_prefix_text, chunk_prefix_lang, chunk_offset) = ctrl
+        .live_dictation_chunk
+        .lock()
+        .map(|mut ch| {
+            if ch.gen_ticket == gen_ticket && ch.transcribed_until <= samples.len() {
+                let res = (
+                    ch.accumulated_text.clone(),
+                    ch.detected_language.clone(),
+                    ch.transcribed_until,
+                );
+                *ch = LiveDictationChunkState::default();
+                res
+            } else {
+                *ch = LiveDictationChunkState::default();
+                (String::new(), None, 0)
+            }
+        })
+        .unwrap_or((String::new(), None, 0));
+
+    let dict_terms = ctrl.db.top_dictionary_prompt_terms().unwrap_or_default();
+    let asr_opts = build_transcribe_options(&prefs, &ctrl.models_dir);
+    let tail_slice = if !was_command && chunk_offset > 0 {
+        let overlap_start = chunk_offset.saturating_sub(3_200);
+        &samples[overlap_start..]
+    } else {
+        samples.as_slice()
+    };
     let asr_res = tokio::select! {
         res = transcribe_audio_with_options(
             &prefs.asr_provider,
             &ctrl.models_dir,
-            &samples,
+            tail_slice,
             &prefs.selected_languages,
             &dict_terms,
             asr_opts,
@@ -851,19 +934,35 @@ async fn stop_and_transcribe_internal(
     }
 
     let output = match asr_res {
-        Ok(o) => o,
+        Ok(mut o) => {
+            if !was_command && !chunk_prefix_text.trim().is_empty() {
+                o.text = merge_overlapping_transcripts(&chunk_prefix_text, &o.text);
+                if o.detected_language.is_none() {
+                    o.detected_language = chunk_prefix_lang;
+                }
+            }
+            o
+        }
         Err(err) => {
             if is_cancelled() {
                 return Ok(());
             }
-            if prefs.enable_sounds {
-                play_chime_async(ChimeKind::Error);
+            if !was_command && !chunk_prefix_text.trim().is_empty() {
+                local_flow_asr::TranscriptionOutput {
+                    text: chunk_prefix_text,
+                    detected_language: chunk_prefix_lang,
+                    provider_used: "Local Whisper (Chunked)".to_string(),
+                }
+            } else {
+                if prefs.enable_sounds {
+                    play_chime_async(ChimeKind::Error);
+                }
+                if let Ok(mut guard) = ctrl.shared.lock() {
+                    guard.dictation_phase = DictationPhase::Error(err.to_string());
+                }
+                ctrl.broadcast_state(app);
+                return Err(err.to_string());
             }
-            if let Ok(mut guard) = ctrl.shared.lock() {
-                guard.dictation_phase = DictationPhase::Error(err.to_string());
-            }
-            ctrl.broadcast_state(app);
-            return Err(err.to_string());
         }
     };
 
@@ -875,7 +974,7 @@ async fn stop_and_transcribe_internal(
         return Ok(());
     }
 
-    let mut final_text: String;
+    let mut final_text = String::new();
     let mut command_label: Option<String> = None;
     let mut num_corrected = 0;
     let mut num_dict_rep = 0;
@@ -920,10 +1019,32 @@ async fn stop_and_transcribe_internal(
                 return Err(e.to_string());
             }
         }
-    } else {
+    }
+
+    let llm_provider = prefs.effective_general_provider().clone();
+    let llm_ready = has_usable_llm(&llm_provider);
+
+    if !was_command {
         let dict_entries = ctrl.db.list_dictionary(None).unwrap_or_default();
-        let outcome = tokio::select! {
-            res = process_dictation(
+        let outcome = if prefs.translate_before_paste {
+            tokio::select! {
+                res = process_dictation(
+                    &output.text,
+                    prefs.cleanup_level,
+                    prefs.ai_formatting,
+                    &dict_entries,
+                    &prefs.category_styles,
+                    &ctx,
+                    prefs.ide_file_tagging,
+                    &llm_provider,
+                ) => res,
+                _ = wait_for_cancel(&mut cancel_rx, gen_ticket) => {
+                    return Ok(());
+                }
+            }
+        } else {
+            // Instant-paste deterministic path (<2 ms): never block cursor paste on local LLM startup/inference.
+            process_dictation_fast(
                 &output.text,
                 prefs.cleanup_level,
                 prefs.ai_formatting,
@@ -931,11 +1052,7 @@ async fn stop_and_transcribe_internal(
                 &prefs.category_styles,
                 &ctx,
                 prefs.ide_file_tagging,
-                prefs.effective_general_provider(),
-            ) => res,
-            _ = wait_for_cancel(&mut cancel_rx, gen_ticket) => {
-                return Ok(());
-            }
+            )
         };
         if is_cancelled() {
             return Ok(());
@@ -948,9 +1065,6 @@ async fn stop_and_transcribe_internal(
         applied_style = outcome.applied_style;
         final_text = outcome.formatted_text;
     }
-
-    let llm_provider = prefs.effective_general_provider().clone();
-    let llm_ready = has_usable_llm(&llm_provider);
 
     // Auto-apply matching Transform card when opted in (category override first, then global id).
     if !was_command
@@ -1246,21 +1360,30 @@ async fn stop_and_transcribe_internal(
         schedule_clear_flow_bar_notice(app.clone(), Arc::clone(ctrl), msg, secs);
     }
 
+    let should_medium_llm = !was_command
+        && !is_web_search
+        && prefs.ai_formatting
+        && prefs.cleanup_level == CleanupLevel::Medium;
+
     if !prefs.translate_before_paste
-        && (should_proofread_bn || should_translate)
+        && (should_medium_llm || should_proofread_bn || should_translate)
         && !final_text.trim().is_empty()
     {
         if !llm_ready {
+            if should_proofread_bn || should_translate {
+                maybe_notify_missing_llm(app, ctrl);
+            }
             ctrl.refresh_stats();
             ctrl.broadcast_state(app);
-            maybe_notify_missing_llm(app, ctrl);
             return Ok(());
         }
 
-        if let Ok(mut guard) = ctrl.shared.lock() {
-            guard.is_translating = true;
+        let show_translating = should_proofread_bn || should_translate;
+        if show_translating {
+            if let Ok(mut guard) = ctrl.shared.lock() {
+                guard.is_translating = true;
+            }
         }
-        ctrl.refresh_stats();
         ctrl.broadcast_state(app);
 
         let app_bg = app.clone();
@@ -1272,6 +1395,13 @@ async fn stop_and_transcribe_internal(
 
         tauri::async_runtime::spawn(async move {
             let mut working = orig_text.clone();
+            if should_medium_llm {
+                if let Some(polished) =
+                    refine_dictation_with_llm(&working, applied_style, &llm_provider).await
+                {
+                    working = polished;
+                }
+            }
             if should_proofread_bn {
                 if let Ok(proofed) = proofread_bengali_text(&working, &llm_provider).await {
                     if !proofed.trim().is_empty() {
@@ -1287,7 +1417,7 @@ async fn stop_and_transcribe_internal(
                     if !tr.trim().is_empty() {
                         if persist_history {
                             let _ = ctrl_bg.db.update_history_translation(&hist_id, &tr);
-                            if should_proofread_bn && working != orig_text {
+                            if working != orig_text {
                                 let _ = ctrl_bg.db.update_history_text(&hist_id, &working);
                             }
                         }
@@ -1309,12 +1439,17 @@ async fn stop_and_transcribe_internal(
                         }
                     }
                 }
-            } else if should_proofread_bn && working != orig_text {
+            } else if working != orig_text {
                 if persist_history {
                     let _ = ctrl_bg.db.update_history_text(&hist_id, &working);
                 }
                 if still_current && !is_blocked {
-                    let msg = format!("বাংলা শুদ্ধি ✓ — {paste_label}");
+                    let tag = if should_proofread_bn {
+                        "বাংলা শুদ্ধি ✓"
+                    } else {
+                        "Polished ✓"
+                    };
+                    let msg = format!("{tag} — {paste_label}");
                     if let Ok(mut guard) = ctrl_bg.shared.lock() {
                         guard.last_transcript_text = Some(working.clone());
                         guard.flow_bar_notice = Some(msg.clone());
@@ -1332,6 +1467,7 @@ async fn stop_and_transcribe_internal(
             if let Ok(mut guard) = ctrl_bg.shared.lock() {
                 guard.is_translating = false;
             }
+            ctrl_bg.refresh_stats();
             ctrl_bg.broadcast_state(&app_bg);
             if let Some(msg) = notice_msg {
                 schedule_clear_flow_bar_notice(app_bg, ctrl_bg, msg, 5);
@@ -3789,7 +3925,8 @@ async fn ask_notetaker(
             .search_kb_hybrid(&question, q_vec.as_deref(), 8)
             .map_err(|e| e.to_string())?;
         if hits.is_empty() {
-            let _ = ctrl.db.rebuild_kb_text_from_sources();
+            let db_rb = Arc::clone(&ctrl.db);
+            let _ = tokio::task::spawn_blocking(move || db_rb.rebuild_kb_text_from_sources()).await;
             hits = ctrl
                 .db
                 .search_kb_hybrid(&question, q_vec.as_deref(), 8)
@@ -4516,7 +4653,8 @@ async fn search_knowledge_base(
         .kb_stats(resolve_embedding_model_path(&ctrl.models_dir).is_some())
         .unwrap_or_default();
     if stats.total_chunks == 0 {
-        let _ = ctrl.db.rebuild_kb_text_from_sources();
+        let db_rb = Arc::clone(&ctrl.db);
+        let _ = tokio::task::spawn_blocking(move || db_rb.rebuild_kb_text_from_sources()).await;
     }
     let q_vec = if resolve_embedding_model_path(&ctrl.models_dir).is_some() {
         compute_embedding(&ctrl.models_dir, &query, true).await.ok()
@@ -4537,9 +4675,10 @@ fn get_kb_stats(ctrl: State<'_, Arc<AppController>>) -> Result<KbStats, String> 
 
 #[tauri::command]
 async fn rebuild_kb_index(ctrl: State<'_, Arc<AppController>>) -> Result<KbStats, String> {
-    let _ = ctrl
-        .db
-        .rebuild_kb_text_from_sources()
+    let db_rb = Arc::clone(&ctrl.db);
+    let _ = tokio::task::spawn_blocking(move || db_rb.rebuild_kb_text_from_sources())
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
     let ready = resolve_embedding_model_path(&ctrl.models_dir).is_some();
     if ready {
@@ -4673,7 +4812,9 @@ async fn download_model(
             }
 
             if model_id == "multilingual-e5-small-q8" {
-                let _ = ctrl.db.rebuild_kb_text_from_sources();
+                let db_rb = Arc::clone(&ctrl.db);
+                let _ =
+                    tokio::task::spawn_blocking(move || db_rb.rebuild_kb_text_from_sources()).await;
                 spawn_kb_backfill_embeddings(Arc::clone(&ctrl));
             }
 
@@ -5235,6 +5376,9 @@ pub fn run() {
                 shortcuts_paused: Arc::new(AtomicBool::new(false)),
                 downloads: Arc::new(Mutex::new(HashMap::new())),
                 translation_hint_shown: AtomicBool::new(false),
+                kb_backfill_running: AtomicBool::new(false),
+                live_dictation_chunk: Arc::new(Mutex::new(LiveDictationChunkState::default())),
+                live_dictation_task: tokio::sync::Mutex::new(None),
                 chip_gen: Arc::new(ChipGenerationTracker::new()),
                 dictation_gen: Arc::new(AtomicU64::new(0)),
                 live_gen: Arc::new(AtomicU64::new(0)),
@@ -5265,14 +5409,18 @@ pub fn run() {
                     .kb_stats(resolve_embedding_model_path(&ctrl_bg_loop.models_dir).is_some())
                 {
                     if st.total_chunks == 0 {
-                        let _ = ctrl_bg_loop.db.rebuild_kb_text_from_sources();
+                        let db_rb = Arc::clone(&ctrl_bg_loop.db);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            db_rb.rebuild_kb_text_from_sources()
+                        })
+                        .await;
                     }
                     if st.embedding_model_ready {
                         spawn_kb_backfill_embeddings(Arc::clone(&ctrl_bg_loop));
                     }
                 }
                 loop {
-                    local_flow_llm::unload_idle_llama_servers(600).await;
+                    local_flow_llm::unload_idle_llama_servers(300).await;
                     let (reminders_enabled, retention_days) = ctrl_bg_loop
                         .shared
                         .lock()
@@ -5332,6 +5480,7 @@ pub fn run() {
                 .skip_taskbar(true)
                 .resizable(false)
                 .focused(false)
+                .focusable(false)
                 .visible(false)
                 .inner_size(148.0, 44.0)
                 .build();
@@ -5343,6 +5492,10 @@ pub fn run() {
                 let should_show_bar = prefs.show_flow_bar_always && !is_snoozed;
 
                 if let Ok(ov) = overlay {
+                    #[cfg(target_os = "windows")]
+                    if let Ok(hwnd) = ov.hwnd() {
+                        let _ = ctrl.platform.set_window_non_activating(hwnd.0 as isize);
+                    }
                     let work_area = ctrl.platform.cursor_monitor_work_area();
                     if let (Some(px), Some(py)) = (prefs.overlay_pos_x, prefs.overlay_pos_y) {
                         let (x, y) = if let Some(rect) = work_area {
@@ -5469,7 +5622,7 @@ pub fn run() {
                             }
                             ShortcutEvent::StopPushToTalk => {
                                 let too_short = ptt_started_at.take().is_some_and(|t| {
-                                    t.elapsed() < std::time::Duration::from_millis(380)
+                                    t.elapsed() < std::time::Duration::from_millis(180)
                                 });
                                 if too_short {
                                     stop_and_discard_to_idle(&a, &c).await;
@@ -5718,14 +5871,32 @@ pub fn run() {
                         }
                     }
 
-                    let mut changed = false;
-                    let rec_snapshot =
-                        ctrl_loop.recording.lock().ok().and_then(|r| {
-                            r.as_ref().map(|s| (s.current_levels(), s.is_mic_silent()))
-                        });
-                    if let Some((lv, is_silent)) = rec_snapshot {
+                    let mut state_changed = false;
+                    let mut emitted_levels: Option<Vec<f32>> = None;
+                    let mut pause_chunk_candidate: Option<(
+                        Vec<f32>,
+                        usize,
+                        usize,
+                        u64,
+                        AsrProviderConfig,
+                        Vec<String>,
+                        TranscribeOptions,
+                        Vec<String>,
+                    )> = None;
+
+                    let rec_snapshot = ctrl_loop.recording.lock().ok().and_then(|r| {
+                        r.as_ref().map(|s| {
+                            let tail = if tick_count % 6 == 0 {
+                                s.tail_rms(10_400)
+                            } else {
+                                None
+                            };
+                            (s.current_levels(), s.is_mic_silent(), tail)
+                        })
+                    });
+                    if let Some((lv, is_silent, tail_info)) = rec_snapshot {
                         #[cfg(target_os = "android")]
-                        {
+                        if tick_count % 2 == 0 {
                             let rms = lv.iter().copied().sum::<f32>() / (lv.len().max(1) as f32);
                             local_flow_platform::android::set_android_overlay_status(
                                 "recording",
@@ -5737,12 +5908,14 @@ pub fn run() {
                                 },
                             );
                         }
+                        emitted_levels = Some(lv.clone());
                         if let Ok(mut g) = ctrl_loop.shared.lock() {
                             g.audio_levels = lv;
                             if is_silent && !silent_warned {
                                 silent_warned = true;
                                 g.flow_bar_notice =
                                     Some("Mic seems silent — check input device".to_string());
+                                state_changed = true;
                             } else if !is_silent && silent_warned {
                                 silent_warned = false;
                                 if g.flow_bar_notice
@@ -5751,11 +5924,150 @@ pub fn run() {
                                 {
                                     g.flow_bar_notice = None;
                                 }
+                                state_changed = true;
                             }
-                            changed = true;
+                        }
+
+                        // Background speech-pause clause chunking on desktop during long (>4s) dictations.
+                        #[cfg(desktop)]
+                        if !is_silent {
+                            if let Some((total_len, tail_rms)) = tail_info {
+                                let (is_dictating_text, prefs_snap) = ctrl_loop
+                                    .shared
+                                    .lock()
+                                    .map(|g| {
+                                        (
+                                            matches!(
+                                                g.dictation_phase,
+                                                DictationPhase::RecordingPushToTalk
+                                                    | DictationPhase::RecordingHandsFree
+                                            ),
+                                            g.prefs.clone(),
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                let cur_gen = ctrl_loop.dictation_gen.load(Ordering::SeqCst);
+                                if is_dictating_text && tail_rms < 0.0028 {
+                                    let maybe_range = ctrl_loop
+                                        .live_dictation_chunk
+                                        .lock()
+                                        .ok()
+                                        .and_then(|mut ch| {
+                                            if ch.gen_ticket == cur_gen
+                                                && !ch.in_flight
+                                                && total_len.saturating_sub(ch.transcribed_until)
+                                                    >= 64_000
+                                            {
+                                                let end_idx = total_len.saturating_sub(1_600);
+                                                if end_idx > ch.transcribed_until + 32_000 {
+                                                    ch.in_flight = true;
+                                                    return Some((ch.transcribed_until, end_idx));
+                                                }
+                                            }
+                                            None
+                                        });
+                                    if let Some((start_idx, end_idx)) = maybe_range {
+                                        let slice_start = start_idx.saturating_sub(3_200);
+                                        let pcm = ctrl_loop
+                                            .recording
+                                            .lock()
+                                            .ok()
+                                            .and_then(|r| {
+                                                r.as_ref().map(|s| {
+                                                    s.read_samples_range(slice_start, end_idx)
+                                                })
+                                            })
+                                            .unwrap_or_default();
+                                        if pcm.len() >= 16_000 {
+                                            let dict_terms = ctrl_loop
+                                                .db
+                                                .top_dictionary_prompt_terms()
+                                                .unwrap_or_default();
+                                            let asr_opts = build_transcribe_options(
+                                                &prefs_snap,
+                                                &ctrl_loop.models_dir,
+                                            );
+                                            pause_chunk_candidate = Some((
+                                                pcm,
+                                                start_idx,
+                                                end_idx,
+                                                cur_gen,
+                                                prefs_snap.asr_provider,
+                                                prefs_snap.selected_languages,
+                                                asr_opts,
+                                                dict_terms,
+                                            ));
+                                        } else if let Ok(mut ch) =
+                                            ctrl_loop.live_dictation_chunk.lock()
+                                        {
+                                            ch.in_flight = false;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     } else if silent_warned {
                         silent_warned = false;
+                    }
+
+                    if let Some((
+                        pcm,
+                        _start_idx,
+                        end_idx,
+                        gen_ticket,
+                        asr_provider,
+                        langs,
+                        asr_opts,
+                        dict_terms,
+                    )) = pause_chunk_candidate
+                    {
+                        if let Ok(mut slot) = ctrl_loop.live_dictation_task.try_lock() {
+                            if slot.is_none() {
+                                let ctrl_bg = Arc::clone(&ctrl_loop);
+                                *slot = Some(tauri::async_runtime::spawn(async move {
+                                    let res = transcribe_audio_with_options(
+                                        &asr_provider,
+                                        &ctrl_bg.models_dir,
+                                        &pcm,
+                                        &langs,
+                                        &dict_terms,
+                                        asr_opts,
+                                    )
+                                    .await;
+                                    if let Ok(mut ch) = ctrl_bg.live_dictation_chunk.lock() {
+                                        if ch.gen_ticket == gen_ticket {
+                                            if let Ok(out) = res {
+                                                let piece = out.text.trim();
+                                                if !piece.is_empty() {
+                                                    ch.accumulated_text =
+                                                        if ch.accumulated_text.trim().is_empty() {
+                                                            piece.to_string()
+                                                        } else {
+                                                            merge_overlapping_transcripts(
+                                                                &ch.accumulated_text,
+                                                                piece,
+                                                            )
+                                                        };
+                                                    if ch.detected_language.is_none() {
+                                                        ch.detected_language =
+                                                            out.detected_language;
+                                                    }
+                                                }
+                                                ch.transcribed_until = end_idx;
+                                            }
+                                            ch.in_flight = false;
+                                        }
+                                    }
+                                    if let Ok(mut s) = ctrl_bg.live_dictation_task.try_lock() {
+                                        *s = None;
+                                    }
+                                }));
+                            } else if let Ok(mut ch) = ctrl_loop.live_dictation_chunk.lock() {
+                                ch.in_flight = false;
+                            }
+                        } else if let Ok(mut ch) = ctrl_loop.live_dictation_chunk.lock() {
+                            ch.in_flight = false;
+                        }
                     }
 
                     if let Ok(mut g) = ctrl_loop.shared.lock() {
@@ -5765,8 +6077,11 @@ pub fn run() {
                             ..
                         } = g.meeting_phase
                         {
-                            *elapsed_secs = (Utc::now() - started_at).num_seconds().max(0) as u64;
-                            changed = true;
+                            let next_secs = (Utc::now() - started_at).num_seconds().max(0) as u64;
+                            if next_secs != *elapsed_secs {
+                                *elapsed_secs = next_secs;
+                                state_changed = true;
+                            }
                         }
                         #[cfg(target_os = "android")]
                         {
@@ -5793,7 +6108,10 @@ pub fn run() {
                             }
                         }
                     }
-                    if changed {
+                    if let Some(lv) = emitted_levels {
+                        let _ = app_loop.emit("local-flow://audio-levels", &lv);
+                    }
+                    if state_changed {
                         ctrl_loop.broadcast_state(&app_loop);
                     }
                 }

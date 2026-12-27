@@ -43,6 +43,9 @@ pub trait PlatformBridge: Send + Sync {
     fn read_selected_text(&self) -> Option<String>;
     fn start_global_key_listener(&self, tx: Sender<GlobalInputEvent>) -> Result<()>;
     fn exclude_window_from_capture(&self, raw_handle: isize, exclude: bool) -> Result<()>;
+    fn set_window_non_activating(&self, _raw_handle: isize) -> Result<()> {
+        Ok(())
+    }
     fn cursor_monitor_work_area(&self) -> Option<MonitorRect>;
 }
 

@@ -3,7 +3,7 @@ use crate::components::icons::{
     IconAlert, IconCheck, IconClose, IconCopy, IconDownload, IconFlag, IconMore, IconPlay,
     IconSearch, IconStop,
 };
-use crate::{tauri_bridge, KbDeepLinkCtx, SettingsTargetTab};
+use crate::{tauri_bridge, AudioLevelsCtx, KbDeepLinkCtx, SettingsTargetTab};
 use chrono::Local;
 use leptos::prelude::*;
 use local_flow_core::{
@@ -333,13 +333,15 @@ pub fn HubHomeView(
                         <span class="live-dot"></span>
                         <div class="voice-eq-bars" aria-hidden="true">
                             {(0..12).map(|idx| {
+                                let audio_ctx = use_context::<AudioLevelsCtx>();
                                 view! {
                                     <span
                                         class="voice-eq-bar"
                                         style=move || {
-                                            let lv = state
-                                                .get()
-                                                .audio_levels
+                                            let lv_vec = audio_ctx
+                                                .map(|c| c.0.get())
+                                                .unwrap_or_else(|| state.get().audio_levels);
+                                            let lv = lv_vec
                                                 .get(idx)
                                                 .copied()
                                                 .unwrap_or(0.12)

@@ -478,6 +478,36 @@ impl RecordingSession {
             .unwrap_or_default()
     }
 
+    /// Current total captured 16 kHz sample count without cloning audio.
+    pub fn snapshot_len(&self) -> usize {
+        self.samples_16k.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Non-destructive slice reader for background pause-chunked ASR (`[start..end)`).
+    pub fn read_samples_range(&self, start: usize, end: usize) -> Vec<f32> {
+        self.samples_16k
+            .lock()
+            .map(|g| {
+                let s = start.min(g.len());
+                let e = end.clamp(s, g.len());
+                g[s..e].to_vec()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Computes RMS of the trailing `tail_samples` window (`16_000 Hz`) for live pause detection.
+    pub fn tail_rms(&self, tail_samples: usize) -> Option<(usize, f32)> {
+        self.samples_16k.lock().ok().and_then(|g| {
+            let len = g.len();
+            if len < tail_samples || tail_samples == 0 {
+                return None;
+            }
+            let slice = &g[len - tail_samples..];
+            let rms = (slice.iter().map(|s| s * s).sum::<f32>() / slice.len() as f32).sqrt();
+            Some((len, rms))
+        })
+    }
+
     pub fn stop_and_take_samples(mut self) -> Vec<f32> {
         self.shutdown_capture_thread();
         self.samples_16k
@@ -1678,5 +1708,31 @@ mod tests {
 
         // Corrupt bytes fail explicitly.
         assert!(decode_wav_16k_to_f32(b"not a wav").is_err());
+    }
+
+    #[test]
+    fn incremental_pause_chunk_reader_preserves_zero_drop_boundaries() {
+        let session = RecordingSession::new_manual_buffer();
+        let speech = sine_wave(320.0, 16_000, 16_000, 0.25);
+        let pause = vec![0.0005_f32; 11_200]; // 700 ms silence tail
+        session.push_mono_16k(&speech);
+        session.push_mono_16k(&pause);
+
+        let (len, tail_rms) = session.tail_rms(10_400).unwrap(); // 650 ms tail
+        assert_eq!(len, 27_200);
+        assert!(
+            tail_rms < 0.002,
+            "expected quiet pause tail, got {tail_rms}"
+        );
+
+        let chunk1 = session.read_samples_range(0, len);
+        assert_eq!(chunk1.len(), 27_200);
+        assert!((chunk1[100] - speech[100]).abs() < 1e-6);
+
+        let tail = sine_wave(440.0, 16_000, 8_000, 0.3);
+        session.push_mono_16k(&tail);
+        let all = session.stop_and_take_samples();
+        assert_eq!(all.len(), 35_200);
+        assert_eq!(&all[len..], tail.as_slice());
     }
 }

@@ -1,5 +1,6 @@
 package com.localflow.app
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,6 +9,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -30,16 +32,30 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
  * Wispr Flow inspired Android Floating Flow Bubble:
- * - Rests cleanly at 56dp along the right/left screen edge (35% down by default).
- * - Tapping expands into an IN-PLACE frosted dark pill ([✕] [Waveform] [✓]) over any app
- *   using native AudioRecord PCM streaming without leaving the user's conversation.
- * - Dragging near bottom-center snoozes for 10 min; double-shake wakes early.
+ * - Rests cleanly at 52dp along the persisted left/right screen edge & vertical ratio.
+ * - Tapping waits for confirmed AudioRecord start before expanding into an in-place
+ *   frosted dark pill ([✕] [Waveform] [✓]) over any app.
+ * - Dragging near bottom-center snoozes for 10 min with an automatic Handler wake timer;
+ *   optional double-shake (debounced 400ms) wakes early when `android_shake_to_wake` is enabled.
  */
 class OverlayBubbleService : Service(), SensorEventListener {
+
+    companion object {
+        const val ACTION_STOP_SERVICE = "com.localflow.app.ACTION_STOP_BUBBLE"
+        private const val SNOOZE_DURATION_MS = 10 * 60 * 1000L
+        private const val SHAKE_DEBOUNCE_MS = 400L
+        private const val SHAKE_WINDOW_MS = 1200L
+        private const val START_TIMEOUT_MS = 4500L
+        private const val DEFAULT_Y_FRACTION = 0.35f
+        private const val MIN_Y_FRACTION = 0.06f
+        private const val MAX_Y_FRACTION = 0.88f
+        private const val ORB_SIZE_DP = 52
+    }
 
     private lateinit var windowManager: WindowManager
     private var rootFrame: FrameLayout? = null
@@ -52,27 +68,30 @@ class OverlayBubbleService : Service(), SensorEventListener {
     private var cancelBtn: TextView? = null
     private var params: WindowManager.LayoutParams? = null
     private var sensorManager: SensorManager? = null
+    private var sensorRegistered = false
     private val uiHandler = Handler(Looper.getMainLooper())
     private var autoResetRunnable: Runnable? = null
+    private var snoozeWakeRunnable: Runnable? = null
+    private var startTimeoutRunnable: Runnable? = null
 
     private var currentPhase = "idle"
     private var isSnoozed = false
     private var snoozeUntilMs = 0L
     private var lastShakeMs = 0L
     private var shakeCount = 0
+    private var isRightEdge = true
+    private var yFraction = DEFAULT_Y_FRACTION
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         LocalFlowBridge.registerOverlayService(this)
+        loadBubblePosition()
         try {
             startForegroundCompat()
             windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
             sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-            sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { accel ->
-                sensorManager?.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI)
-            }
             createBubble()
         } catch (_: Throwable) {
             stopSelf()
@@ -80,20 +99,83 @@ class OverlayBubbleService : Service(), SensorEventListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP_SERVICE) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         try {
             startForegroundCompat()
         } catch (_: Throwable) {
             stopSelf()
+            return START_NOT_STICKY
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        stopSelf()
+        // Keep the user-enabled floating bubble alive when the Hub task is swiped away.
         super.onTaskRemoved(rootIntent)
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        reclampBubblePosition()
+    }
+
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun loadBubblePosition() {
+        val prefs = LocalFlowBridge.getPrefs(this)
+        isRightEdge = prefs?.getBoolean(LocalFlowBridge.KEY_BUBBLE_RIGHT, true) ?: true
+        yFraction = (prefs?.getFloat(LocalFlowBridge.KEY_BUBBLE_Y_FRAC, DEFAULT_Y_FRACTION)
+            ?: DEFAULT_Y_FRACTION).coerceIn(MIN_Y_FRACTION, MAX_Y_FRACTION)
+    }
+
+    private fun saveBubblePosition(rightEdge: Boolean, yFrac: Float) {
+        isRightEdge = rightEdge
+        yFraction = yFrac.coerceIn(MIN_Y_FRACTION, MAX_Y_FRACTION)
+        LocalFlowBridge.getPrefs(this)?.edit()
+            ?.putBoolean(LocalFlowBridge.KEY_BUBBLE_RIGHT, isRightEdge)
+            ?.putFloat(LocalFlowBridge.KEY_BUBBLE_Y_FRAC, yFraction)
+            ?.apply()
+    }
+
+    private fun computeIdleX(screenW: Int, orbSize: Int): Int {
+        return if (isRightEdge) {
+            (screenW - orbSize - dp(12)).coerceAtLeast(dp(6))
+        } else {
+            dp(12)
+        }
+    }
+
+    private fun computeIdleY(screenH: Int, orbSize: Int): Int {
+        val maxY = (screenH - orbSize - dp(32)).coerceAtLeast(dp(32))
+        return (screenH * yFraction).toInt().coerceIn(dp(32), maxY)
+    }
+
+    private fun reclampBubblePosition() {
+        val root = rootFrame ?: return
+        val lp = params ?: return
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
+        if (currentPhase == "idle") {
+            val orbSize = dp(ORB_SIZE_DP)
+            lp.width = orbSize
+            lp.height = orbSize
+            lp.x = computeIdleX(screenW, orbSize)
+            lp.y = computeIdleY(screenH, orbSize)
+        } else {
+            val maxW = (screenW - dp(24)).coerceAtLeast(dp(120))
+            lp.width = lp.width.coerceIn(dp(120), maxW)
+            lp.x = ((screenW - lp.width) / 2).coerceAtLeast(dp(8))
+            val maxY = (screenH - lp.height - dp(32)).coerceAtLeast(dp(32))
+            lp.y = lp.y.coerceIn(dp(32), maxY)
+        }
+        try {
+            windowManager.updateViewLayout(root, lp)
+        } catch (_: Throwable) {
+        }
+    }
 
     private fun pillDrawable(fillHex: String, strokeHex: String, radiusDp: Float = 28f): GradientDrawable {
         val d = resources.displayMetrics.density
@@ -124,6 +206,12 @@ class OverlayBubbleService : Service(), SensorEventListener {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val stopIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, OverlayBubbleService::class.java).apply { action = ACTION_STOP_SERVICE },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, channelId)
         } else {
@@ -135,6 +223,7 @@ class OverlayBubbleService : Service(), SensorEventListener {
             .setContentText("Tap the floating orb in any app to dictate offline")
             .setSmallIcon(R.drawable.ic_notification)
             .setContentIntent(launchIntent)
+            .addAction(0, "Stop", stopIntent)
             .setOngoing(true)
             .build()
         try {
@@ -151,10 +240,11 @@ class OverlayBubbleService : Service(), SensorEventListener {
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun createBubble() {
         val screenW = resources.displayMetrics.widthPixels
         val screenH = resources.displayMetrics.heightPixels
-        val orbSize = dp(52)
+        val orbSize = dp(ORB_SIZE_DP)
 
         val root = FrameLayout(this)
 
@@ -162,6 +252,7 @@ class OverlayBubbleService : Service(), SensorEventListener {
         val orb = FrameLayout(this).apply {
             setPadding(dp(12), dp(12), dp(12), dp(12))
             elevation = dp(8).toFloat()
+            contentDescription = "Local Flow dictation bubble. Tap to start dictating, drag to move, or drag to bottom center to snooze."
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#EC141513"))
@@ -170,6 +261,8 @@ class OverlayBubbleService : Service(), SensorEventListener {
             val icon = ImageView(this@OverlayBubbleService).apply {
                 setImageResource(R.drawable.flow_mark_light)
                 scaleType = ImageView.ScaleType.FIT_CENTER
+                contentDescription = null
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
             addView(icon)
         }
@@ -187,12 +280,17 @@ class OverlayBubbleService : Service(), SensorEventListener {
 
         val cancel = TextView(this).apply {
             text = "✕"
+            contentDescription = "Cancel dictation"
             setTextColor(Color.parseColor("#FDFBF2"))
             textSize = 14f
             gravity = Gravity.CENTER
             background = pillDrawable("#29FFFFFF", "#22FFFFFF", 18f)
             setOnClickListener {
+                cancelStartTimeout()
                 LocalFlowBridge.dispatchOverlayAction("bubble_cancel")
+                if (currentPhase == "starting" || currentPhase == "error") {
+                    onRustOverlayStatus("idle", 0f, "")
+                }
             }
         }
         cancelBtn = cancel
@@ -201,9 +299,11 @@ class OverlayBubbleService : Service(), SensorEventListener {
         val wave = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
         val bars = (0 until 7).map { i ->
             View(this).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = dp(4).toFloat()
@@ -224,6 +324,7 @@ class OverlayBubbleService : Service(), SensorEventListener {
 
         val label = TextView(this).apply {
             text = "Listening…"
+            contentDescription = "Dictation status"
             setTextColor(Color.parseColor("#FDFBF2"))
             textSize = 12.5f
             maxLines = 1
@@ -242,11 +343,13 @@ class OverlayBubbleService : Service(), SensorEventListener {
 
         val done = TextView(this).apply {
             text = "✓"
+            contentDescription = "Stop and transcribe dictation"
             setTextColor(Color.parseColor("#1A1A1A"))
             textSize = 15f
             gravity = Gravity.CENTER
             background = pillDrawable("#E8D5FF", "#1A1A1A", 18f)
             setOnClickListener {
+                cancelStartTimeout()
                 LocalFlowBridge.dispatchOverlayAction("bubble_stop")
             }
         }
@@ -272,8 +375,8 @@ class OverlayBubbleService : Service(), SensorEventListener {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = screenW - orbSize - dp(12)
-            y = (screenH * 0.35f).toInt()
+            x = computeIdleX(screenW, orbSize)
+            y = computeIdleY(screenH, orbSize)
         }
 
         var startX = 0
@@ -281,7 +384,9 @@ class OverlayBubbleService : Service(), SensorEventListener {
         var touchX = 0f
         var touchY = 0f
 
-        orb.setOnTouchListener { _, event ->
+        orb.setOnTouchListener { view, event ->
+            val curW = resources.displayMetrics.widthPixels
+            val curH = resources.displayMetrics.heightPixels
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     startX = lp.x
@@ -292,32 +397,53 @@ class OverlayBubbleService : Service(), SensorEventListener {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (isSnoozed) return@setOnTouchListener true
-                    lp.x = (startX + (event.rawX - touchX).toInt()).coerceIn(dp(6), screenW - orbSize - dp(6))
-                    lp.y = (startY + (event.rawY - touchY).toInt()).coerceIn(dp(32), screenH - orbSize - dp(32))
+                    lp.x = (startX + (event.rawX - touchX).toInt())
+                        .coerceIn(dp(6), (curW - orbSize - dp(6)).coerceAtLeast(dp(6)))
+                    lp.y = (startY + (event.rawY - touchY).toInt())
+                        .coerceIn(dp(32), (curH - orbSize - dp(32)).coerceAtLeast(dp(32)))
                     try {
                         windowManager.updateViewLayout(root, lp)
-                    } catch (_: Throwable) {}
+                    } catch (_: Throwable) {
+                    }
 
-                    if (event.rawY > screenH * 0.85f &&
-                        event.rawX > screenW * 0.32f &&
-                        event.rawX < screenW * 0.68f
+                    if (event.rawY > curH * 0.85f &&
+                        event.rawX > curW * 0.32f &&
+                        event.rawX < curW * 0.68f
                     ) {
                         snoozeForTenMinutes()
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    val moved = kotlin.math.abs(event.rawX - touchX) > 14 ||
-                        kotlin.math.abs(event.rawY - touchY) > 14
+                    if (isSnoozed) return@setOnTouchListener true
+                    val moved = abs(event.rawX - touchX) > 14 || abs(event.rawY - touchY) > 14
                     if (!moved && currentPhase == "idle") {
-                        onRustOverlayStatus("recording", 0.25f, "Listening…")
-                        LocalFlowBridge.dispatchOverlayAction("bubble_start")
-                    } else if (!isSnoozed) {
-                        // Snap to nearest screen edge cleanly
-                        lp.x = if (lp.x + orbSize / 2 >= screenW / 2) screenW - orbSize - dp(12) else dp(12)
+                        view.performClick()
+                        beginStartingDictation()
+                    } else if (moved) {
+                        val dockRight = lp.x + orbSize / 2 >= curW / 2
+                        val newYFrac = if (curH > 0) lp.y.toFloat() / curH.toFloat() else DEFAULT_Y_FRACTION
+                        saveBubblePosition(dockRight, newYFrac)
+                        lp.x = computeIdleX(curW, orbSize)
+                        lp.y = computeIdleY(curH, orbSize)
                         try {
                             windowManager.updateViewLayout(root, lp)
-                        } catch (_: Throwable) {}
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (!isSnoozed && currentPhase == "idle") {
+                        val dockRight = lp.x + orbSize / 2 >= curW / 2
+                        val newYFrac = if (curH > 0) lp.y.toFloat() / curH.toFloat() else DEFAULT_Y_FRACTION
+                        saveBubblePosition(dockRight, newYFrac)
+                        lp.x = computeIdleX(curW, orbSize)
+                        lp.y = computeIdleY(curH, orbSize)
+                        try {
+                            windowManager.updateViewLayout(root, lp)
+                        } catch (_: Throwable) {
+                        }
                     }
                     true
                 }
@@ -333,6 +459,25 @@ class OverlayBubbleService : Service(), SensorEventListener {
         }
     }
 
+    private fun beginStartingDictation() {
+        cancelStartTimeout()
+        // Wait for confirmed AudioRecord start / Rust "recording" status before showing active waveform.
+        onRustOverlayStatus("starting", 0f, "Starting mic…")
+        LocalFlowBridge.dispatchOverlayAction("bubble_start")
+        val r = Runnable {
+            if (currentPhase == "starting") {
+                onRustOverlayStatus("error", 0f, "Mic didn't start — tap Hub")
+            }
+        }
+        startTimeoutRunnable = r
+        uiHandler.postDelayed(r, START_TIMEOUT_MS)
+    }
+
+    private fun cancelStartTimeout() {
+        startTimeoutRunnable?.let { uiHandler.removeCallbacks(it) }
+        startTimeoutRunnable = null
+    }
+
     fun onRustOverlayStatus(phase: String, rms: Float, message: String) {
         val root = rootFrame ?: return
         val lp = params ?: return
@@ -345,17 +490,44 @@ class OverlayBubbleService : Service(), SensorEventListener {
 
         autoResetRunnable?.let { uiHandler.removeCallbacks(it) }
         autoResetRunnable = null
+        if (phase != "starting") {
+            cancelStartTimeout()
+        }
         currentPhase = phase
         val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
 
         when (phase) {
-            "recording" -> {
+            "starting" -> {
                 orb.visibility = View.GONE
                 pill.visibility = View.VISIBLE
-                pill.background = pillDrawable("#F2141513", "#88E8D5FF")
+                pill.background = pillDrawable("#F2141513", "#66E8D5FF")
                 cancel.visibility = View.VISIBLE
-                wave.visibility = View.VISIBLE
-                label.visibility = View.GONE
+                wave.visibility = View.GONE
+                done.visibility = View.GONE
+                label.visibility = View.VISIBLE
+                label.text = if (message.isNotEmpty()) message else "Starting mic…"
+                label.contentDescription = label.text
+                val w = dp(176).coerceAtMost((screenW - dp(24)).coerceAtLeast(dp(120)))
+                lp.width = w
+                lp.height = dp(44)
+                lp.x = ((screenW - w) / 2).coerceAtLeast(dp(8))
+            }
+            "recording" -> {
+                val showSilentWarning = message.contains("silent", ignoreCase = true)
+                orb.visibility = View.GONE
+                pill.visibility = View.VISIBLE
+                pill.background = pillDrawable(
+                    "#F2141513",
+                    if (showSilentWarning) "#88F59E0B" else "#88E8D5FF"
+                )
+                cancel.visibility = View.VISIBLE
+                wave.visibility = if (showSilentWarning) View.GONE else View.VISIBLE
+                label.visibility = if (showSilentWarning) View.VISIBLE else View.GONE
+                if (showSilentWarning) {
+                    label.text = message
+                    label.contentDescription = message
+                }
                 done.visibility = View.VISIBLE
                 val level = rms.coerceIn(0.08f, 1.0f)
                 waveBars.forEachIndexed { idx, bar ->
@@ -364,7 +536,8 @@ class OverlayBubbleService : Service(), SensorEventListener {
                     bar.layoutParams = (bar.layoutParams as LinearLayout.LayoutParams).apply { height = h }
                     bar.requestLayout()
                 }
-                val w = dp(186)
+                val targetW = if (showSilentWarning) dp(256) else dp(186)
+                val w = targetW.coerceAtMost((screenW - dp(24)).coerceAtLeast(dp(120)))
                 lp.width = w
                 lp.height = dp(48)
                 lp.x = ((screenW - w) / 2).coerceAtLeast(dp(8))
@@ -378,7 +551,8 @@ class OverlayBubbleService : Service(), SensorEventListener {
                 done.visibility = View.GONE
                 label.visibility = View.VISIBLE
                 label.text = if (message.isNotEmpty()) message else "Transcribing…"
-                val w = dp(164)
+                label.contentDescription = label.text
+                val w = dp(164).coerceAtMost((screenW - dp(24)).coerceAtLeast(dp(120)))
                 lp.width = w
                 lp.height = dp(44)
                 lp.x = ((screenW - w) / 2).coerceAtLeast(dp(8))
@@ -392,7 +566,8 @@ class OverlayBubbleService : Service(), SensorEventListener {
                 done.visibility = View.GONE
                 label.visibility = View.VISIBLE
                 label.text = "Copied ✓ — Tap Paste"
-                val w = dp(196)
+                label.contentDescription = "Transcript copied to clipboard"
+                val w = dp(196).coerceAtMost((screenW - dp(24)).coerceAtLeast(dp(120)))
                 lp.width = w
                 lp.height = dp(44)
                 lp.x = ((screenW - w) / 2).coerceAtLeast(dp(8))
@@ -409,7 +584,8 @@ class OverlayBubbleService : Service(), SensorEventListener {
                 done.visibility = View.GONE
                 label.visibility = View.VISIBLE
                 label.text = if (message.isNotEmpty()) message else "Tap to setup in Hub"
-                val w = dp(256).coerceAtMost(screenW - dp(24))
+                label.contentDescription = "${label.text}. Tap to open Local Flow Hub."
+                val w = dp(256).coerceAtMost((screenW - dp(24)).coerceAtLeast(dp(120)))
                 lp.width = w
                 lp.height = dp(46)
                 lp.x = ((screenW - w) / 2).coerceAtLeast(dp(8))
@@ -421,10 +597,11 @@ class OverlayBubbleService : Service(), SensorEventListener {
                 currentPhase = "idle"
                 pill.visibility = View.GONE
                 orb.visibility = View.VISIBLE
-                val orbSize = dp(52)
+                val orbSize = dp(ORB_SIZE_DP)
                 lp.width = orbSize
                 lp.height = orbSize
-                lp.x = screenW - orbSize - dp(12)
+                lp.x = computeIdleX(screenW, orbSize)
+                lp.y = computeIdleY(screenH, orbSize)
             }
         }
         try {
@@ -433,13 +610,56 @@ class OverlayBubbleService : Service(), SensorEventListener {
         }
     }
 
+    private fun registerShakeSensorIfEnabled() {
+        if (sensorRegistered) return
+        if (!LocalFlowBridge.isShakeToWakeEnabled(this)) return
+        val accel = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+        try {
+            sensorRegistered = sensorManager?.registerListener(
+                this,
+                accel,
+                SensorManager.SENSOR_DELAY_UI
+            ) == true
+        } catch (_: Throwable) {
+            sensorRegistered = false
+        }
+    }
+
+    private fun unregisterShakeSensor() {
+        if (!sensorRegistered) return
+        try {
+            sensorManager?.unregisterListener(this)
+        } catch (_: Throwable) {
+        }
+        sensorRegistered = false
+    }
+
     private fun snoozeForTenMinutes() {
+        snoozeWakeRunnable?.let { uiHandler.removeCallbacks(it) }
+        snoozeWakeRunnable = null
+        cancelStartTimeout()
+
         isSnoozed = true
-        snoozeUntilMs = System.currentTimeMillis() + 10 * 60 * 1000L
+        shakeCount = 0
+        lastShakeMs = 0L
+        snoozeUntilMs = System.currentTimeMillis() + SNOOZE_DURATION_MS
         rootFrame?.visibility = View.GONE
-        val vib = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            vib?.vibrate(VibrationEffect.createOneShot(60, VibrationEffect.DEFAULT_AMPLITUDE))
+        registerShakeSensorIfEnabled()
+
+        val wakeTask = Runnable { wakeBubble() }
+        snoozeWakeRunnable = wakeTask
+        uiHandler.postDelayed(wakeTask, SNOOZE_DURATION_MS)
+
+        try {
+            @Suppress("DEPRECATION")
+            val vib = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vib?.vibrate(VibrationEffect.createOneShot(60, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vib?.vibrate(60L)
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -451,9 +671,12 @@ class OverlayBubbleService : Service(), SensorEventListener {
             wakeBubble()
             return
         }
+        if (!LocalFlowBridge.isShakeToWakeEnabled(this)) return
         val g = sqrt(e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]) / 9.81f
         if (g > 2.2f) {
-            if (now - lastShakeMs <= 1200L) {
+            // Debounce spikes so a single shake never registers twice.
+            if (now - lastShakeMs < SHAKE_DEBOUNCE_MS) return
+            if (now - lastShakeMs <= SHAKE_WINDOW_MS) {
                 shakeCount += 1
             } else {
                 shakeCount = 1
@@ -466,9 +689,18 @@ class OverlayBubbleService : Service(), SensorEventListener {
     }
 
     private fun wakeBubble() {
+        snoozeWakeRunnable?.let { uiHandler.removeCallbacks(it) }
+        snoozeWakeRunnable = null
+        unregisterShakeSensor()
         isSnoozed = false
+        snoozeUntilMs = 0L
         shakeCount = 0
-        rootFrame?.post { rootFrame?.visibility = View.VISIBLE }
+        lastShakeMs = 0L
+        uiHandler.post {
+            loadBubblePosition()
+            onRustOverlayStatus("idle", 0f, "")
+            rootFrame?.visibility = View.VISIBLE
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -478,11 +710,17 @@ class OverlayBubbleService : Service(), SensorEventListener {
         LocalFlowBridge.unregisterOverlayService(this)
         LocalFlowBridge.stopAudioCapture()
         autoResetRunnable?.let { uiHandler.removeCallbacks(it) }
-        sensorManager?.unregisterListener(this)
+        autoResetRunnable = null
+        snoozeWakeRunnable?.let { uiHandler.removeCallbacks(it) }
+        snoozeWakeRunnable = null
+        cancelStartTimeout()
+        unregisterShakeSensor()
         rootFrame?.let {
             try {
                 windowManager.removeView(it)
-            } catch (_: Throwable) {}
+            } catch (_: Throwable) {
+            }
         }
+        rootFrame = null
     }
 }

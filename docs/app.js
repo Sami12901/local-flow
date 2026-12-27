@@ -1,5 +1,5 @@
 (function () {
-  // 0.5s Motion-Graphics Intro Controller (Instant Click / Tap / Key Skip)
+  // 1.5s Motion-Graphics Intro Controller (Instant Click / Tap / Key Skip)
   (function initSiteIntro() {
     var intro = document.getElementById('site-intro');
     if (!intro) return;
@@ -56,10 +56,62 @@
   var REPO = 'Sami12901/local-flow';
   var RELEASES_API = 'https://api.github.com/repos/' + REPO + '/releases?per_page=12';
   var SITE_URL = 'https://sami12901.github.io/local-flow/';
-  var CACHE_KEY = 'lf_releases_cache_v3';
+  var CACHE_KEY = 'lf_releases_cache_v4';
   var CACHE_TTL_MS = 10 * 60 * 1000;
 
   var FALLBACK_RELEASES = [
+    {
+      tag_name: 'v0.4.1',
+      name: 'Local Flow v0.4.1 — Live Notetaker v2, Local MCP Server, Android Bubble/IME Polish & Docs Fixes',
+      published_at: '2026-12-26T18:00:00Z',
+      html_url: 'https://github.com/' + REPO + '/releases/tag/v0.4.1',
+      body:
+        '### Updates 4–5: Live Notetaker v2, Local MCP & Android Polish\n' +
+        '- **Live Notetaker v2**: Streaming ~12s meeting transcripts, inline speaker rename, structured Decisions Made / Discussion & Ideas / Next Steps summaries, Contacts/@mentions, reusable Markdown Ask Skills, multi-turn Ask Anything with cited RAG sources, and Otter / Granola / SRT / VTT transcript import.\n' +
+        '- **Opt-In Local 127.0.0.1 HTTP JSON-RPC 2.0 MCP Server**: Constant-time Bearer token auth exposing strictly meetings, folders, action items & Ask Skills (never dictations, history, dictionary, Scratchpad notes, or API keys) plus GitHub release update checker.\n' +
+        '- **Scratchpad Data-Loss & Markdown Fixes**: Hoisted editor signals so refreshes never lose typing, fixed textarea selection wrapping, added 2s debounced autosave, Delete Note confirm, safe Markdown Write/Split/Preview, and AI Transform Undo/Diff.\n' +
+        '- **Android Bubble & Voice Keyboard IME Polish**: Auto-waking 10-min snooze, persisted edge/Y & rotation clamp, shake-to-wake debounce, START_STICKY, password-field auto-paste safety block, EN/বাংলা + Style IME pills, compact utility row, light/dark mode, AudioFocus/BT SCO, silent-mic detector, notification channel, and ACTION_SEND share-to-Notetaker.\n' +
+        '- **Website & Docs Fixes**: Removed duplicate #showcase & ribbon HTML IDs, removed outdated Android Accessibility paste claim, aligned verified Bengali model sizes (175 MB / 539 MB / 610 MB ★ / 786 MB), and updated beta upgrade notice.',
+      assets: [
+        {
+          name: 'Local.Flow_0.4.1_x64-setup.exe',
+          size: 10800000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+        {
+          name: 'local-flow-android.apk',
+          size: 33200000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/latest',
+        },
+      ],
+    },
+    {
+      tag_name: 'v0.4.0',
+      name: 'Local Flow v0.4.0 — Bangla Engine v2, Audio Playback, Shortcuts v2, Transforms Studio & Your Flow',
+      published_at: '2026-12-26T09:30:00Z',
+      html_url: 'https://github.com/' + REPO + '/releases/tag/v0.4.0',
+      body:
+        '### Updates 1–3: Bangla Engine v2 & Wispr-Inspired Architecture\n' +
+        '- **Bangla Engine v2 & Audio Pipeline**: Unicode NFC + Nukta precomposition, windowed sinc resampler, pure-Rust AdaptiveVad, 25s overlapping chunking, warm Linux/Windows whisper-server & llama-server, and verified Apache-2.0 Bengali GGML models (Small 175 MB, Tugstugi 539 MB, Q6_K 610 MB ★, Q8_0 786 MB).\n' +
+        '- **History Audio Playback & Shortcuts v2**: Date-grouped History with inline audio playback (14-day retention) & Flag/Retry, Dictionary Suggestions queue + RFC-4180 CSV import/export, Rich-text Snippets, up to 4 bindings/action with conflict validation, Gemini & Claude BYOK presets, and sensitive-field privacy guards.\n' +
+        '- **Hub Shell, Style v2, Transforms Studio & Insights**: Matte dark/ivory Hub, EN + বাংলা Style previews, Transforms Studio (Opt in, Auto Apply, 5 Base Polish + custom rules, 5 writing samples, LCS Diff), 12-week Insights heatmap + WPM gauge + private SVG Share Card, and theme-aware draggable Flow Bar v2.',
+      assets: [
+        {
+          name: 'Local.Flow_0.4.0_x64-setup.exe',
+          size: 10600000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/tag/v0.4.0',
+        },
+        {
+          name: 'local-flow-android.apk',
+          size: 33000000,
+          download_count: 0,
+          browser_download_url: 'https://github.com/' + REPO + '/releases/tag/v0.4.0',
+        },
+      ],
+    },
     {
       tag_name: 'v0.3.0',
       name: 'Local Flow v0.3.0 — Live Translate (বাংলা ⇄ EN), বাংলা শুদ্ধি, Knowledge Base RAG, Action Chips & Calendar .ics',
@@ -326,18 +378,18 @@
       clean: 'Hi Sarah — I\'ve attached the updated timeline. Let me know if Tuesday works for a quick review.',
     },
     notetaker: {
-      caption: 'Video-to-Note & Bot-Free Notetaker (System Audio + MP4 Import · বাংলা / EN)',
-      engine: 'Multi-AI Local (Qwen3 / Gemma 3)',
-      bar: 'Listening System',
-      raw: '"[Video 01:14]: আজকে আমরা Rust symphonia দিয়ে অডিও ও বাংলা নোটস টেস্ট করছি।"',
-      clean: 'সারাংশ (Key Takeaways): ভিডিও অডিও থেকে বাংলা ও English নোটস + Action Item তৈরি হয়েছে।',
+      caption: 'Live Notetaker v2 — Streaming Transcript, Speaker Rename, Ask Skills & Otter/SRT/VTT Import',
+      engine: 'Local AI + 127.0.0.1 MCP',
+      bar: 'Streaming Live',
+      raw: '"[01:14 · Speaker 1]: আজকে আমরা Rust symphonia দিয়ে অডিও ও বাংলা নোটস টেস্ট করছি।"',
+      clean: 'Decisions Made / Discussion / Next Steps: ভিডিও ও মিটিং থেকে বাংলা + EN নোটস, @mentions ও Action Item তৈরি।',
     },
     scratchpad: {
-      caption: '5-Tab Scratchpad, বাংলা শুদ্ধি & Global Knowledge Base RAG',
-      engine: 'Local Flow v0.3.0',
+      caption: 'Markdown Scratchpad (Write / Split / Preview), বাংলা শুদ্ধি & AI Transform Undo/Diff',
+      engine: 'Local Flow v0.4.1',
       bar: 'Action Chips Ready',
       raw: '"আমী কালকে অভিস যাব এবং Rust PR টা রিভিউ করব।"',
-      clean: 'আমি কালকে অফিসে যাব এবং Rust PR টা রিভিউ করব।  • Undo · Translate · Extract todos',
+      clean: 'আমি কালকে অফিসে যাব এবং Rust PR টা রিভিউ করব।  • Autosaved · Undo · Diff · Extract todos',
     },
   };
 
@@ -1197,31 +1249,31 @@
       desktop: {
         pill: 'Listening… (EN + বাংলা)',
         meta: 'Instant Cursor Paste + Action Chips · PC',
-        text: '"হ্যালো, let\'s ship Local Flow v0.3.0 today।"',
+        text: '"হ্যালো, let\'s ship Local Flow v0.4.1 today।"',
         steps: [
-          ['Download 1 Free Model', 'Open Settings -> Models and grab Bangla Whisper Small (167 MB), Qwen3 1.7B, plus Multilingual E5 Small (126 MB) for Knowledge Base search.'],
-          ['Translate, Proofread & Refine', 'Use Live Translate (বাংলা ⇄ EN), বাংলা শুদ্ধি, or 1-tap Flow Bar Action Chips right after pasting with full Undo.'],
-          ['Hold Ctrl+Win & Speak', 'Hold Ctrl+Win in any app to dictate, or use Global Search to query all past dictations, notes, and meetings offline.']
+          ['Download 1 Free Model', 'Open Settings → Models and grab Bangla Whisper Small (175 MB) or Medium Q6_K (610 MB, recommended), Qwen3 1.7B, plus Multilingual E5 Small (126 MB) for Knowledge Base search.'],
+          ['Translate, Style & Transform', 'Use Live Translate (বাংলা ⇄ EN), বাংলা শুদ্ধি, Transforms Studio (rules + LCS diff), or 1-tap Flow Bar Action Chips with full Undo.'],
+          ['Hold Ctrl+Win & Speak', 'Hold Ctrl+Win in any app (or configure up to 4 bindings/action in Shortcuts v2), then search dictations, notes, and meetings offline or via opt-in Local MCP.']
         ]
       },
       android: {
         pill: 'Android Bubble Listening…',
-        meta: 'One-Tap Speak Orb & Auto-Copy',
+        meta: 'Overlay Bubble, Clipboard & Voice IME',
         text: '"আজকের মিটিং নোটস ready, অটোমেটিক কপি হয়েছে।"',
         steps: [
-          ['Install Signed APK', 'Download Local Flow APK below and allow Microphone permission on the quick in-app prompt.'],
-          ['Download Mobile Model', 'Fetch Whisper Tiny (32 MB), Base (60 MB), or Bangla Whisper Small (167 MB) once in Settings -> Models.'],
-          ['Tap Glowing Orb or Bubble', 'Tap the center Flow Orb to speak Bangla or English naturally and paste anywhere on your phone.']
+          ['Install Signed APK', 'Download Local Flow APK below and allow Microphone permission on the quick in-app prompt. Signed builds upgrade cleanly over v0.2.4+.'],
+          ['Download Mobile Model', 'Fetch Whisper Tiny (32 MB), Base (60 MB), or Bangla Whisper Small (175 MB) once in Settings → Models.'],
+          ['Use Bubble or Voice Keyboard', 'Tap the auto-waking Overlay Bubble or switch to the Local Flow Voice Keyboard IME (EN/বাংলা + Style pills, light/dark mode, and password-field auto-paste safety).']
         ]
       },
       video: {
-        pill: 'Extracting Video Audio, Deadlines & RAG…',
-        meta: 'Chapters, .ics Todos & Knowledge Base',
-        text: '## Overview · Action Items (কাল 9 AM) · Export .ics',
+        pill: 'Streaming Live Transcript & Ask Skills…',
+        meta: 'Video, Otter/Granola/SRT/VTT & .ics',
+        text: '## Decisions Made · Discussion · Next Steps (কাল 9 AM)',
         steps: [
-          ['Drop Any Video or Audio', 'Open Notetaker and drag & drop MP4, MKV, WebM, MP3, or WAV files — or capture live system sound.'],
-          ['Set Due Dates & Export .ics', 'Auto-detected EN/বাংলা deadlines attach reminders cleanly; export RFC 5545 .ics to Google/Apple/Outlook Calendars.'],
-          ['Ask Everything (Local RAG)', 'Switch Ask AI to Everything (KB) to query across all dictations, Scratchpad notes & meetings with cited sources.']
+          ['Live Record or Import Anything', 'Record live with ~12s streaming transcripts, share audio/video from Android, or import MP4/MKV/WebM/MP3/WAV plus Otter, Granola, SRT & VTT files.'],
+          ['Rename Speakers & Run Ask Skills', 'Click speaker chips to rename, @mention Contacts, run reusable Markdown Ask Skills, and export RFC 5545 .ics deadlines to your calendar.'],
+          ['Ask Everything (Local RAG)', 'Switch Ask AI to Everything (KB) for multi-turn cited Q&A across dictations, Markdown Scratchpad notes & meetings.']
         ]
       }
     };
@@ -1371,5 +1423,58 @@
       }
     } catch (e) {}
     syncPlayUi();
+  })();
+
+  // Interactive 5 Major Updates Showcase (v0.4.0 - v0.4.1)
+  (function initUpdatesShowcase() {
+    var tabs = document.querySelectorAll('[data-update-tab]');
+    var badgeEl = document.getElementById('update-panel-badge');
+    var titleEl = document.getElementById('update-panel-title');
+    var descEl = document.getElementById('update-panel-desc');
+    if (!tabs.length || !badgeEl || !titleEl || !descEl) return;
+
+    var UPDATES = {
+      u1: {
+        badge: 'v0.4.0 · Update 1',
+        title: 'Local বাংলা Voice Engine & Audio Pipeline Overhaul',
+        desc: 'Unicode NFC + Nukta precomposition, anti-aliased windowed sinc resampling, pure-Rust AdaptiveVad, 25s overlapping long-audio chunking, and verified Apache-2.0 Bengali GGML models (Small 175 MB, Tugstugi 539 MB, Q6_K 610 MB ★, Q8_0 786 MB) with streaming SHA-256 checks.',
+      },
+      u2: {
+        badge: 'v0.4.0 · Update 2',
+        title: 'Audio Playback, Dictionary Suggestions, Rich Snippets & Shortcuts v2',
+        desc: 'Date-grouped History with inline audio playback (14-day retention) & Flag/Retry, opt-in Dictionary Suggestions + RFC-4180 CSV import/export, multiline Rich-text Snippets, Shortcuts v2 (up to 4 bindings/action + conflict checks), Gemini & Claude BYOK presets, and sensitive-field privacy guards.',
+      },
+      u3: {
+        badge: 'v0.4.0 · Update 3',
+        title: 'Hub Shell Overhaul, Style v2, Transforms Studio & Insights ("Your Flow")',
+        desc: 'Matte dark/ivory Hub shell, EN + বাংলা Style v2 bubble previews, Transforms Studio (Opt in, keycap badges, Auto Apply, 5 Base Polish + custom rules, 5 writing samples & LCS Diff), 12-week Insights heatmap + WPM gauge + private SVG Share Card, and theme-aware draggable Flow Bar v2.',
+      },
+      u4: {
+        badge: 'v0.4.1 · Update 4',
+        title: 'Live Notetaker v2, Contacts/@mentions, Ask Skills & Local MCP Server',
+        desc: 'Live ~12s streaming meeting transcripts, inline speaker rename, structured Decisions / Discussion / Next Steps summaries, Contacts/@mentions, reusable Markdown Ask Skills, multi-turn Ask Anything, Otter/Granola/SRT/VTT import, Scratchpad Markdown & Undo/Diff fixes, and opt-in 127.0.0.1 HTTP JSON-RPC 2.0 MCP Server (meetings/skills only, Bearer auth).',
+      },
+      u5: {
+        badge: 'v0.4.1 · Update 5',
+        title: 'Android Bubble/IME Reliability, AudioFocus & Docs Release Packaging',
+        desc: 'Auto-waking 10-min Android bubble snooze, persisted edge/Y & rotation clamp, shake-to-wake debounce, START_STICKY, Voice Keyboard IME password-field auto-paste block, EN/বাংলা + Style pills, light/dark mode, AudioFocus/BT SCO, silent-mic detector, ACTION_SEND share-to-Notetaker, and deduplicated v0.4.1 release docs.',
+      },
+    };
+
+    tabs.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var key = btn.getAttribute('data-update-tab');
+        var item = UPDATES[key];
+        if (!item) return;
+        tabs.forEach(function (t) {
+          var active = t === btn;
+          t.classList.toggle('active', active);
+          t.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        badgeEl.textContent = item.badge;
+        titleEl.textContent = item.title;
+        descEl.textContent = item.desc;
+      });
+    });
   })();
 })();

@@ -110,7 +110,7 @@
         <a href="#top" class="brand-link" aria-label="Local Flow Home">
           <img src="assets/svg/local-flow-logo.svg" width="32" height="32" alt="Local Flow Logo" />
           <span class="brand-wordmark">Local Flow</span>
-          <span class="version-chip" id="nav-version-chip">v0.3.0</span>
+          <span class="version-chip" id="nav-version-chip">v0.4.1</span>
         </a>
 
         <nav class="site-nav" aria-label="Main navigation">
@@ -281,7 +281,7 @@
               <text class="wf-curve-text-raw">
                 <textPath href="#lfCurveRaw" startOffset="0%">
                   <animate attributeName="startOffset" from="-100%" to="0%" dur="26s" repeatCount="indefinite" />
-                  উম্ম আজকে বিকাল চারটায় মিটিং, wait না — পাঁচটায় সেট করো &middot; um let's ship v0.3.0 &middot; বাংলা ও English অডিও থেকে অটো সামারি &middot;
+                  উম্ম আজকে বিকাল চারটায় মিটিং, wait না — পাঁচটায় সেট করো &middot; um let's ship v0.4.1 &middot; বাংলা ও English অডিও থেকে অটো সামারি &middot;
                 </textPath>
               </text>
             </svg>
@@ -300,7 +300,7 @@
               <text class="wf-curve-text-clean">
                 <textPath href="#lfCurveClean" startOffset="0%">
                   <animate attributeName="startOffset" from="0%" to="-100%" dur="24s" repeatCount="indefinite" />
-                  আজকে ৫:০০ PM-এ আমাদের মিটিং — ভিডিও নোটস ও Action Items তৈরি। &middot; Ship v0.3.0 — 100% Local &amp; Open Source. &middot; আজকে ৫:০০ PM-এ আমাদের মিটিং &middot;
+                  আজকে ৫:০০ PM-এ আমাদের মিটিং — ভিডিও নোটস ও Action Items তৈরি। &middot; Ship v0.4.1 — 100% Local &amp; Open Source. &middot; আজকে ৫:০০ PM-এ আমাদের মিটিং &middot;
                 </textPath>
               </text>
             </svg>
@@ -308,19 +308,36 @@
         </div>
       </section>
 
-      <!-- Release Film & Feature Motion Showcase -->
+      <!-- Release Film & 5 Major Updates Showcase -->
       <section class="section section-tinted showcase-section" id="showcase">
         <div class="container">
           <div class="section-head" data-reveal>
-            <span class="eyebrow">Release Film &middot; v0.3.0</span>
-            <h2 class="section-title">Watch <em>v0.3.0</em> in Motion</h2>
-            <p class="section-desc">See all five new offline capabilities — বাংলা শুদ্ধি, Action Chips, Live Translate, Knowledge Base RAG, and Calendar <code>.ics</code> Reminders — flow together in 29 seconds.</p>
+            <span class="eyebrow">Release Showcase &middot; v0.4.1</span>
+            <h2 class="section-title">Five Major Updates &amp; <em>Release Film</em></h2>
+            <p class="section-desc">Explore Updates 1–5 spanning Bangla Engine v2, Audio Playback, Transforms Studio, Live Notetaker v2, Local MCP &amp; Android IME — plus watch the 29-second offline motion film below.</p>
+          </div>
+
+          <div class="updates-showcase-bar" data-reveal>
+            <div class="updates-showcase-tabs" role="tablist" aria-label="Five major updates in v0.4.x">
+              <button type="button" class="update-tab-pill active" data-update-tab="u1" role="tab" aria-selected="true">01 &middot; Bangla Engine v2</button>
+              <button type="button" class="update-tab-pill" data-update-tab="u2" role="tab" aria-selected="false">02 &middot; Playback &amp; Shortcuts v2</button>
+              <button type="button" class="update-tab-pill" data-update-tab="u3" role="tab" aria-selected="false">03 &middot; Studio &amp; Your Flow</button>
+              <button type="button" class="update-tab-pill" data-update-tab="u4" role="tab" aria-selected="false">04 &middot; Notetaker v2 &amp; MCP</button>
+              <button type="button" class="update-tab-pill" data-update-tab="u5" role="tab" aria-selected="false">05 &middot; Android &amp; Docs v0.4.1</button>
+            </div>
+            <div class="updates-showcase-card" id="updates-showcase-panel" role="tabpanel">
+              <div class="updates-showcase-meta">
+                <span class="update-ver-badge" id="update-panel-badge">v0.4.0 &middot; Update 1</span>
+                <h3 id="update-panel-title">Local বাংলা Voice Engine &amp; Audio Pipeline Overhaul</h3>
+              </div>
+              <p id="update-panel-desc">Unicode NFC + Nukta precomposition, anti-aliased windowed sinc resampling, pure-Rust AdaptiveVad, 25s overlapping long-audio chunking, and verified Apache-2.0 Bengali GGML models (Small 175 MB, Tugstugi 539 MB, Q6_K 610 MB ★, Q8_0 786 MB) with streaming SHA-256 checks.</p>
+            </div>
           </div>
 
           <div class="showcase-shell" data-reveal>
             <div class="showcase-topbar">
               <div class="stage-dots"><span></span><span></span><span></span></div>
-              <span class="showcase-meta">100% Offline Motion Film &middot; 1920&times;1080</span>
+              <span class="showcase-meta">Offline Motion Film (v0.3.0 Core Pillars) &middot; 1920&times;1080</span>
               <div class="showcase-top-actions">
                 <button type="button" class="btn btn-sm btn-outline" id="showcase-play-btn" aria-label="Pause video">
                   <svg id="showcase-icon-pause" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" /></svg>
@@ -392,64 +409,64 @@
               <div class="feature-icon teal">
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3" /><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0" /><path d="M12 18v3.5M8.5 21.5h7" /></svg>
               </div>
-              <h3>On-Device Whisper &amp; Multi-AI Hub</h3>
-              <p>Download offline <code>Bangla Whisper</code>, <code>Whisper Medium</code> &amp; bilingual GGUF models (<code>Qwen3 1.7B</code> / <code>Gemma 3 4B</code>) in-app, auto-detect Ollama, or switch between Groq, OpenAI, Gemini &amp; Claude.</p>
+              <h3>Bangla Engine v2 &amp; Multi-AI Hub</h3>
+              <p>Verified Apache-2.0 Bengali GGML models (<code>Small 175 MB</code>, <code>Tugstugi 539 MB</code>, <code>Q6_K 610 MB ★</code>, <code>Q8_0 786 MB</code>), <code>Qwen3 1.7B</code> / <code>Gemma 3 4B</code>, Ollama, plus Gemini, Claude, OpenAI &amp; Groq presets.</p>
             </article>
 
             <article class="feature-card" data-reveal>
               <div class="feature-icon lilac">
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="10" rx="5" /><path d="M7 10v4M11 9v6M15 10.5v3M18 11v2" /></svg>
               </div>
-              <h3>Floating PNG Flow Bar &amp; Warm Servers</h3>
-              <p>Borderless translucent overlay with live reactive microphone EQ, warm-RAM <code>whisper-server</code> &amp; <code>llama-server</code> low-latency inference, edge docking, and capture exclusion.</p>
+              <h3>Flow Bar v2 &amp; Warm Servers</h3>
+              <p>Theme-aware draggable overlay with live EQ, quick Style &amp; Mic switchers, silent-mic alert, warm-RAM Linux &amp; Windows <code>whisper-server</code> / <code>llama-server</code>, and capture exclusion.</p>
             </article>
 
             <article class="feature-card" data-reveal>
               <div class="feature-icon teal">
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2.5" /><path d="M6 10h2M10 10h2M14 10h4M7 14h10" /></svg>
               </div>
-              <h3>Customizable Global Hotkeys</h3>
-              <p>Record custom Push-to-Talk, Hands-Free, Command Mode, and Transform shortcuts (<code>Ctrl+Win</code>, <code>F8</code>, <code>Alt+Space</code>, <code>Mouse4/5</code>) right inside Settings.</p>
+              <h3>Shortcuts v2 (Up to 4/Action)</h3>
+              <p>Dedicated Shortcuts tab with OS-aware key labels, conflict checks, CapsLock &amp; <code>Mouse4/5</code>, dynamic <code>TransformSlot</code> hotkeys, stuck-key watchdog &amp; safe <code>Ctrl+Win</code> handling.</p>
             </article>
 
             <article class="feature-card" data-reveal>
               <div class="feature-icon lilac">
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6L4.5 10.5l5.6-1.9L12 3z" /><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z" /></svg>
               </div>
-              <h3>Backtrack, Styles &amp; Transforms</h3>
-              <p>Say <em>"scratch that"</em> to fix mistakes mid-sentence, match Formal / Casual / Excited tones per app, or apply Polish &amp; Prompt Engineer transforms.</p>
+              <h3>Style v2 &amp; Transforms Studio</h3>
+              <p>EN + বাংলা Backtrack &amp; live bubble previews, <code>Opt in</code> Transforms with keycap badges, <code>Auto Apply</code>, 5 Base Polish + custom rules, 5 writing samples &amp; side-by-side LCS Diff.</p>
             </article>
 
             <article class="feature-card" data-reveal>
               <div class="feature-icon teal">
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /><path d="M9 7h6M9 11h4" /></svg>
               </div>
-              <h3>Dictionary, Snippets &amp; @Files</h3>
-              <p>Auto-learn rare spellings and CSV glossaries, expand voice snippets, and tag IDE workspace symbols cleanly while Vibe Coding.</p>
+              <h3>Dictionary Suggestions &amp; Rich Snippets</h3>
+              <p>Opt-in <strong>Suggestions</strong> queue, RFC-4180 CSV import/export, starred entries, bulk delete, multiline <strong>Rich-text Snippets</strong> (longest-match, non-chaining), and <code>@Files</code> tagging.</p>
             </article>
 
             <article class="feature-card" data-reveal>
               <div class="feature-icon lilac">
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" /></svg>
               </div>
-              <h3>Video &amp; Meeting Notetaker (বাংলা + EN)</h3>
-              <p>Listen live to system audio or drop any <code>.mp4</code>/<code>.mkv</code>/audio file with <strong>Audio Language</strong> &amp; <strong>Summary Output</strong> (<code>Auto / বাংলা / English</code>) controls powered by local AI.</p>
+              <h3>Live Notetaker v2 &amp; Ask Skills</h3>
+              <p>Streaming ~12s transcripts, inline speaker rename, Contacts/<code>@mentions</code>, Markdown Ask Skills, <code>Decisions / Discussion / Next Steps</code>, plus Video, <strong>Otter, Granola, SRT &amp; VTT</strong> import.</p>
             </article>
 
             <article class="feature-card" data-reveal>
               <div class="feature-icon teal">
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="8" y1="13" x2="16" y2="13" /><line x1="8" y1="17" x2="13" y2="17" /></svg>
               </div>
-              <h3>5-Tab Scratchpad &amp; History</h3>
-              <p>Draft notes across 5 tabs with version history, rich formatting, and an Insights 4-week WPM streak heatmap.</p>
+              <h3>Markdown Scratchpad &amp; Your Flow</h3>
+              <p><code>Write / Split / Preview</code> Markdown Scratchpad with 2s autosave &amp; AI Undo/Diff, History audio playback (14-day retention), and <strong>12-week Insights</strong> with WPM gauge &amp; SVG Share Card.</p>
             </article>
 
             <article class="feature-card" data-reveal>
               <div class="feature-icon lilac">
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /><polyline points="9 12 11 14 15 10" /></svg>
               </div>
-              <h3>100% Rust &amp; Android Native</h3>
-              <p>Zero telemetry, local SQLite WAL storage with ZIP export/import, plus Android Floating Orb, Accessibility paste, and built-in CMake Whisper.</p>
+              <h3>Local MCP Server &amp; Android IME</h3>
+              <p>Opt-in <code>127.0.0.1</code> HTTP JSON-RPC MCP (meetings/skills only, Bearer auth), zero telemetry, plus Android <strong>Overlay Bubble, Clipboard &amp; Voice Keyboard IME</strong> with password-field safety.</p>
             </article>
 
             <article class="feature-card" data-reveal>
@@ -529,7 +546,7 @@
                 <div class="gm-connector"></div>
                 <div class="gm-output-card">
                   <div class="gm-output-meta" id="guide-output-meta">Instant Cursor Paste</div>
-                  <div class="gm-output-text" id="guide-output-text">"হ্যালো, let's ship Local Flow v0.3.0 today।"</div>
+                  <div class="gm-output-text" id="guide-output-text">"হ্যালো, let's ship Local Flow v0.4.1 today।"</div>
                 </div>
               </div>
             </div>
@@ -538,7 +555,7 @@
               <article class="guide-step-card">
                 <span class="guide-step-num">01</span>
                 <h3 id="guide-s1-title">Download 1 Free Model</h3>
-                <p id="guide-s1-desc">Open Settings → Models and grab Bangla Whisper Small (167 MB) for বাংলা + EN voice, plus Qwen3 1.7B or Gemma 3 4B for offline AI notes.</p>
+                <p id="guide-s1-desc">Open Settings → Models and grab Bangla Whisper Small (175 MB) or Medium Q6_K (610 MB, recommended) for বাংলা + EN voice, plus Qwen3 1.7B or Gemma 3 4B for offline AI notes.</p>
               </article>
               <article class="guide-step-card">
                 <span class="guide-step-num">02</span>
@@ -605,7 +622,7 @@
                   <span class="dl-arch">Signed APK (arm64-v8a &amp; armv7)</span>
                 </div>
               </div>
-              <p class="dl-desc">Native CMake <code>whisper.cpp</code> offline engine baked in, 16KB page-aligned, System Clipboard &amp; optional Voice Keyboard / Floating Bubble.</p>
+              <p class="dl-desc">Native CMake <code>whisper.cpp</code> offline engine, 16KB page-aligned, auto-waking Overlay Bubble, System Clipboard &amp; Voice Keyboard IME with <strong>password-field safety</strong> and Share-to-Notetaker.</p>
               <div class="dl-buttons" id="dl-android">
                 <a class="btn btn-teal" href="https://github.com/Sami12901/local-flow/releases/latest">Download Signed APK</a>
               </div>
@@ -639,8 +656,8 @@
               <line x1="12" y1="16" x2="12.01" y2="16" />
             </svg>
             <div>
-              <strong>Still in Active Development (Early Public Beta):</strong>
-              <span>Features and Android stability are actively improving with frequent updates. When upgrading to <code>v0.2.4+</code> on Android, uninstall any older test-signed <code>v0.2.x</code> APK once before installing.</span>
+              <strong>Still in Active Development (Public Beta):</strong>
+              <span><code>v0.4.1</code> brings Live Notetaker v2, Local MCP Server, Bangla Engine v2, and Android Bubble/IME upgrades. Signed Android APKs upgrade cleanly in place over <code>v0.2.4+</code> (uninstall only legacy pre-release debug builds).</span>
             </div>
           </div>
 
@@ -765,110 +782,6 @@
             </div>
           </div>
         </div>
-
-        <!-- Wispr Flow Inspired Dual-Curved Bilingual Text-Path Ribbon -->
-        <div class="wf-ribbon-section" aria-hidden="true">
-          <div class="wf-ribbon-grid">
-            <svg class="wf-curve-svg wf-curve-left" viewBox="0 0 560 110" preserveAspectRatio="none">
-              <path id="lfCurveRaw" d="M -20 78 Q 140 16 280 56 T 580 54" fill="none" />
-              <text class="wf-curve-text-raw">
-                <textPath href="#lfCurveRaw" startOffset="0%">
-                  <animate attributeName="startOffset" from="-100%" to="0%" dur="26s" repeatCount="indefinite" />
-                  উম্ম আজকে বিকাল চারটায় মিটিং, wait না — পাঁচটায় সেট করো &middot; um let's ship v0.3.0 &middot; বাংলা ও English অডিও থেকে অটো সামারি &middot;
-                </textPath>
-              </text>
-            </svg>
-
-            <div class="wf-center-pill">
-              <span class="wf-center-glow"></span>
-              <img src="assets/png/flow-mark-light-128.png" width="20" height="20" alt="" />
-              <span class="wf-center-bars">
-                <span></span><span></span><span></span><span></span><span></span>
-              </span>
-              <span class="wf-center-speed">220 WPM &middot; 4&times; faster</span>
-            </div>
-
-            <svg class="wf-curve-svg wf-curve-right" viewBox="0 0 560 110" preserveAspectRatio="none">
-              <path id="lfCurveClean" d="M -20 56 Q 140 94 280 54 T 580 34" fill="none" class="wf-clean-stroke" />
-              <text class="wf-curve-text-clean">
-                <textPath href="#lfCurveClean" startOffset="0%">
-                  <animate attributeName="startOffset" from="0%" to="-100%" dur="24s" repeatCount="indefinite" />
-                  আজকে ৫:০০ PM-এ আমাদের মিটিং — ভিডিও নোটস ও Action Items তৈরি। &middot; Ship v0.3.0 — 100% Local &amp; Open Source. &middot; আজকে ৫:০০ PM-এ আমাদের মিটিং &middot;
-                </textPath>
-              </text>
-            </svg>
-          </div>
-        </div>
-      </section>
-
-      <!-- Release Film & Feature Motion Showcase -->
-      <section class="section section-tinted showcase-section" id="showcase">
-        <div class="container">
-          <div class="section-head" data-reveal>
-            <span class="eyebrow">Release Film &middot; v0.3.0</span>
-            <h2 class="section-title">Watch <em>v0.3.0</em> in Motion</h2>
-            <p class="section-desc">See all five new offline capabilities — বাংলা শুদ্ধি, Action Chips, Live Translate, Knowledge Base RAG, and Calendar <code>.ics</code> Reminders — flow together in 29 seconds.</p>
-          </div>
-
-          <div class="showcase-shell" data-reveal>
-            <div class="showcase-topbar">
-              <div class="stage-dots"><span></span><span></span><span></span></div>
-              <span class="showcase-meta">100% Offline Motion Film &middot; 1920&times;1080</span>
-              <div class="showcase-top-actions">
-                <button type="button" class="btn btn-sm btn-outline" id="showcase-play-btn" aria-label="Pause video">
-                  <svg id="showcase-icon-pause" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" /></svg>
-                  <svg id="showcase-icon-play" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" hidden><polygon points="6 4 20 12 6 20 6 4" /></svg>
-                  <span id="showcase-play-label">Pause</span>
-                </button>
-                <button type="button" class="btn btn-sm btn-ghost" id="showcase-fullscreen-btn" title="Fullscreen" aria-label="Fullscreen video">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9" /><polyline points="9 21 3 21 3 15" /><line x1="21" y1="3" x2="14" y2="10" /><line x1="3" y1="21" x2="10" y2="14" /></svg>
-                </button>
-              </div>
-            </div>
-
-            <div class="showcase-video-wrap">
-              <video
-                id="showcase-video"
-                class="showcase-video"
-                autoplay
-                muted
-                loop
-                playsinline
-                preload="metadata"
-                poster="assets/video/local-flow-v030-poster.png"
-              >
-                <source src="assets/video/local-flow-v030-showcase.mp4" type="video/mp4" />
-              </video>
-            </div>
-
-            <div class="showcase-progress" id="showcase-progress" role="progressbar" aria-label="Video playback progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-              <div class="showcase-progress-fill" id="showcase-progress-fill"></div>
-            </div>
-
-            <div class="showcase-chapters" role="tablist" aria-label="Video feature chapters">
-              <button type="button" class="chapter-pill active" data-seek="0" data-end="5.2">
-                <span class="chapter-time">0:00</span>
-                <span>বাংলা শুদ্ধি</span>
-              </button>
-              <button type="button" class="chapter-pill" data-seek="5.2" data-end="10.6">
-                <span class="chapter-time">0:05</span>
-                <span>Action Chips + Undo</span>
-              </button>
-              <button type="button" class="chapter-pill" data-seek="10.6" data-end="16.0">
-                <span class="chapter-time">0:10</span>
-                <span>Live Translate (বাংলা⇄EN)</span>
-              </button>
-              <button type="button" class="chapter-pill" data-seek="16.0" data-end="21.8">
-                <span class="chapter-time">0:16</span>
-                <span>Knowledge Base RAG</span>
-              </button>
-              <button type="button" class="chapter-pill" data-seek="21.8" data-end="29.0">
-                <span class="chapter-time">0:21</span>
-                <span>Calendar .ics &amp; Alerts</span>
-              </button>
-            </div>
-          </div>
-        </div>
       </section>
 
       <!-- Direct Support Mail Section (Encrypted Off-GitHub Dispatch) -->
@@ -915,7 +828,7 @@
               </div>
               <div class="form-field">
                 <label for="sup-message">Describe Your Problem</label>
-                <textarea id="sup-message" class="lf-textarea" rows="4" maxlength="4000" placeholder="Tell us your phone/PC model, app version (e.g. v0.3.0), and what happened…" required></textarea>
+                <textarea id="sup-message" class="lf-textarea" rows="4" maxlength="4000" placeholder="Tell us your phone/PC model, app version (e.g. v0.4.1), and what happened…" required></textarea>
               </div>
               <div class="support-actions">
                 <button type="submit" id="sup-submit-btn" class="btn btn-lilac">
